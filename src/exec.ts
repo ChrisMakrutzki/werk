@@ -1,0 +1,57 @@
+import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import { delimiter, join } from 'node:path';
+
+export class ExecError extends Error {
+  constructor(
+    readonly cmd: string,
+    readonly code: number | string | null,
+    readonly stdout: string,
+    readonly stderr: string,
+  ) {
+    super(`${cmd} failed (${code}): ${stderr.trim() || stdout.trim()}`);
+  }
+}
+
+export interface RunOptions {
+  cwd?: string;
+  input?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+/** Runs a program with an argument array (no shell); resolves stdout, rejects with ExecError. */
+export function run(file: string, args: string[], opts: RunOptions = {}): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(file, args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new ExecError(`${file} ${args.join(' ')}`, (err as NodeJS.ErrnoException).code ?? null, stdout, stderr));
+      else resolve(stdout);
+    });
+    if (opts.input !== undefined) child.stdin!.end(opts.input);
+  });
+}
+
+export async function runJson<T>(file: string, args: string[], opts: RunOptions = {}): Promise<T> {
+  return JSON.parse(await run(file, args, opts)) as T;
+}
+
+/** The absolute path of a program on PATH, or null. */
+export function which(name: string, path = process.env.PATH ?? ''): string | null {
+  if (name.includes('/')) return null;
+  for (const dir of path.split(delimiter)) {
+    if (!dir) continue;
+    const p = join(dir, name);
+    try {
+      accessSync(p, constants.X_OK);
+      return p;
+    } catch {
+      // not here
+    }
+  }
+  return null;
+}
+
+/** The first word of a shell command line, unquoted. */
+export function firstWord(command: string): string {
+  const m = /^\s*(?:'([^']*)'|"([^"]*)"|(\S+))/.exec(command);
+  return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+}

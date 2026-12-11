@@ -1,0 +1,120 @@
+// werk doctor: every precondition, each failure named.
+
+import { accessSync, constants } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+import { type Config, ConfigError, loadConfig } from './config.js';
+import { resolveRunner } from './engine.js';
+import { firstWord, run, which } from './exec.js';
+import { resolveBoard, writeBoardCache } from './github.js';
+import { findTemplate } from './prompts.js';
+
+export interface Check {
+  name: string;
+  ok: boolean;
+  detail: string;
+}
+
+function executable(word: string, root: string): boolean {
+  if (!word.includes('/')) return which(word) !== null;
+  try {
+    accessSync(isAbsolute(word) ? word : join(root, word), constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function attempt(name: string, fn: () => Promise<string>): Promise<Check> {
+  try {
+    return { name, ok: true, detail: await fn() };
+  } catch (e) {
+    return { name, ok: false, detail: (e as Error).message.trim() };
+  }
+}
+
+function profileChecks(config: Config, root: string): Check[] {
+  return Object.entries(config.agents).map(([name, p]) => {
+    const check = `profile ${name}`;
+    if (p.model !== undefined) {
+      return p.model.trim() ? { name: check, ok: true, detail: `model ${p.model}` } : { name: check, ok: false, detail: 'model is empty; set it in .werk/config.toml or .werk/config.local.toml' };
+    }
+    const words = [firstWord(p.command!), ...(p.resume ? [firstWord(p.resume)] : [])];
+    const missing = [...new Set(words)].filter((w) => !executable(w, root));
+    return missing.length ? { name: check, ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: check, ok: true, detail: `command ${words[0]}` };
+  });
+}
+
+function promptCheck(config: Config, root: string): Check {
+  const missing: string[] = [];
+  const names: string[][] = [['intake'], ['spec'], ['build'], ...config.reviewers.map((r) => [`review-${r.name}`, 'review'])];
+  for (const n of names) {
+    try {
+      findTemplate(root, n);
+    } catch {
+      missing.push(n[0]!);
+    }
+  }
+  return missing.length ? { name: 'prompts', ok: false, detail: `no template for: ${missing.join(', ')}` } : { name: 'prompts', ok: true, detail: 'a template for every stage and reviewer' };
+}
+
+async function ignoredCheck(root: string): Promise<Check> {
+  const notIgnored: string[] = [];
+  for (const p of ['.werk/state/', '.werk/config.local.toml']) {
+    try {
+      await run('git', ['-C', root, 'check-ignore', '-q', p]);
+    } catch {
+      notIgnored.push(p);
+    }
+  }
+  return notIgnored.length ? { name: 'gitignore', ok: false, detail: `not gitignored: ${notIgnored.join(', ')}` } : { name: 'gitignore', ok: true, detail: '.werk/state/ and .werk/config.local.toml are ignored' };
+}
+
+export async function doctor(root: string): Promise<Check[]> {
+  let config: Config;
+  try {
+    config = loadConfig(root);
+  } catch (e) {
+    if (e instanceof ConfigError) return [{ name: 'config', ok: false, detail: e.message }];
+    throw e;
+  }
+  const checks: Check[] = [{ name: 'config', ok: true, detail: '.werk/config.toml is valid' }];
+  checks.push(...profileChecks(config, root));
+
+  const gateWord = firstWord(config.gate.command);
+  checks.push(
+    executable(gateWord, root)
+      ? { name: 'gate', ok: true, detail: config.gate.command }
+      : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
+  );
+  checks.push(promptCheck(config, root));
+
+  if (config.source.kind === 'fixture') return checks;
+  const source = config.source;
+
+  checks.push(await attempt('runner', async () => resolveRunner(config).why));
+  checks.push(await ignoredCheck(root));
+  checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'])).trim()));
+
+  if (!which('gh')) {
+    checks.push({ name: 'gh', ok: false, detail: 'gh is not on PATH' });
+    return checks;
+  }
+  const auth = await attempt('gh auth', async () => {
+    const head = await run('gh', ['api', '-i', 'user']);
+    const scopes = /^x-oauth-scopes:\s*(.*)$/im.exec(head)?.[1]?.split(',').map((s) => s.trim()) ?? [];
+    if (!scopes.includes('project')) throw new Error(`token lacks the project scope (has: ${scopes.join(', ') || 'none'}); run: gh auth refresh -s project`);
+    return `scopes: ${scopes.join(', ')}`;
+  });
+  checks.push(auth);
+  checks.push(await attempt('repo', async () => (await run('gh', ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root })).trim()));
+  if (!auth.ok) return checks;
+
+  const board = await resolveBoard(source);
+  if (board.ids) {
+    writeBoardCache(root, board.ids);
+    checks.push({ name: 'board', ok: true, detail: `project ${source.owner}/${source.number}, field "${source.status_field}", every status maps to an option` });
+  } else {
+    checks.push(...board.problems.map((p) => ({ name: 'board', ok: false, detail: p })));
+  }
+  return checks;
+}

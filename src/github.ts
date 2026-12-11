@@ -1,0 +1,218 @@
+// GitHub Project board as the source, through gh.
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Config } from './config.js';
+import { run, runJson } from './exec.js';
+import { type Source, STICKY_MARKER } from './ports.js';
+import { type Issue, type Status, STATUSES } from './types.js';
+
+export type GitHubSourceConfig = Extract<Config['source'], { kind: 'github-project' }>;
+
+export interface BoardIds {
+  owner: string;
+  number: number;
+  projectId: string;
+  fieldId: string;
+  /** werk status → option id */
+  options: Record<Status, string>;
+}
+
+interface FieldList {
+  fields: { id: string; name: string; type: string; options?: { id: string; name: string }[] }[];
+}
+
+const gh = (args: string[], opts: { cwd?: string; input?: string } = {}) => run('gh', args, opts);
+
+async function graphql<T>(query: string, vars: Record<string, string | number | null>): Promise<T> {
+  const args = ['api', 'graphql', '-f', `query=${query}`];
+  for (const [k, v] of Object.entries(vars)) {
+    if (v === null) continue;
+    args.push(typeof v === 'number' ? '-F' : '-f', `${k}=${v}`);
+  }
+  const r = JSON.parse(await gh(args)) as { data: T; errors?: { message: string }[] };
+  if (r.errors?.length) throw new Error(`GitHub GraphQL: ${r.errors.map((e) => e.message).join('; ')}`);
+  return r.data;
+}
+
+/** Resolves project, field and option ids; returns problems by name instead of throwing. */
+export async function resolveBoard(cfg: GitHubSourceConfig): Promise<{ ids?: BoardIds; problems: string[] }> {
+  const problems: string[] = [];
+  let projectId: string;
+  try {
+    projectId = (await runJson<{ id: string }>('gh', ['project', 'view', String(cfg.number), '--owner', cfg.owner, '--format', 'json'])).id;
+  } catch (e) {
+    return { problems: [`project ${cfg.owner}/${cfg.number} not found or not readable: ${(e as Error).message}`] };
+  }
+  const { fields } = await runJson<FieldList>('gh', ['project', 'field-list', String(cfg.number), '--owner', cfg.owner, '--format', 'json', '-L', '100']);
+  const field = fields.find((f) => f.name === cfg.status_field);
+  if (!field) return { problems: [`no field named "${cfg.status_field}" (fields: ${fields.map((f) => f.name).join(', ')})`] };
+  if (!field.options) return { problems: [`field "${cfg.status_field}" is not a single-select field`] };
+  const options = {} as Record<Status, string>;
+  for (const s of STATUSES) {
+    const name = cfg.status[s];
+    const opt = field.options.find((o) => o.name === name);
+    if (opt) options[s] = opt.id;
+    else problems.push(`status ${s} maps to "${name}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
+  }
+  for (const input of ['ready', 'approved'] as const) {
+    const shared = STATUSES.filter((s) => s !== input && cfg.status[s] === cfg.status[input]);
+    if (shared.length) problems.push(`status ${input} needs its own option; "${cfg.status[input]}" is also used by ${shared.join(', ')}`);
+  }
+  return problems.length ? { problems } : { ids: { owner: cfg.owner, number: cfg.number, projectId, fieldId: field.id, options }, problems };
+}
+
+export function boardCachePath(root: string): string {
+  return join(root, '.werk', 'state', 'github.json');
+}
+
+export function writeBoardCache(root: string, ids: BoardIds): void {
+  mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+  writeFileSync(boardCachePath(root), JSON.stringify(ids, null, 2) + '\n');
+}
+
+const ISSUE_QUERY = `query($owner:String!,$name:String!,$n:Int!,$field:String!){repository(owner:$owner,name:$name){issue(number:$n){
+  title body url author{login} labels(first:50){nodes{name}}
+  comments(last:100){nodes{author{login} body}}
+  projectItems(first:20){nodes{id project{id} fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}}}}
+}}}`;
+
+const ITEMS_QUERY = `query($id:ID!,$field:String!,$after:String){node(id:$id){... on ProjectV2{items(first:100,after:$after){
+  pageInfo{hasNextPage endCursor}
+  nodes{id fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}} content{... on Issue{number state repository{nameWithOwner}}}}
+}}}}`;
+
+interface IssueNode {
+  title: string;
+  body: string;
+  url: string;
+  author: { login: string } | null;
+  labels: { nodes: { name: string }[] };
+  comments: { nodes: { author: { login: string } | null; body: string }[] };
+  projectItems: { nodes: { id: string; project: { id: string }; fieldValueByName: { name: string } | null }[] };
+}
+
+interface ItemsPage {
+  node: {
+    items: {
+      pageInfo: { hasNextPage: boolean; endCursor: string | null };
+      nodes: { id: string; fieldValueByName: { name: string } | null; content: { number?: number; state?: string; repository?: { nameWithOwner: string } } | null }[];
+    };
+  };
+}
+
+export class GitHubSource implements Source {
+  private repo?: { owner: string; name: string };
+  private ids?: BoardIds;
+  private itemIds = new Map<number, string>();
+
+  constructor(
+    private root: string,
+    private cfg: GitHubSourceConfig,
+  ) {}
+
+  private async repoName() {
+    if (!this.repo) {
+      const { nameWithOwner } = await runJson<{ nameWithOwner: string }>('gh', ['repo', 'view', '--json', 'nameWithOwner'], { cwd: this.root });
+      const [owner, name] = nameWithOwner.split('/') as [string, string];
+      this.repo = { owner, name };
+    }
+    return this.repo;
+  }
+
+  private async board(): Promise<BoardIds> {
+    if (this.ids) return this.ids;
+    const p = boardCachePath(this.root);
+    if (existsSync(p)) {
+      const cached = JSON.parse(readFileSync(p, 'utf8')) as BoardIds;
+      if (cached.owner === this.cfg.owner && cached.number === this.cfg.number) return (this.ids = cached);
+    }
+    const { ids, problems } = await resolveBoard(this.cfg);
+    if (!ids) throw new Error(problems.join('\n'));
+    writeBoardCache(this.root, ids);
+    return (this.ids = ids);
+  }
+
+  /** Board option name → werk status. ready and approved have their own options, so they win. */
+  private toStatus(option: string | undefined): Status | null {
+    if (option === undefined) return null;
+    const matches = STATUSES.filter((s) => this.cfg.status[s] === option);
+    return matches.find((s) => s === 'ready' || s === 'approved') ?? matches[0] ?? null;
+  }
+
+  async ready(): Promise<Issue[]> {
+    const { projectId } = await this.board();
+    const { owner, name } = await this.repoName();
+    const repo = `${owner}/${name}`;
+    const ready: number[] = [];
+    let after: string | null = null;
+    for (;;) {
+      const page: ItemsPage = await graphql<ItemsPage>(ITEMS_QUERY, { id: projectId, field: this.cfg.status_field, after });
+      for (const item of page.node.items.nodes) {
+        const c = item.content;
+        if (c?.number === undefined || c.state !== 'OPEN' || c.repository?.nameWithOwner !== repo) continue;
+        this.itemIds.set(c.number, item.id);
+        if (this.toStatus(item.fieldValueByName?.name) === 'ready') ready.push(c.number);
+      }
+      if (!page.node.items.pageInfo.hasNextPage) break;
+      after = page.node.items.pageInfo.endCursor;
+    }
+    return Promise.all(ready.map((n) => this.get(n)));
+  }
+
+  async get(n: number): Promise<Issue> {
+    const { projectId } = await this.board();
+    const { owner, name } = await this.repoName();
+    const data = await graphql<{ repository: { issue: IssueNode | null } }>(ISSUE_QUERY, { owner, name, n, field: this.cfg.status_field });
+    const i = data.repository.issue;
+    if (!i) throw new Error(`issue #${n} not found in ${owner}/${name}`);
+    const item = i.projectItems.nodes.find((x) => x.project.id === projectId);
+    if (item) this.itemIds.set(n, item.id);
+    return {
+      number: n,
+      title: i.title,
+      body: i.body,
+      author: i.author?.login ?? 'ghost',
+      labels: i.labels.nodes.map((l) => l.name),
+      comments: i.comments.nodes.filter((c) => !c.body.startsWith(STICKY_MARKER)).map((c) => ({ author: c.author?.login ?? 'ghost', body: c.body })),
+      status: this.toStatus(item?.fieldValueByName?.name),
+    };
+  }
+
+  private async itemId(n: number): Promise<string> {
+    if (!this.itemIds.has(n)) await this.get(n);
+    const id = this.itemIds.get(n);
+    if (id) return id;
+    const { owner, name } = await this.repoName();
+    const added = await runJson<{ id: string }>('gh', [
+      'project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner,
+      '--url', `https://github.com/${owner}/${name}/issues/${n}`, '--format', 'json',
+    ]);
+    this.itemIds.set(n, added.id);
+    return added.id;
+  }
+
+  async setStatus(n: number, status: Status): Promise<void> {
+    const ids = await this.board();
+    await gh([
+      'project', 'item-edit', '--id', await this.itemId(n), '--project-id', ids.projectId,
+      '--field-id', ids.fieldId, '--single-select-option-id', ids.options[status],
+    ]);
+  }
+
+  async comment(n: number, body: string): Promise<void> {
+    const { owner, name } = await this.repoName();
+    await gh(['issue', 'comment', String(n), '--repo', `${owner}/${name}`, '--body-file', '-'], { input: body });
+  }
+
+  async upsertSticky(n: number, body: string): Promise<void> {
+    const { owner, name } = await this.repoName();
+    const ids = (await gh(['api', '--paginate', `repos/${owner}/${name}/issues/${n}/comments`, '--jq', `.[] | select(.body | startswith(${JSON.stringify(STICKY_MARKER)})) | .id`]))
+      .split('\n')
+      .filter(Boolean);
+    const text = body.startsWith(STICKY_MARKER) ? body : `${STICKY_MARKER}\n${body}`;
+    const input = JSON.stringify({ body: text });
+    if (ids[0]) await gh(['api', '-X', 'PATCH', `repos/${owner}/${name}/issues/comments/${ids[0]}`, '--input', '-'], { input });
+    else await gh(['api', '-X', 'POST', `repos/${owner}/${name}/issues/${n}/comments`, '--input', '-'], { input });
+  }
+}

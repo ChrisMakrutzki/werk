@@ -1,0 +1,487 @@
+// Commands on top of the state machine: performs effects, renders prompts,
+// builds actions. Every board, git and PR call goes through the ports.
+
+import { spawn } from 'node:child_process';
+import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { type Config, type Profile, profileFor } from './config.js';
+import { which } from './exec.js';
+import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
+import { GitHubForge, GitWorktrees, WtWorktrees } from './git.js';
+import { GitHubSource } from './github.js';
+import { type Effect, type Event, transition } from './machine.js';
+import type { Forge, Source, Worktrees } from './ports.js';
+import { data, renderTemplate } from './prompts.js';
+import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
+import { reviewerProfile, routeReviewers } from './routing.js';
+import { StateStore } from './state.js';
+import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, statusFor } from './types.js';
+
+/** A problem with the request or the agent's result: exit 2, state unchanged. */
+export class UsageError extends Error {}
+
+export interface Ctx {
+  root: string;
+  config: Config;
+  store: StateStore;
+  source: Source;
+  worktrees: Worktrees;
+  forge: Forge;
+  runner: string;
+}
+
+export function makeCtx(root: string, config: Config): Ctx {
+  const store = new StateStore(root);
+  if (config.source.kind === 'fixture') {
+    const dir = resolve(root, config.source.dir);
+    return {
+      root,
+      config,
+      store,
+      source: new FixtureSource(dir),
+      worktrees: new FixtureWorktrees(dir),
+      forge: new FixtureForge(dir),
+      runner: 'fixture',
+    };
+  }
+  const forge = new GitHubForge(root);
+  const runner = resolveRunner(config);
+  const defaultBranch = () => forge.defaultBranch();
+  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
+  return { root, config, store, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
+}
+
+export interface RunnerChoice {
+  name: 'plain';
+  worktrees: 'wt' | 'git';
+  why: string;
+}
+
+/** auto picks pal when pal is on PATH and detects an app (milestone 4), else plain. */
+export function resolveRunner(config: Config, path = process.env.PATH): RunnerChoice {
+  if (config.runner === 'pal') throw new UsageError('runner "pal" is not implemented yet');
+  const wt = which('wt', path) !== null;
+  return {
+    name: 'plain',
+    worktrees: wt ? 'wt' : 'git',
+    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}`,
+  };
+}
+
+// ── transitions ────────────────────────────────────────────────────────────
+
+function prBody(job: Job): string {
+  return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
+}
+
+async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
+  const n = job.issue;
+  switch (e.type) {
+    case 'comment':
+      return ctx.source.comment(n, e.body);
+    case 'write-spec':
+      writeFileSync(join(ctx.store.jobDir(n), 'spec.md'), e.markdown);
+      return;
+    case 'create-worktree':
+      job.worktree = await ctx.worktrees.create(job.branch!, n);
+      return;
+    case 'push':
+      return ctx.forge.push(job.worktree!, job.branch!);
+    case 'create-pr':
+      job.pr = await ctx.forge.createDraftPr(job.worktree!, job.branch!, job.prText!.pr_title, prBody(job));
+      return;
+    case 'update-pr':
+      return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, prBody(job));
+    case 'pr-ready':
+      return ctx.forge.markReady(job.pr!.number);
+    case 'remove-worktree':
+      await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
+      return;
+  }
+}
+
+export function stickyBody(config: Config, job: Job): string {
+  const parts = [`stage: \`${job.stage}\``];
+  parts.push(`gate attempts ${job.counters.gate_attempts}/${config.limits.gate_attempts}`);
+  parts.push(`review rounds ${job.counters.review_rounds}/${config.limits.review_rounds}`);
+  if (job.pr) parts.push(`PR: ${job.pr.url}`);
+  const waits = waitingFor(job);
+  return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
+}
+
+export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
+  const { job: next, effects } = transition(job, event, ctx.config);
+  for (const e of effects) await perform(ctx, next, e);
+  if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage);
+  if (next.stage === 'review' && next.review.pending === null) {
+    next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!));
+  }
+  next.updated = new Date().toISOString();
+  ctx.store.save(next);
+  await ctx.source.setStatus(next.issue, statusFor(next.stage));
+  await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next));
+  return next;
+}
+
+// ── actions ────────────────────────────────────────────────────────────────
+
+export interface AgentSpec {
+  profile: string;
+  model?: string;
+  command?: string;
+  resume?: string;
+}
+
+export interface Action {
+  issue: number;
+  stage: Stage;
+  kind: 'agent' | 'exec';
+  reviewer?: string;
+  agent?: AgentSpec;
+  command?: string;
+  worktree: string | null;
+  /** Working directory for the agent or command: the worktree, else the main checkout. */
+  cwd: string;
+  prompt_file?: string;
+  result_file?: string;
+  session: string | null;
+  runner: string;
+}
+
+export function shellQuote(s: string): string {
+  return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
+}
+
+function fill(line: string, vars: Record<string, string>): string {
+  return line.replace(/\{(\w+)\}/g, (m, key: string) => (key in vars ? shellQuote(vars[key]!) : m));
+}
+
+export function agentSpec(name: string, p: Profile, vars: Record<string, string>, session: string | null): AgentSpec {
+  if (p.model !== undefined) return { profile: name, model: p.model };
+  const spec: AgentSpec = { profile: name, command: fill(p.command!, vars) };
+  if (p.resume && session) spec.resume = fill(p.resume, { ...vars, session });
+  return spec;
+}
+
+function issueData(issue: Issue): string {
+  const head = `#${issue.number} ${issue.title}\nauthor: ${issue.author}\nlabels: ${issue.labels.join(', ') || '(none)'}`;
+  const comments = issue.comments.map((c) => data('comment', `author: ${c.author}\n\n${c.body}`)).join('\n\n');
+  return data('issue', `${head}\n\n${issue.body}`) + (comments ? `\n\nComments on the issue:\n\n${comments}` : '');
+}
+
+function skillsLine(skills: string[]): string {
+  return skills.length ? `Use these skills: ${skills.map((s) => `\`${s}\``).join(', ')}.` : '';
+}
+
+function tail(text: string, lines: number): string {
+  const all = text.split('\n');
+  return all.length > lines ? `[… ${all.length - lines} earlier lines cut]\n${all.slice(-lines).join('\n')}` : text;
+}
+
+async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
+  const f = job.feedback;
+  if (!f) return '';
+  const commits = data('commits', (await ctx.forge.log(job.worktree!)) || '(none)');
+  if (f.kind === 'gate') {
+    const log = join(ctx.store.jobDir(job.issue), 'gate.log');
+    return `This is a return: your earlier work failed the check. Fix it. The end of the check's output (full log: ${log}):\n\n${data('gate-log', tail(f.log, 200))}\n\nCommits so far on the branch:\n\n${commits}`;
+  }
+  const list = f.findings.map((x) => `- [${x.severity}] ${x.file}:${x.line} (${x.reviewer}): ${x.summary}`).join('\n');
+  return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
+}
+
+function readSpec(ctx: Ctx, job: Job): string {
+  const p = join(ctx.store.jobDir(job.issue), 'spec.md');
+  return data('spec', existsSync(p) ? readFileSync(p, 'utf8') : '(no spec)');
+}
+
+async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
+  const { config, store, root } = ctx;
+  const n = job.issue;
+  const issue = await ctx.source.get(n);
+  const cwd = job.worktree ?? root;
+  const base = { issue: n, worktree: job.worktree ?? null, cwd, runner: ctx.runner };
+
+  if (job.stage === 'review') {
+    const diffBase = await ctx.forge.diffBase();
+    return (job.review.pending ?? []).map((name) => {
+      const r = config.reviewers.find((x) => x.name === name);
+      if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
+      const prompt_file = store.promptFile(n, 'review', name);
+      const result_file = store.resultFile(n, 'review', name);
+      writeFileSync(
+        prompt_file,
+        renderTemplate(root, [`review-${name}`, 'review'], {
+          reviewer: name,
+          issue_number: String(n),
+          cwd,
+          branch: job.branch ?? '',
+          spec: readSpec(ctx, job),
+          diff_command: `git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD`,
+          skills: skillsLine(r.skills),
+          result_file,
+          schema: JSON.stringify(resultJsonSchema('review'), null, 2),
+        }),
+      );
+      const profile = reviewerProfile(r, job.intake);
+      const session = job.sessions[`review:${name}`] ?? null;
+      const vars = { prompt_file, result_file, worktree: cwd };
+      return {
+        ...base,
+        stage: job.stage,
+        kind: 'agent' as const,
+        reviewer: name,
+        agent: agentSpec(profile, profileFor(config, profile), vars, session),
+        prompt_file,
+        result_file,
+        session,
+      };
+    });
+  }
+
+  const stage = job.stage as 'intake' | 'spec' | 'build';
+  const stageConf = config.stages[stage];
+  const prompt_file = store.promptFile(n, stage);
+  const result_file = store.resultFile(n, stage);
+  const vars: Record<string, string> = {
+    issue_number: String(n),
+    cwd,
+    issue: issueData(issue),
+    skills: skillsLine(stageConf.skills),
+    result_file,
+    schema: JSON.stringify(resultJsonSchema(stage), null, 2),
+  };
+  if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
+  if (stage === 'build') {
+    vars.branch = job.branch ?? '';
+    vars.spec = readSpec(ctx, job);
+    vars.feedback = await buildFeedback(ctx, job);
+    vars.gate = config.gate.command;
+  }
+  writeFileSync(prompt_file, renderTemplate(root, [stage], vars));
+  const session = job.sessions[stage] ?? null;
+  const profile = stageConf.agent;
+  return [
+    {
+      ...base,
+      stage,
+      kind: 'agent',
+      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd }, session),
+      prompt_file,
+      result_file,
+      session,
+    },
+  ];
+}
+
+async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
+  if (STAGE_KIND[job.stage] === 'agent') return agentActions(ctx, job);
+  if (job.stage === 'gate') {
+    return [
+      {
+        issue: job.issue,
+        stage: 'gate',
+        kind: 'exec',
+        command: `werk -C ${shellQuote(ctx.root)} gate ${job.issue}`,
+        worktree: job.worktree ?? null,
+        cwd: ctx.root,
+        session: null,
+        runner: ctx.runner,
+      },
+    ];
+  }
+  return [];
+}
+
+// ── commands ───────────────────────────────────────────────────────────────
+
+export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
+  const { store, source, forge, config } = ctx;
+  const mine = (n: number) => only === undefined || n === only;
+
+  // Reconcile waiting jobs with the board and with PR states.
+  for (const job of store.all().filter((j) => mine(j.issue))) {
+    if (job.stage === 'spec-review') {
+      if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
+    } else if (job.stage === 'ready-to-merge' && job.pr) {
+      if ((await forge.prState(job.pr.number)) === 'merged') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'merged' }));
+    }
+  }
+
+  // Claim ready issues up to the free slots. A finished job whose issue is ready again starts over.
+  let free = config.concurrency - store.all().filter((j) => isActive(j.stage)).length;
+  for (const issue of await source.ready()) {
+    if (free <= 0) break;
+    if (!mine(issue.number)) continue;
+    const existing = store.get(issue.number);
+    const restart = !existing || existing.stage === 'done' || existing.stage === 'rejected';
+    if (!restart && existing.stage !== 'needs-info') continue;
+    await store.withLock(issue.number, async () => {
+      if (restart) store.remove(issue.number);
+      await advance(ctx, restart ? newJob(issue.number) : existing, { type: 'claim' });
+    });
+    free--;
+  }
+
+  const actions: Action[] = [];
+  for (const job of store.all().filter((j) => mine(j.issue))) actions.push(...(await actionsFor(ctx, job)));
+  return actions;
+}
+
+export interface ReportOutcome {
+  issue: number;
+  stage: Stage;
+  waiting_for?: string[];
+}
+
+function jobOrFail(ctx: Ctx, n: number): Job {
+  const job = ctx.store.get(n);
+  if (!job) throw new UsageError(`no job for issue #${n}`);
+  return job;
+}
+
+function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: string, stage: S) {
+  if (!existsSync(file)) return { ok: false as const, error: `result file ${file} does not exist` };
+  return parseResult(stage, readFileSync(file, 'utf8'));
+}
+
+export async function report(ctx: Ctx, n: number, opts: { session?: string; reviewer?: string }): Promise<ReportOutcome> {
+  return ctx.store.withLock(n, async () => {
+    const job = jobOrFail(ctx, n);
+    const { store } = ctx;
+
+    if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
+      if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+      const file = store.resultFile(n, job.stage);
+      const r = readResult(file, job.stage);
+      if (!r.ok) throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
+      if (opts.session) job.sessions[job.stage] = opts.session;
+      const event = { type: job.stage, result: r.value } as Event;
+      const after = await advance(ctx, job, event);
+      return { issue: n, stage: after.stage };
+    }
+
+    if (job.stage === 'review') {
+      const pending = job.review.pending ?? [];
+      if (opts.session && !opts.reviewer) throw new UsageError('in the review stage, --session needs --reviewer <name>');
+      if (opts.reviewer && !pending.includes(opts.reviewer)) {
+        throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
+      }
+      const results: Record<string, ReviewResult> = {};
+      const missing: string[] = [];
+      const errors: string[] = [];
+      for (const name of pending) {
+        const file = store.resultFile(n, 'review', name);
+        if (!existsSync(file)) {
+          missing.push(name);
+          continue;
+        }
+        const r = readResult(file, 'review');
+        if (r.ok) results[name] = r.value;
+        else errors.push(`${name}: ${r.error}`);
+      }
+      if (errors.length) throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
+      if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
+      if (missing.length) {
+        store.save(job);
+        return { issue: n, stage: job.stage, waiting_for: missing };
+      }
+      const after = await advance(ctx, job, { type: 'review', results });
+      return { issue: n, stage: after.stage };
+    }
+
+    throw new UsageError(`issue #${n} is in stage "${job.stage}"; there is no result to report`);
+  });
+}
+
+function runShell(command: string, cwd: string, timeoutMs: number, logFile: string): Promise<{ code: number | null; timedOut: boolean }> {
+  return new Promise((done, fail) => {
+    const log = createWriteStream(logFile);
+    const child = spawn(command, { cwd, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    child.stdout.pipe(log, { end: false });
+    child.stderr.pipe(log, { end: false });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid!, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+    }, timeoutMs);
+    child.on('error', fail);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) log.write(`\n[werk] gate timed out after ${timeoutMs / 1000}s\n`);
+      log.end(() => done({ code, timedOut }));
+    });
+  });
+}
+
+export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage }> {
+  const job = jobOrFail(ctx, n);
+  if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
+  if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
+  const logFile = join(ctx.store.jobDir(n), 'gate.log');
+  const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile);
+  const pass = code === 0 && !timedOut;
+  const log = readFileSync(logFile, 'utf8');
+  const after = await ctx.store.withLock(n, async () => {
+    const current = jobOrFail(ctx, n);
+    if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
+    // Keep the feedback compact; the full log stays in gate.log.
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400) });
+  });
+  return { issue: n, pass, log: logFile, stage: after.stage };
+}
+
+export function waitingFor(job: Job): string | null {
+  switch (job.stage) {
+    case 'ready':
+      return 'a free slot';
+    case 'spec-review':
+      return 'the card moved to the approved status';
+    case 'ready-to-merge':
+      return 'a person to merge the PR';
+    case 'needs-info':
+      return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
+    case 'needs-human':
+      return `a person, then \`werk resume ${job.issue}\` (${job.reason ?? ''})`;
+    case 'gate':
+      return 'the gate to run';
+    default:
+      return STAGE_KIND[job.stage] === 'agent' ? 'the agent' : null;
+  }
+}
+
+export function status(ctx: Ctx) {
+  return ctx.store.all().map((j) => ({
+    issue: j.issue,
+    stage: j.stage,
+    counters: j.counters,
+    worktree: j.worktree ?? null,
+    pr: j.pr ?? null,
+    waiting_for: waitingFor(j),
+    reviewers: j.stage === 'review' ? j.review.pending : undefined,
+  }));
+}
+
+export async function resume(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
+  return ctx.store.withLock(n, async () => {
+    const job = jobOrFail(ctx, n);
+    if (job.stage !== 'needs-human') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "needs-human"`);
+    const after = await advance(ctx, job, { type: 'resume' });
+    return { issue: n, stage: after.stage };
+  });
+}
+
+export async function drop(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: number; dry_run: boolean; steps: string[] }> {
+  return ctx.store.withLock(n, async () => {
+    const job = jobOrFail(ctx, n);
+    const steps: string[] = [];
+    if (job.worktree) steps.push(await ctx.worktrees.remove(job.worktree, job.branch, { dryRun, deleteBranch: false }));
+    steps.push(`clear state for #${n}`);
+    if (!dryRun) ctx.store.remove(n);
+    return { issue: n, dry_run: dryRun, steps };
+  });
+}

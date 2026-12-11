@@ -1,0 +1,46 @@
+// The outside world werk talks to, each behind an interface so tests use fakes.
+
+import type { Issue, Status } from './types.js';
+
+export interface Source {
+  /** Items in the ready status, board order. */
+  ready(): Promise<Issue[]>;
+  get(n: number): Promise<Issue>;
+  setStatus(n: number, status: Status): Promise<void>;
+  comment(n: number, body: string): Promise<void>;
+  /** The one werk comment, found by a hidden marker. */
+  upsertSticky(n: number, body: string): Promise<void>;
+}
+
+export interface Worktrees {
+  /** Creates the worktree for a branch off the default branch; returns its absolute path. */
+  create(branch: string, issue: number): Promise<string>;
+  /** Removes it; with dryRun, only says what it would do. */
+  remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string>;
+}
+
+export interface RemoveOptions {
+  dryRun: boolean;
+  /** Delete the local branch too: after a merge, not on drop. */
+  deleteBranch: boolean;
+}
+
+export type PrState = 'open' | 'merged' | 'closed';
+
+/** Git and pull requests. */
+export interface Forge {
+  defaultBranch(): Promise<string>;
+  push(worktree: string, branch: string): Promise<void>;
+  createDraftPr(worktree: string, branch: string, title: string, body: string): Promise<{ number: number; url: string }>;
+  updatePr(pr: number, title: string, body: string): Promise<void>;
+  markReady(pr: number): Promise<void>;
+  prState(pr: number): Promise<PrState>;
+  /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
+  changedFiles(worktree: string): Promise<string[]>;
+  /** `git log <default>..HEAD --oneline`. */
+  log(worktree: string): Promise<string>;
+  /** What branches are compared against, e.g. `origin/main`. */
+  diffBase(): Promise<string>;
+}
+
+export const STICKY_MARKER = '<!-- werk:sticky -->';

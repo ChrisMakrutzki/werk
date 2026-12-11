@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { type Effect, type Event, transition, TransitionError } from '../src/machine.js';
+import type { IntakeResult, ReviewResult } from '../src/results.js';
+import { type Job, newJob, type Stage } from '../src/types.js';
+import { config } from './helpers.js';
+
+const cfg = config();
+const accept: IntakeResult = { verdict: 'accept', type: 'fix', slug: 'fix-login', risk: 'low', flags: [] };
+const approve: ReviewResult = { verdict: 'approve', findings: [] };
+const changes: ReviewResult = { verdict: 'changes', findings: [{ file: 'a.ts', line: 3, severity: 'must', summary: 'bug' }] };
+
+function job(stage: Stage, over: Partial<Job> = {}): Job {
+  return { ...newJob(7), stage, intake: accept, branch: 'fix/fix-login-#7', ...over };
+}
+
+const types = (effects: Effect[]) => effects.map((e) => e.type);
+
+interface Row {
+  name: string;
+  from: Job;
+  event: Event;
+  to: Stage;
+  effects: Effect['type'][];
+  check?: (j: Job, effects: Effect[]) => void;
+  config?: ReturnType<typeof config>;
+}
+
+const rows: Row[] = [
+  { name: 'claim: ready → intake', from: job('ready'), event: { type: 'claim' }, to: 'intake', effects: [] },
+  { name: 'claim: needs-info → intake', from: job('needs-info'), event: { type: 'claim' }, to: 'intake', effects: [] },
+  {
+    name: 'intake accept → spec, branch from template',
+    from: job('intake', { branch: undefined }),
+    event: { type: 'intake', result: accept },
+    to: 'spec',
+    effects: [],
+    check: (j) => assert.equal(j.branch, 'fix/fix-login-#7'),
+  },
+  {
+    name: 'intake needs-info → comment the question, wait',
+    from: job('intake'),
+    event: { type: 'intake', result: { verdict: 'needs-info', message: 'Which browser?' } },
+    to: 'needs-info',
+    effects: ['comment'],
+    check: (_, e) => assert.deepEqual(e[0], { type: 'comment', body: 'Which browser?' }),
+  },
+  {
+    name: 'intake reject → comment the reason, end',
+    from: job('intake'),
+    event: { type: 'intake', result: { verdict: 'reject', message: 'Duplicate of #3' } },
+    to: 'rejected',
+    effects: ['comment'],
+  },
+  {
+    name: 'spec, approval none → build, spec posted and kept, worktree created',
+    from: job('spec'),
+    event: { type: 'spec', result: { spec_markdown: '# Spec' } },
+    to: 'build',
+    effects: ['write-spec', 'comment', 'create-worktree'],
+  },
+  {
+    name: 'spec, approval human → spec-review',
+    config: config({ spec: { approval: 'human' } }),
+    from: job('spec'),
+    event: { type: 'spec', result: { spec_markdown: '# Spec' } },
+    to: 'spec-review',
+    effects: ['write-spec', 'comment'],
+  },
+  { name: 'spec-review approved → build', from: job('spec-review'), event: { type: 'approved' }, to: 'build', effects: ['create-worktree'] },
+  {
+    name: 'build done → gate, PR text kept',
+    from: job('build', { worktree: '/w' }),
+    event: { type: 'build', result: { verdict: 'done', pr_title: 'T', pr_body: 'B' } },
+    to: 'gate',
+    effects: [],
+    check: (j) => assert.deepEqual(j.prText, { pr_title: 'T', pr_body: 'B' }),
+  },
+  {
+    name: 'build blocked → needs-human, resume returns to build',
+    from: job('build', { worktree: '/w' }),
+    event: { type: 'build', result: { verdict: 'blocked', message: 'need a key' } },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'build'), assert.equal(j.reason, 'need a key')),
+  },
+  {
+    name: 'gate pass, no PR → push, create draft PR, review (routed later)',
+    from: job('gate', { worktree: '/w' }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'create-pr'],
+    check: (j) => assert.equal(j.review.pending, null),
+  },
+  {
+    name: 'gate pass with PR → push, update PR text',
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'update-pr'],
+  },
+  {
+    name: 'gate pass resets gate_attempts and clears feedback',
+    from: job('gate', { worktree: '/w', counters: { gate_attempts: 2, review_rounds: 0 }, feedback: { kind: 'gate', log: 'x' } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'create-pr'],
+    check: (j) => (assert.equal(j.counters.gate_attempts, 0), assert.equal(j.feedback, undefined)),
+  },
+  {
+    name: 'gate fail → build with the log',
+    from: job('gate', { worktree: '/w' }),
+    event: { type: 'gate', pass: false, log: 'FAIL x' },
+    to: 'build',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.feedback, { kind: 'gate', log: 'FAIL x' }), assert.equal(j.counters.gate_attempts, 1)),
+  },
+  {
+    name: 'gate fail with attempts spent → needs-human',
+    from: job('gate', { worktree: '/w', counters: { gate_attempts: 2, review_rounds: 0 } }),
+    event: { type: 'gate', pass: false, log: 'FAIL' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.counters.gate_attempts, 3), assert.equal(j.left, 'gate')),
+  },
+  {
+    name: 'review all approve → PR ready, ready-to-merge',
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: { type: 'review', results: { code: approve, ux: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+  },
+  {
+    name: 'review any changes → build with merged findings',
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: {
+      type: 'review',
+      results: { code: changes, ux: { verdict: 'approve', findings: [{ file: 'b.ts', line: 1, severity: 'should', summary: 'nit' }] } },
+    },
+    to: 'build',
+    effects: [],
+    check: (j) => {
+      assert.equal(j.counters.review_rounds, 1);
+      assert.equal(j.feedback?.kind, 'review');
+      if (j.feedback?.kind !== 'review') return;
+      assert.deepEqual(
+        j.feedback.findings.map((f) => `${f.reviewer}:${f.severity}`),
+        ['code:must', 'ux:should'],
+      );
+      assert.deepEqual(j.review.verdicts, { code: 'changes', ux: 'approve' });
+    },
+  },
+  {
+    name: 'review changes with rounds spent → needs-human',
+    from: job('review', { worktree: '/w', counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code'] } }),
+    event: { type: 'review', results: { code: changes } },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'review'), assert.deepEqual(j.review.pending, ['code'])),
+  },
+  {
+    name: 'after a fix, review reruns only reviewers whose last verdict was changes',
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: { code: 'changes', ux: 'approve', security: 'changes' }, pending: null } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'update-pr'],
+    check: (j) => assert.deepEqual(j.review.pending, ['code', 'security']),
+  },
+  {
+    name: 'ready-to-merge merged → remove worktree, done',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' } }),
+    event: { type: 'merged' },
+    to: 'done',
+    effects: ['remove-worktree'],
+    check: (j, e) => (assert.equal(j.worktree, undefined), assert.deepEqual(e[0], { type: 'remove-worktree', path: '/w', branch: 'fix/fix-login-#7' })),
+  },
+  {
+    name: 'resume → the stage it left, counters reset',
+    from: job('needs-human', { left: 'gate', worktree: '/w', counters: { gate_attempts: 3, review_rounds: 1 } }),
+    event: { type: 'resume' },
+    to: 'gate',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.counters, { gate_attempts: 0, review_rounds: 0 }), assert.equal(j.left, undefined)),
+  },
+  {
+    name: 'resume into build keeps the worktree',
+    from: job('needs-human', { left: 'build', worktree: '/w' }),
+    event: { type: 'resume' },
+    to: 'build',
+    effects: [],
+  },
+];
+
+describe('transition', () => {
+  for (const row of rows) {
+    it(row.name, () => {
+      const before = structuredClone(row.from);
+      const { job: after, effects } = transition(row.from, row.event, row.config ?? cfg);
+      assert.equal(after.stage, row.to);
+      assert.deepEqual(types(effects), row.effects);
+      assert.deepEqual(row.from, before, 'transition must not mutate its input');
+      row.check?.(after, effects);
+    });
+  }
+
+  it('walks the gate limit: two fails return to build, the third goes to needs-human', () => {
+    let j = job('gate', { worktree: '/w' });
+    const stages: Stage[] = [];
+    for (let i = 0; i < 3; i++) {
+      j = transition(j, { type: 'gate', pass: false, log: `fail ${i}` }, cfg).job;
+      stages.push(j.stage);
+      if (j.stage === 'build') j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+    }
+    assert.deepEqual(stages, ['build', 'build', 'needs-human']);
+  });
+
+  it('walks the review limit: one fix round, then needs-human', () => {
+    let j = job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } });
+    j = transition(j, { type: 'review', results: { code: changes, ux: approve } }, cfg).job;
+    assert.equal(j.stage, 'build');
+    j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+    j = transition(j, { type: 'gate', pass: true, log: '' }, cfg).job;
+    assert.deepEqual(j.review.pending, ['code']);
+    j = transition(j, { type: 'review', results: { code: changes } }, cfg).job;
+    assert.equal(j.stage, 'needs-human');
+  });
+
+  it('a reviewer that approves after a fix is not rerun', () => {
+    let j = job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } });
+    j = transition(j, { type: 'review', results: { code: changes, ux: changes } }, config({ limits: { review_rounds: 5 } })).job;
+    j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+    j = transition(j, { type: 'gate', pass: true, log: '' }, cfg).job;
+    j = transition(j, { type: 'review', results: { code: approve, ux: changes } }, config({ limits: { review_rounds: 5 } })).job;
+    j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+    j = transition(j, { type: 'gate', pass: true, log: '' }, cfg).job;
+    assert.deepEqual(j.review.pending, ['ux']);
+  });
+
+  it('rejects an event the stage does not take', () => {
+    assert.throws(() => transition(job('build'), { type: 'merged' }, cfg), TransitionError);
+    assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
+  });
+
+  it('rejects a review event missing a pending reviewer', () => {
+    const j = job('review', { review: { verdicts: {}, pending: ['code', 'ux'] } });
+    assert.throws(() => transition(j, { type: 'review', results: { code: approve } }, cfg), /missing for: ux/);
+  });
+});

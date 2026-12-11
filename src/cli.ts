@@ -1,0 +1,153 @@
+#!/usr/bin/env node
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { ConfigError, loadConfig } from './config.js';
+import { doctor } from './doctor.js';
+import * as engine from './engine.js';
+import { UsageError } from './engine.js';
+import { TransitionError } from './machine.js';
+
+const USAGE = `werk: turns board issues into reviewed pull requests
+
+Usage: werk [-C <dir>] [--json] <command> [args]
+
+Commands:
+  doctor                                   check config, gh auth, board, runner, gate; names every failure
+  next [--only <issue>]                    reconcile, claim ready issues, print ready actions
+  report <issue> [--session <handle>] [--reviewer <name>]
+                                           validate the stage's result file and transition
+  gate <issue>                             run the gate in the job's worktree and transition
+  status                                   every job: stage, counters, worktree, PR, what it waits for
+  resume <issue>                           take a job out of needs-human
+  drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
+
+Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
+
+/** The nearest directory upwards holding .werk/config.toml, else dir itself. */
+function findRoot(dir: string): string {
+  for (let d = resolve(dir); ; d = dirname(d)) {
+    if (existsSync(join(d, '.werk', 'config.toml'))) return d;
+    if (dirname(d) === d) return resolve(dir);
+  }
+}
+
+function issueArg(positionals: string[], cmd: string): number {
+  const raw = positionals[1];
+  const n = Number(raw?.replace(/^#/, ''));
+  if (!raw || !Number.isInteger(n) || n <= 0) throw new UsageError(`${cmd} needs an issue number`);
+  return n;
+}
+
+function printHuman(cmd: string, out: unknown): void {
+  if (cmd === 'next') {
+    const actions = out as engine.Action[];
+    if (!actions.length) return console.log('no actions');
+    for (const a of actions) {
+      const who = a.kind === 'exec' ? a.command : `${a.reviewer ? `${a.reviewer} reviewer, ` : ''}profile ${a.agent!.profile}`;
+      console.log(`#${a.issue} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
+    }
+    return;
+  }
+  if (cmd === 'status') {
+    const jobs = out as ReturnType<typeof engine.status>;
+    if (!jobs.length) return console.log('no jobs');
+    for (const j of jobs) {
+      const extra = [
+        `gate ${j.counters.gate_attempts}`,
+        `review ${j.counters.review_rounds}`,
+        j.pr ? `PR ${j.pr.url}` : null,
+        j.worktree,
+      ].filter(Boolean);
+      console.log(`#${j.issue} ${j.stage} (${extra.join(', ')})${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
+    }
+    return;
+  }
+  if (cmd === 'drop') {
+    const d = out as Awaited<ReturnType<typeof engine.drop>>;
+    for (const s of d.steps) console.log(`${d.dry_run ? 'would ' : ''}${s}`);
+    return;
+  }
+  const r = out as { issue: number; stage: string; waiting_for?: string[]; pass?: boolean; log?: string };
+  const gate = r.pass === undefined ? '' : `gate ${r.pass ? 'passed' : 'failed'} (log ${r.log}); `;
+  const waiting = r.waiting_for ? `; waiting for ${r.waiting_for.join(', ')}` : '';
+  console.log(`#${r.issue}: ${gate}now ${r.stage}${waiting}`);
+}
+
+async function main(argv: string[]): Promise<number> {
+  let json = false;
+  try {
+    const { values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        C: { type: 'string', short: 'C' },
+        json: { type: 'boolean' },
+        only: { type: 'string' },
+        session: { type: 'string' },
+        reviewer: { type: 'string' },
+        'dry-run': { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+    });
+    json = values.json ?? false;
+    const cmd = positionals[0];
+    if (values.help || !cmd) {
+      console.log(USAGE);
+      return cmd || values.help ? 0 : 2;
+    }
+
+    const root = findRoot(values.C ?? process.cwd());
+    if (cmd === 'doctor') {
+      const checks = await doctor(root);
+      if (json) console.log(JSON.stringify(checks, null, 2));
+      else for (const c of checks) console.log(`${c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}`);
+      return checks.every((c) => c.ok) ? 0 : 1;
+    }
+    const ctx = engine.makeCtx(root, loadConfig(root));
+    let out: unknown;
+    switch (cmd) {
+      case 'next': {
+        const only = values.only === undefined ? undefined : Number(values.only.replace(/^#/, ''));
+        if (only !== undefined && (!Number.isInteger(only) || only <= 0)) throw new UsageError('--only needs an issue number');
+        out = await engine.next(ctx, only);
+        break;
+      }
+      case 'report':
+        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
+        break;
+      case 'gate': {
+        const r = await engine.gate(ctx, issueArg(positionals, cmd));
+        out = r;
+        print(cmd, out, json);
+        return r.pass ? 0 : 1;
+      }
+      case 'status':
+        out = engine.status(ctx);
+        break;
+      case 'resume':
+        out = await engine.resume(ctx, issueArg(positionals, cmd));
+        break;
+      case 'drop':
+        out = await engine.drop(ctx, issueArg(positionals, cmd), values['dry-run'] ?? false);
+        break;
+      default:
+        throw new UsageError(`unknown command "${cmd}"\n\n${USAGE}`);
+    }
+    print(cmd, out, json);
+    return 0;
+  } catch (e) {
+    const usage = e instanceof UsageError || e instanceof ConfigError || e instanceof TransitionError || String((e as { code?: unknown }).code).startsWith('ERR_PARSE_ARGS');
+    const message = (e as Error).message;
+    if (json) console.log(JSON.stringify({ error: message }));
+    else console.error(`werk: ${message}`);
+    return usage ? 2 : 1;
+  }
+}
+
+function print(cmd: string, out: unknown, json: boolean): void {
+  if (json) console.log(JSON.stringify(out, null, 2));
+  else printHuman(cmd, out);
+}
+
+process.exitCode = await main(process.argv.slice(2));

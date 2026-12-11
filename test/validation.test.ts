@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
+import { agentSpec } from '../src/engine.js';
+import { type IntakeResult, parseResult } from '../src/results.js';
+import { reviewerProfile, routeReviewers } from '../src/routing.js';
+import { BASE_CONFIG, config } from './helpers.js';
+
+describe('config', () => {
+  it('fills defaults', () => {
+    const c = parseConfig({ ...BASE_CONFIG, limits: undefined });
+    assert.deepEqual(c.limits, { gate_attempts: 3, review_rounds: 2 });
+    assert.equal(c.spec.approval, 'none');
+    assert.equal(c.merge.auto, 'never');
+    assert.equal(c.gate.timeout, 20 * 60e3);
+    assert.equal(c.runner, 'auto');
+  });
+
+  it('parses durations', () => {
+    assert.equal(config({ gate: { command: 'x', timeout: '90s' } }).gate.timeout, 90e3);
+    assert.throws(() => config({ gate: { command: 'x', timeout: '20 minutes' } }), ConfigError);
+  });
+
+  it('names every reference to a missing profile', () => {
+    const bad = { ...BASE_CONFIG, stages: { ...BASE_CONFIG.stages, build: { agent: 'nope' } }, reviewers: [{ name: 'code', agent: 'gone' }] };
+    assert.throws(
+      () => parseConfig(bad),
+      (e: Error) => /stages\.build\.agent: no agent profile named "nope"/.test(e.message) && /reviewers\.0\.agent: no agent profile named "gone"/.test(e.message),
+    );
+  });
+
+  it('requires exactly one of model and command', () => {
+    assert.throws(() => config({ agents: { ...BASE_CONFIG.agents, x: {} } }), /exactly one/);
+    assert.throws(() => config({ agents: { ...BASE_CONFIG.agents, x: { model: 'a', command: 'b' } } }), /exactly one/);
+    assert.throws(() => config({ agents: { ...BASE_CONFIG.agents, x: { model: 'a', resume: 'b' } } }), /"resume" needs "command"/);
+  });
+
+  it('rejects merge.auto = low-risk as not implemented', () => {
+    assert.throws(() => config({ merge: { auto: 'low-risk' } }), /not implemented yet/);
+  });
+
+  it('requires the code reviewer', () => {
+    assert.throws(() => config({ reviewers: [{ name: 'ux', agent: 'fast' }] }), /reviewer named "code"/);
+  });
+
+  it('rejects unknown keys', () => {
+    assert.throws(() => config({ concurency: 2 }), /concurency|Unrecognized/);
+  });
+
+  it('merges local overrides key by key', () => {
+    const merged = deepMerge({ agents: { fast: { model: 'a' }, strong: { model: 'b' } } }, { agents: { fast: { model: 'c' } } });
+    assert.deepEqual(merged, { agents: { fast: { model: 'c' }, strong: { model: 'b' } } });
+  });
+});
+
+describe('results', () => {
+  it('requires a message for needs-info, reject and blocked', () => {
+    assert.equal(parseResult('intake', '{"verdict":"needs-info"}').ok, false);
+    assert.equal(parseResult('intake', '{"verdict":"reject","message":"no"}').ok, true);
+    assert.equal(parseResult('build', '{"verdict":"blocked"}').ok, false);
+  });
+
+  it('requires type, slug and risk to accept', () => {
+    const r = parseResult('intake', '{"verdict":"accept"}');
+    assert.equal(r.ok, false);
+    assert.match(!r.ok ? r.error : '', /type.*slug.*risk/s);
+    assert.equal(parseResult('intake', '{"verdict":"accept","type":"fix","slug":"Bad Slug","risk":"low"}').ok, false);
+  });
+
+  it('only must findings force changes', () => {
+    const should = '[{"file":"a","line":1,"severity":"should","summary":"s"}]';
+    const must = '[{"file":"a","line":1,"severity":"must","summary":"s"}]';
+    assert.equal(parseResult('review', `{"verdict":"approve","findings":${should}}`).ok, true);
+    assert.equal(parseResult('review', `{"verdict":"changes","findings":${should}}`).ok, false);
+    assert.equal(parseResult('review', `{"verdict":"approve","findings":${must}}`).ok, false);
+    assert.equal(parseResult('review', `{"verdict":"changes","findings":${must}}`).ok, true);
+  });
+
+  it('reports invalid JSON', () => {
+    const r = parseResult('spec', '{');
+    assert.equal(r.ok, false);
+    assert.match(!r.ok ? r.error : '', /not valid JSON/);
+  });
+});
+
+describe('review routing', () => {
+  const cfg = config();
+  const intake: IntakeResult = { verdict: 'accept', type: 'fix', slug: 's', risk: 'low', flags: [] };
+
+  it('always runs the code reviewer', () => {
+    assert.deepEqual(routeReviewers(cfg, intake, ['README.md']), ['code']);
+  });
+  it('adds reviewers by flag', () => {
+    assert.deepEqual(routeReviewers(cfg, { ...intake, flags: ['security'] }, []), ['code', 'security']);
+  });
+  it('adds reviewers by path glob on the diff', () => {
+    assert.deepEqual(routeReviewers(cfg, intake, ['src/ui/button.tsx']), ['code', 'ux']);
+  });
+  it('uses agent_high_risk for high-risk jobs', () => {
+    const code = cfg.reviewers.find((r) => r.name === 'code')!;
+    assert.equal(reviewerProfile(code, intake), 'fast');
+    assert.equal(reviewerProfile(code, { ...intake, risk: 'high' }), 'balanced');
+  });
+});
+
+describe('agent profiles', () => {
+  it('passes a model through untouched', () => {
+    assert.deepEqual(agentSpec('fast', { model: 'x y' }, {}, null), { profile: 'fast', model: 'x y' });
+  });
+  it('fills command placeholders, quoted', () => {
+    const s = agentSpec('o', { command: 'a --p {prompt_file} {worktree}', resume: 'a r {session} {prompt_file}' }, { prompt_file: '/x y/p.md', worktree: '/w' }, null);
+    assert.deepEqual(s, { profile: 'o', command: "a --p '/x y/p.md' /w" });
+    const r = agentSpec('o', { command: 'a', resume: 'a r {session} {prompt_file}' }, { prompt_file: '/p.md' }, 'abc');
+    assert.equal(r.resume, 'a r abc /p.md');
+  });
+});
+
+describe('exec helpers', () => {
+  it('reads the first word of a command line', async () => {
+    const { firstWord } = await import('../src/exec.js');
+    assert.equal(firstWord('  codex exec --x'), 'codex');
+    assert.equal(firstWord("'/opt/my agent' run"), '/opt/my agent');
+    assert.equal(firstWord('./checks.sh'), './checks.sh');
+  });
+});
