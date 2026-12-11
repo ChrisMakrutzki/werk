@@ -252,3 +252,11 @@ export function detailLines(s: Snapshot, row: JobRow, live: Live): string[] {
 export function fullGateLog(root: string, issue: number): string[] {
   return readTail(gateLogFile(root, issue), 0) ?? ['(no gate log yet)'];
 }
+
+/** A tab's label: the project, its jobs in progress, and a mark when a person or a builder waits. */
+export function tabLabel(model: { snap: Snapshot; live: Live }): string {
+  const rows = jobRows(model.snap, model.live, false);
+  const needs = runningAgents(model.snap.entries, model.live).some((a) => a.status && palStatus(a.status) === 'needs you');
+  const person = rows.some((r) => r.actor === 'person');
+  return `${model.snap.project} ${rows.length}${needs ? ' · needs you' : person ? ' · waiting on you' : ''}`;
+}

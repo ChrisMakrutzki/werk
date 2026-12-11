@@ -7,7 +7,7 @@ import { after, describe, it, snapshot } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createTestApp } from 'tui';
 import type { JournalEntry } from '../src/journal.js';
-import { type DashActions, dashboardKeys, drawDashboard, newUi, wrapLogLine } from '../src/views/dashboard.js';
+import { type DashActions, dashboardKeys, drawDashboard, drawProjects, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
 import { emptyLive, palBuilders, runningAgents } from '../src/views/model.js';
 import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
@@ -207,5 +207,37 @@ describe('pal builders', () => {
       [10, { id: 'b1', status: 'needs you' }],
       [11, { id: 'b3', status: 'working' }],
     ]);
+  });
+});
+
+describe('dashboard across projects', () => {
+  it('a tab per project; [ ] and digits switch, keys act on the open one', () => {
+    const calls: string[] = [];
+    const tab = (name: string, jobs: boolean): ProjectTab => {
+      const { snap, live, root } = fixtureProject();
+      roots.push(root);
+      const model = { snap: { ...snap, project: name, jobs: jobs ? snap.jobs : [] }, live: jobs ? live : emptyLive() };
+      return { model, ui: newUi(), actions: { quit: () => calls.push(`quit ${name}`), openUrl: (u) => calls.push(`open ${name} ${u}`), goSpace: () => {} } };
+    };
+    const tabs = [tab('pal', false), tab('werk-sandbox', true)];
+    const multi: MultiUi = { current: 0 };
+    const app = createTestApp({ columns: 120, rows: 34, view: (f) => drawProjects(f, tabs, multi), keys: (k) => projectsKeys(k, tabs, multi) });
+    app.settle();
+    const top = () => app.screen()[0]!;
+    assert.match(top(), /1 pal 0.*2 werk-sandbox 9 · needs you/);
+    assert.match(app.screen().join('\n'), / werk  pal /);
+    assert.match(app.screen().join('\n'), /\[ \] project · tab pane/);
+    app.press(']');
+    app.settle();
+    assert.match(app.screen().join('\n'), / werk  werk-sandbox /);
+    assert.match(app.screen().join('\n'), /Issue 13 in build/);
+    app.press('1');
+    app.settle();
+    assert.equal(multi.current, 0);
+    app.press('[');
+    app.settle();
+    assert.equal(multi.current, 1, '[ wraps around');
+    app.press('q');
+    assert.deepEqual(calls, ['quit werk-sandbox']);
   });
 });

@@ -1,0 +1,149 @@
+// `werk log --stats`: first run metrics from the journal. Time per stage, gate runs and review rounds per
+// job, merges per day. Pure: entries in, numbers out.
+
+import type { JournalEntry } from './journal.js';
+import { STAGE_KIND, type Stage } from './types.js';
+
+export interface StageStat {
+  stage: Stage;
+  /** Finished stays: a transition into the stage, then one out of it. */
+  stays: number;
+  total_ms: number;
+  mean_ms: number;
+  max_ms: number;
+}
+
+export interface JobStat {
+  issue: number;
+  title: string;
+  /** Where the job is at the journal's end. */
+  stage: Stage | null;
+  /** Finished time per stage, summed over its stays. */
+  stage_ms: Partial<Record<Stage, number>>;
+  builds: number;
+  gate_runs: number;
+  gate_failures: number;
+  /** Review rounds finished: each `review` transition. */
+  review_rounds: number;
+  /** From the claim to done, for jobs that got there. */
+  lead_ms: number | null;
+}
+
+export interface Stats {
+  stages: StageStat[];
+  jobs: JobStat[];
+  /** Jobs that reached done per local day, by how: merged by a person or by werk. */
+  merges: { day: string; by_person: number; by_werk: number }[];
+}
+
+function day(iso: string): string {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+export function stats(entries: JournalEntry[]): Stats {
+  const jobs = new Map<number, JobStat & { entered: string | null; claimed: string | null }>();
+  const job = (issue: number) => {
+    let j = jobs.get(issue);
+    if (!j) {
+      j = { issue, title: '', stage: null, stage_ms: {}, builds: 0, gate_runs: 0, gate_failures: 0, review_rounds: 0, lead_ms: null, entered: null, claimed: null };
+      jobs.set(issue, j);
+    }
+    return j;
+  };
+  const stays = new Map<Stage, number[]>();
+  const merges = new Map<string, { by_person: number; by_werk: number }>();
+
+  for (const e of entries) {
+    const j = job(e.issue);
+    switch (e.kind) {
+      case 'claimed':
+        j.title = e.title;
+        j.claimed = e.at;
+        break;
+      case 'gate':
+        j.gate_runs++;
+        if (!e.pass) j.gate_failures++;
+        break;
+      case 'dropped':
+        j.stage = null;
+        j.entered = null;
+        break;
+      case 'transition': {
+        // A stay ends here when the journal saw it start; the first transition of a job (or of one older than
+        // the journal) starts a stay without ending one.
+        if (j.entered && j.stage === e.from) {
+          const ms = Date.parse(e.at) - Date.parse(j.entered);
+          j.stage_ms[e.from] = (j.stage_ms[e.from] ?? 0) + ms;
+          if (!stays.has(e.from)) stays.set(e.from, []);
+          stays.get(e.from)!.push(ms);
+        }
+        if (e.to === 'build') j.builds++;
+        if (e.event === 'review') j.review_rounds++;
+        if (e.to === 'done') {
+          const m = merges.get(day(e.at)) ?? { by_person: 0, by_werk: 0 };
+          if (e.event === 'auto-merge') m.by_werk++;
+          else m.by_person++;
+          merges.set(day(e.at), m);
+          if (j.claimed) j.lead_ms = Date.parse(e.at) - Date.parse(j.claimed);
+        }
+        j.stage = e.to;
+        j.entered = STAGE_KIND[e.to] === 'end' ? null : e.at;
+        break;
+      }
+    }
+  }
+
+  const order = Object.keys(STAGE_KIND) as Stage[];
+  return {
+    stages: order
+      .filter((s) => stays.has(s))
+      .map((stage) => {
+        const ms = stays.get(stage)!;
+        const total = ms.reduce((a, b) => a + b, 0);
+        return { stage, stays: ms.length, total_ms: total, mean_ms: Math.round(total / ms.length), max_ms: Math.max(...ms) };
+      }),
+    jobs: [...jobs.values()].sort((a, b) => a.issue - b.issue).map(({ entered: _e, claimed: _c, ...j }) => j),
+    merges: [...merges].sort(([a], [b]) => a.localeCompare(b)).map(([d, m]) => ({ day: d, ...m })),
+  };
+}
+
+export function duration(ms: number | null): string {
+  if (ms === null) return '';
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m${String(s % 60).padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h${String(m % 60).padStart(2, '0')}m` : `${Math.floor(h / 24)}d${String(h % 24).padStart(2, '0')}h`;
+}
+
+function table(head: string[], rows: string[][], right: number[]): string[] {
+  const widths = head.map((h, i) => Math.max(h.length, ...rows.map((r) => [...(r[i] ?? '')].length)));
+  const line = (cells: string[]) =>
+    cells
+      .map((c, i) => (right.includes(i) ? c.padStart(widths[i]!) : c.padEnd(widths[i]!)))
+      .join('  ')
+      .trimEnd();
+  return [line(head), ...rows.map(line)];
+}
+
+export function describeStats(s: Stats): string {
+  const out: string[] = [];
+  out.push('Time per stage (finished stays)');
+  out.push(...(s.stages.length ? table(['stage', 'stays', 'mean', 'max', 'total'], s.stages.map((x) => [x.stage, String(x.stays), duration(x.mean_ms), duration(x.max_ms), duration(x.total_ms)]), [1, 2, 3, 4]).map((l) => `  ${l}`) : ['  none yet']));
+  out.push('', 'Jobs');
+  out.push(
+    ...(s.jobs.length
+      ? table(
+          ['issue', 'now', 'builds', 'gate runs', 'gate failed', 'review rounds', 'claim to done', 'title'],
+          s.jobs.map((j) => [`#${j.issue}`, j.stage ?? '', String(j.builds), String(j.gate_runs), String(j.gate_failures), String(j.review_rounds), duration(j.lead_ms), j.title]),
+          [2, 3, 4, 5, 6],
+        ).map((l) => `  ${l}`)
+      : ['  none yet']),
+  );
+  out.push('', 'Merges per day');
+  out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));
+  return out.join('\n');
+}

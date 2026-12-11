@@ -108,15 +108,13 @@ function capped(lines: Span[][]): Span[][] {
 function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number): Span[] {
   if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   const status = a.status ? palStatus(a.status) : 'running';
-  if (narrow) {
-    return status === 'needs you'
-      ? [{ text: `#${job.issue}`, role: 'bold' }, { text: ' needs you', role: 'warn' }]
-      : [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: `p:${profile}` }];
-  }
+  // A builder waiting on a person must read in full, so it goes without its age.
+  if (status === 'needs you') return [{ text: `#${job.issue}`, role: 'bold' }, { text: narrow ? ' needs you' : ' ◆ needs you', role: 'you' }];
+  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: `p:${profile}` }];
   return [
     { text: `#${job.issue}`, role: 'bold' },
     { text: ` ${age(a.started, now)} ` },
-    { text: status === 'needs you' ? status : `${spin(tick)} ${status}`, role: status === 'needs you' ? 'you' : `p:${profile}` },
+    { text: `${spin(tick)} ${status}`, role: `p:${profile}` },
   ];
 }
 
@@ -324,7 +322,13 @@ export function layout(input: FactoryInput): Diagram {
   let prev: FlowNode | null = null;
   for (const n of nodes) {
     const nw = nodeWidth(n);
-    if (row.length && (n.row || x + GAP + nw > right)) {
+    if (row.length && !n.row && x + GAP + nw > right && n === nodes.at(-1) && prev?.kind === 'box' && prev.box.w >= nw) {
+      // The last box (done) that does not fit beside merge goes under it, not onto a row of its own.
+      const p = prev.box;
+      place(n, p.x, p.y + p.h + 2);
+      paths.push({ points: [[p.x + 2, p.y + p.h], [p.x + 2, p.y + p.h + 1]], arrow: true });
+      rowBottom = Math.max(rowBottom, p.y + p.h + 1 + nodeHeight(n));
+    } else if (row.length && (n.row || x + GAP + nw > right)) {
       // Wrap: down from the last node, left along a gap row, down into the next.
       const nextY = rowBottom + 4;
       place(n, left, nextY);

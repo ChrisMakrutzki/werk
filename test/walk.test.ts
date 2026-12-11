@@ -331,6 +331,18 @@ describe('walk from ready to done', () => {
     assert.equal(first((e) => e.effect === 'create-pr').pr.url, 'fixture://pr/1000');
   });
 
+  it('log --stats counts the walk', () => {
+    const s = ok('log', '7', '--stats');
+    const [j] = s.jobs;
+    assert.deepEqual([j.issue, j.stage, j.builds, j.gate_runs, j.gate_failures, j.review_rounds], [7, 'done', 4, 4, 1, 3]);
+    assert.ok(j.lead_ms >= 0);
+    assert.deepEqual(
+      Object.fromEntries(s.stages.map((x: any) => [x.stage, x.stays])),
+      { intake: 1, spec: 1, build: 4, gate: 4, review: 3, 'ready-to-merge': 2 },
+    );
+    assert.equal(s.merges.reduce((n: number, m: any) => n + m.by_person, 0), 1, 'a person merged it');
+  });
+
   it('log filters by issue and time; status says since when', () => {
     assert.deepEqual(ok('log', '7', '--since', '1h').length, ok('log', '7').length);
     assert.deepEqual(ok('log', '--since', '0s').length, 0);
@@ -441,6 +453,18 @@ describe('waiting and limits', () => {
     ok('drop', '9');
     assert.equal(ok('log', '9').at(-1).kind, 'dropped');
     assert.ok(!existsSync(join(root, '.werk', 'state', '9.json')));
+  });
+
+  it('factory --print takes folders: a section for each project, the others skipped', () => {
+    const print = (...dirs: string[]) => spawnSync(process.execPath, [CLI, '-C', root, 'factory', '--print', '--width', '80', ...dirs], { encoding: 'utf8' });
+    const one = print();
+    assert.equal(one.status, 0, one.stderr);
+    assert.doesNotMatch(one.stdout, /^── /m, 'one project, no heading');
+    const two = print(root, fixture(), root);
+    assert.equal(two.status, 0, two.stderr);
+    const name = root.split('/').pop()!;
+    assert.equal(two.stdout.split('\n').filter((l) => l === `── ${name} ──`).length, 2, 'the folder without .werk/config.toml is skipped');
+    assert.equal(print(fixture()).status, 2);
   });
 
   it('usage errors exit 2', () => {
