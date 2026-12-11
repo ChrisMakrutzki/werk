@@ -1,0 +1,133 @@
+// Fakes backed by a fixture directory, for tests and dry walks:
+//   issues/<n>.json   {title, body, author, labels, comments, status, sticky?}
+//   prs/<n>.json      {number, branch, title, body, draft, state}
+//   changed/<issue>.txt  files the branch changed, one per line
+//   worktrees/<branch>/  created worktrees
+//   pushes.log
+
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Forge, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
+import type { Issue, Status } from './types.js';
+
+interface IssueFile extends Omit<Issue, 'number'> {
+  sticky?: string;
+}
+
+function readJson<T>(path: string): T {
+  return JSON.parse(readFileSync(path, 'utf8')) as T;
+}
+function writeJson(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
+}
+
+export class FixtureSource implements Source {
+  constructor(private dir: string) {}
+
+  private path(n: number) {
+    return join(this.dir, 'issues', `${n}.json`);
+  }
+  private read(n: number): IssueFile {
+    if (!existsSync(this.path(n))) throw new Error(`fixture has no issue #${n}`);
+    return readJson<IssueFile>(this.path(n));
+  }
+  private update(n: number, fn: (i: IssueFile) => void): void {
+    const i = this.read(n);
+    fn(i);
+    writeJson(this.path(n), i);
+  }
+
+  async ready(): Promise<Issue[]> {
+    const dir = join(this.dir, 'issues');
+    if (!existsSync(dir)) return [];
+    const ns = readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => Number(f.slice(0, -5)))
+      .sort((a, b) => a - b);
+    const all = await Promise.all(ns.map((n) => this.get(n)));
+    return all.filter((i) => i.status === 'ready');
+  }
+  async get(n: number): Promise<Issue> {
+    const { sticky: _, ...i } = this.read(n);
+    return { ...i, number: n };
+  }
+  async setStatus(n: number, status: Status): Promise<void> {
+    this.update(n, (i) => (i.status = status));
+  }
+  async comment(n: number, body: string): Promise<void> {
+    this.update(n, (i) => i.comments.push({ author: 'werk', body }));
+  }
+  async upsertSticky(n: number, body: string): Promise<void> {
+    this.update(n, (i) => (i.sticky = body));
+  }
+}
+
+export class FixtureWorktrees implements Worktrees {
+  constructor(private dir: string) {}
+
+  private path(branch: string) {
+    return join(this.dir, 'worktrees', branch.replaceAll('/', '-'));
+  }
+  async create(branch: string): Promise<string> {
+    const p = this.path(branch);
+    mkdirSync(p, { recursive: true });
+    return p;
+  }
+  async remove(path: string, _branch: string | undefined, opts: RemoveOptions): Promise<string> {
+    if (!opts.dryRun) rmSync(path, { recursive: true, force: true });
+    return `remove ${path}`;
+  }
+}
+
+interface PrFile {
+  number: number;
+  branch: string;
+  title: string;
+  body: string;
+  draft: boolean;
+  state: PrState;
+}
+
+export class FixtureForge implements Forge {
+  constructor(private dir: string) {}
+
+  private prPath(n: number) {
+    return join(this.dir, 'prs', `${n}.json`);
+  }
+  async defaultBranch(): Promise<string> {
+    return 'main';
+  }
+  async push(_worktree: string, branch: string): Promise<void> {
+    appendFileSync(join(this.dir, 'pushes.log'), `${branch}\n`);
+  }
+  async createDraftPr(_worktree: string, branch: string, title: string, body: string) {
+    const dir = join(this.dir, 'prs');
+    mkdirSync(dir, { recursive: true });
+    const number = 1000 + readdirSync(dir).length;
+    writeJson(this.prPath(number), { number, branch, title, body, draft: true, state: 'open' } satisfies PrFile);
+    return { number, url: `fixture://pr/${number}` };
+  }
+  async updatePr(pr: number, title: string, body: string): Promise<void> {
+    writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), title, body });
+  }
+  async markReady(pr: number): Promise<void> {
+    const p = readJson<PrFile>(this.prPath(pr));
+    p.draft = false;
+    writeJson(this.prPath(pr), p);
+  }
+  async prState(pr: number): Promise<PrState> {
+    return readJson<PrFile>(this.prPath(pr)).state;
+  }
+  async changedFiles(worktree: string): Promise<string[]> {
+    // The worktree dir name ends in "-#<issue>" with the default template; the fixture keys by issue.
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'changed', `${m[1]}.txt`) : '';
+    return p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
+  }
+  async log(): Promise<string> {
+    return '';
+  }
+  async diffBase(): Promise<string> {
+    return 'main';
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "name": "werk",
+  "version": "0.0.0",
+  "description": "Turns board issues into reviewed pull requests, driving coding agents through a deterministic state machine",
+  "type": "module",
+  "bin": {
+    "werk": "dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "tsc -p . && node --test 'dist/test/*.test.js'"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "smol-toml": "^1.9.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^7.0.2"
+  }
+}

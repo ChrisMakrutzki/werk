@@ -1,0 +1,129 @@
+import type { IntakeResult, ReviewFinding } from './results.js';
+
+export type Stage =
+  | 'ready'
+  | 'intake'
+  | 'spec'
+  | 'spec-review'
+  | 'build'
+  | 'gate'
+  | 'review'
+  | 'ready-to-merge'
+  | 'needs-human'
+  | 'needs-info'
+  | 'done'
+  | 'rejected';
+
+export type StageKind = 'agent' | 'exec' | 'human' | 'end';
+
+export const STAGE_KIND: Record<Stage, StageKind> = {
+  ready: 'human',
+  intake: 'agent',
+  spec: 'agent',
+  'spec-review': 'human',
+  build: 'agent',
+  gate: 'exec',
+  review: 'agent',
+  'ready-to-merge': 'human',
+  'needs-human': 'human',
+  'needs-info': 'human',
+  done: 'end',
+  rejected: 'end',
+};
+
+/** Stages that occupy a concurrency slot: something is working on the job. */
+export function isActive(stage: Stage): boolean {
+  const kind = STAGE_KIND[stage];
+  return kind === 'agent' || kind === 'exec';
+}
+
+/** werk's own statuses; config maps each to a board option. */
+export const STATUSES = [
+  'ready',
+  'in_progress',
+  'needs_info',
+  'spec_review',
+  'approved',
+  'needs_human',
+  'ready_to_merge',
+  'done',
+  'rejected',
+] as const;
+export type Status = (typeof STATUSES)[number];
+
+export function statusFor(stage: Stage): Status {
+  switch (stage) {
+    case 'ready':
+      return 'ready';
+    case 'needs-info':
+      return 'needs_info';
+    case 'spec-review':
+      return 'spec_review';
+    case 'needs-human':
+      return 'needs_human';
+    case 'ready-to-merge':
+      return 'ready_to_merge';
+    case 'done':
+      return 'done';
+    case 'rejected':
+      return 'rejected';
+    default:
+      return 'in_progress';
+  }
+}
+
+export interface Comment {
+  author: string;
+  body: string;
+}
+
+export interface Issue {
+  number: number;
+  title: string;
+  body: string;
+  author: string;
+  labels: string[];
+  comments: Comment[];
+  /** Board status mapped back to a werk status; null when the option maps to none. */
+  status: Status | null;
+}
+
+export type Feedback =
+  | { kind: 'gate'; log: string }
+  | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] };
+
+export interface Job {
+  issue: number;
+  stage: Stage;
+  /** For needs-human: the stage the job left, where resume returns it. */
+  left?: Stage;
+  /** Why the job waits (needs-human, needs-info). */
+  reason?: string;
+  intake?: IntakeResult;
+  branch?: string;
+  worktree?: string;
+  pr?: { number: number; url: string };
+  prText?: { pr_title: string; pr_body: string };
+  counters: { gate_attempts: number; review_rounds: number };
+  /** Material for the next build: the failing gate log or the review findings. */
+  feedback?: Feedback;
+  review: {
+    /** Last verdict per reviewer. */
+    verdicts: Record<string, 'approve' | 'changes'>;
+    /** Reviewers of the current round; null until routed. */
+    pending: string[] | null;
+  };
+  /** Session handles by key: a stage name, or `review:<reviewer>`. */
+  sessions: Record<string, string>;
+  updated?: string;
+}
+
+export function newJob(issue: number): Job {
+  return {
+    issue,
+    stage: 'ready',
+    counters: { gate_attempts: 0, review_rounds: 0 },
+    review: { verdicts: {}, pending: null },
+    sessions: {},
+  };
+}

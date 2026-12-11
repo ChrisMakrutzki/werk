@@ -1,0 +1,147 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { parse as parseToml } from 'smol-toml';
+import { z } from 'zod';
+import { STATUSES } from './types.js';
+
+export class ConfigError extends Error {}
+
+const Duration = z
+  .string()
+  .regex(/^\d+(ms|s|m|h)$/, 'duration like "90s", "20m" or "1h"')
+  .transform((s) => {
+    const m = /^(\d+)(ms|s|m|h)$/.exec(s)!;
+    return Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'];
+  });
+
+const Profile = z
+  .object({
+    model: z.string().optional(),
+    command: z.string().optional(),
+    resume: z.string().optional(),
+  })
+  .strict()
+  .superRefine((p, ctx) => {
+    if ((p.model === undefined) === (p.command === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'a profile has exactly one of "model" and "command"' });
+    }
+    if (p.resume !== undefined && p.command === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['resume'], message: '"resume" needs "command"' });
+    }
+  });
+export type Profile = z.infer<typeof Profile>;
+
+const Stage = z.object({ agent: z.string(), skills: z.array(z.string()).default([]) }).strict();
+
+const Reviewer = z
+  .object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'reviewer name must be lowercase letters, digits and dashes'),
+    agent: z.string(),
+    agent_high_risk: z.string().optional(),
+    flags: z.array(z.string()).default([]),
+    paths: z.array(z.string()).default([]),
+    skills: z.array(z.string()).default([]),
+  })
+  .strict();
+export type Reviewer = z.infer<typeof Reviewer>;
+
+const Source = z.discriminatedUnion('kind', [
+  z
+    .object({
+      kind: z.literal('github-project'),
+      owner: z.string().min(1),
+      number: z.number().int().positive(),
+      status_field: z.string().default('Status'),
+      status: z.object(Object.fromEntries(STATUSES.map((s) => [s, z.string().min(1)])) as Record<(typeof STATUSES)[number], z.ZodString>).strict(),
+    })
+    .strict(),
+  // Test source: issues, PRs and worktrees live in a fixture directory.
+  z.object({ kind: z.literal('fixture'), dir: z.string() }).strict(),
+]);
+
+export const Config = z
+  .object({
+    concurrency: z.number().int().positive().default(3),
+    runner: z.enum(['auto', 'pal', 'plain']).default('auto'),
+    branch: z.string().default('{type}/{slug}-#{issue}'),
+    agents: z.record(z.string(), Profile),
+    source: Source,
+    gate: z.object({ command: z.string().min(1), timeout: Duration.default(20 * 60e3) }).strict(),
+    limits: z
+      .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2) })
+      .strict()
+      .prefault({}),
+    spec: z.object({ approval: z.enum(['none', 'human']).default('none') }).strict().prefault({}),
+    merge: z
+      .object({
+        auto: z
+          .enum(['never', 'low-risk'])
+          .default('never')
+          .refine((v) => v === 'never', 'merge.auto = "low-risk" is not implemented yet'),
+      })
+      .strict()
+      .prefault({}),
+    stages: z.object({ intake: Stage, spec: Stage, build: Stage }).strict(),
+    reviewers: z.array(Reviewer).default([]),
+  })
+  .strict()
+  .superRefine((c, ctx) => {
+    const has = (name: string) => Object.hasOwn(c.agents, name);
+    for (const [stage, s] of Object.entries(c.stages)) {
+      if (!has(s.agent)) ctx.addIssue({ code: 'custom', path: ['stages', stage, 'agent'], message: `no agent profile named "${s.agent}"` });
+    }
+    const names = new Set<string>();
+    c.reviewers.forEach((r, i) => {
+      if (names.has(r.name)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, 'name'], message: `duplicate reviewer "${r.name}"` });
+      names.add(r.name);
+      for (const key of ['agent', 'agent_high_risk'] as const) {
+        const p = r[key];
+        if (p !== undefined && !has(p)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, key], message: `no agent profile named "${p}"` });
+      }
+    });
+    if (!names.has('code')) ctx.addIssue({ code: 'custom', path: ['reviewers'], message: 'a reviewer named "code" is required; it always runs' });
+  });
+export type Config = z.infer<typeof Config>;
+
+type Table = Record<string, unknown>;
+const isTable = (v: unknown): v is Table => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** Local overrides win key by key; arrays and scalars replace. */
+export function deepMerge(base: Table, over: Table): Table {
+  const out: Table = { ...base };
+  for (const [k, v] of Object.entries(over)) {
+    const b = out[k];
+    out[k] = isTable(b) && isTable(v) ? deepMerge(b, v) : v;
+  }
+  return out;
+}
+
+function readToml(path: string): Table {
+  try {
+    return parseToml(readFileSync(path, 'utf8')) as Table;
+  } catch (e) {
+    throw new ConfigError(`${path}: ${(e as Error).message}`);
+  }
+}
+
+export function parseConfig(raw: unknown, origin = 'config'): Config {
+  const r = Config.safeParse(raw);
+  if (r.success) return r.data;
+  const lines = r.error.issues.map((i) => `  ${i.path.join('.') || '(root)'}: ${i.message}`);
+  throw new ConfigError(`${origin} is invalid:\n${lines.join('\n')}`);
+}
+
+export function loadConfig(root: string): Config {
+  const main = join(root, '.werk', 'config.toml');
+  if (!existsSync(main)) throw new ConfigError(`no ${main}; run the werk-setup skill`);
+  const local = join(root, '.werk', 'config.local.toml');
+  const hasLocal = existsSync(local);
+  const raw = hasLocal ? deepMerge(readToml(main), readToml(local)) : readToml(main);
+  return parseConfig(raw, hasLocal ? '.werk/config.toml with config.local.toml' : '.werk/config.toml');
+}
+
+export function profileFor(config: Config, name: string): Profile {
+  const p = config.agents[name];
+  if (!p) throw new ConfigError(`no agent profile named "${name}"`);
+  return p;
+}

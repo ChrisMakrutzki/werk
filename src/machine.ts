@@ -1,0 +1,192 @@
+// The stage table as a pure function: (job, event, config) → (job, effects).
+// The caller performs the effects; nothing here touches the world.
+
+import type { Config } from './config.js';
+import type { BuildResult, IntakeResult, ReviewResult, SpecResult } from './results.js';
+import type { Feedback, Job, Stage } from './types.js';
+
+export type Event =
+  | { type: 'claim' }
+  | { type: 'intake'; result: IntakeResult }
+  | { type: 'spec'; result: SpecResult }
+  | { type: 'approved' }
+  | { type: 'build'; result: BuildResult }
+  | { type: 'gate'; pass: boolean; log: string }
+  | { type: 'review'; results: Record<string, ReviewResult> }
+  | { type: 'merged' }
+  | { type: 'resume' };
+
+export type Effect =
+  | { type: 'comment'; body: string }
+  | { type: 'write-spec'; markdown: string }
+  | { type: 'create-worktree' }
+  | { type: 'push' }
+  | { type: 'create-pr' }
+  | { type: 'update-pr' }
+  | { type: 'pr-ready' }
+  | { type: 'remove-worktree'; path: string; branch: string | undefined };
+
+export interface Transition {
+  job: Job;
+  effects: Effect[];
+}
+
+export class TransitionError extends Error {}
+
+/** Which stage accepts which event. */
+const ACCEPTS: Record<Event['type'], Stage[]> = {
+  claim: ['ready', 'needs-info'],
+  intake: ['intake'],
+  spec: ['spec'],
+  approved: ['spec-review'],
+  build: ['build'],
+  gate: ['gate'],
+  review: ['review'],
+  merged: ['ready-to-merge'],
+  resume: ['needs-human'],
+};
+
+export function branchName(template: string, issue: number, intake: IntakeResult): string {
+  return template
+    .replaceAll('{type}', intake.type ?? 'feature')
+    .replaceAll('{slug}', intake.slug ?? `issue-${issue}`)
+    .replaceAll('{issue}', String(issue));
+}
+
+function clone(job: Job): Job {
+  return structuredClone(job);
+}
+
+function enterBuild(job: Job, effects: Effect[]): void {
+  job.stage = 'build';
+  if (!job.worktree) effects.push({ type: 'create-worktree' });
+}
+
+function needsHuman(job: Job, left: Stage, reason: string): void {
+  job.stage = 'needs-human';
+  job.left = left;
+  job.reason = reason;
+}
+
+/** Reviewers to rerun: those whose last verdict was "changes"; null means route afresh. */
+function rerunReviewers(job: Job): string[] | null {
+  const changes = Object.entries(job.review.verdicts)
+    .filter(([, v]) => v === 'changes')
+    .map(([name]) => name);
+  return changes.length ? changes : null;
+}
+
+export function transition(prev: Job, event: Event, config: Config): Transition {
+  if (!ACCEPTS[event.type].includes(prev.stage)) {
+    throw new TransitionError(`issue #${prev.issue} is in stage "${prev.stage}"; it does not take a "${event.type}" event`);
+  }
+  const job = clone(prev);
+  const effects: Effect[] = [];
+  delete job.reason;
+
+  switch (event.type) {
+    case 'claim':
+      job.stage = 'intake';
+      break;
+
+    case 'intake': {
+      const r = event.result;
+      job.intake = r;
+      if (r.verdict === 'accept') {
+        job.branch = branchName(config.branch, job.issue, r);
+        job.stage = 'spec';
+      } else if (r.verdict === 'needs-info') {
+        job.stage = 'needs-info';
+        job.reason = r.message!;
+        effects.push({ type: 'comment', body: r.message! });
+      } else {
+        job.stage = 'rejected';
+        job.reason = r.message!;
+        effects.push({ type: 'comment', body: r.message! });
+      }
+      break;
+    }
+
+    case 'spec':
+      effects.push({ type: 'write-spec', markdown: event.result.spec_markdown }, { type: 'comment', body: event.result.spec_markdown });
+      if (config.spec.approval === 'human') job.stage = 'spec-review';
+      else enterBuild(job, effects);
+      break;
+
+    case 'approved':
+      enterBuild(job, effects);
+      break;
+
+    case 'build':
+      if (event.result.verdict === 'done') {
+        job.prText = { pr_title: event.result.pr_title!, pr_body: event.result.pr_body! };
+        job.stage = 'gate';
+      } else {
+        needsHuman(job, 'build', event.result.message!);
+      }
+      break;
+
+    case 'gate':
+      if (event.pass) {
+        job.counters.gate_attempts = 0;
+        delete job.feedback;
+        effects.push({ type: 'push' });
+        effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
+        job.stage = 'review';
+        job.review.pending = rerunReviewers(job);
+      } else {
+        job.counters.gate_attempts += 1;
+        job.feedback = { kind: 'gate', log: event.log };
+        if (job.counters.gate_attempts >= config.limits.gate_attempts) {
+          needsHuman(job, 'gate', `gate failed ${job.counters.gate_attempts} times`);
+        } else {
+          enterBuild(job, effects);
+        }
+      }
+      break;
+
+    case 'review': {
+      const pending = job.review.pending ?? [];
+      const missing = pending.filter((name) => !event.results[name]);
+      if (missing.length) throw new TransitionError(`review results missing for: ${missing.join(', ')}`);
+      const findings: Extract<Feedback, { kind: 'review' }>['findings'] = [];
+      for (const name of pending) {
+        const r = event.results[name]!;
+        job.review.verdicts[name] = r.verdict;
+        findings.push(...r.findings.map((f) => ({ ...f, reviewer: name })));
+      }
+      job.review.pending = null;
+      if (pending.every((name) => job.review.verdicts[name] === 'approve')) {
+        effects.push({ type: 'pr-ready' });
+        job.stage = 'ready-to-merge';
+        break;
+      }
+      job.counters.review_rounds += 1;
+      job.feedback = { kind: 'review', findings };
+      if (job.counters.review_rounds >= config.limits.review_rounds) {
+        // Keep the reviewers to rerun so resume returns to the same review.
+        job.review.pending = rerunReviewers(job);
+        needsHuman(job, 'review', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);
+      } else {
+        enterBuild(job, effects);
+      }
+      break;
+    }
+
+    case 'merged':
+      if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
+      delete job.worktree;
+      job.stage = 'done';
+      break;
+
+    case 'resume': {
+      const to = job.left!;
+      delete job.left;
+      job.counters = { gate_attempts: 0, review_rounds: 0 };
+      if (to === 'build') enterBuild(job, effects);
+      else job.stage = to;
+      break;
+    }
+  }
+  return { job, effects };
+}

@@ -1,0 +1,128 @@
+// Real git, worktree and pull-request adapters.
+
+import { existsSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { run, runJson } from './exec.js';
+import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
+
+const git = (cwd: string, ...args: string[]) => run('git', ['-C', cwd, ...args]);
+
+/** Pull requests via gh, branches via git. `root` is the main checkout. */
+export class GitHubForge implements Forge {
+  private defaultBranchName?: string;
+
+  constructor(private root: string) {}
+
+  async defaultBranch(): Promise<string> {
+    this.defaultBranchName ??= (await run('gh', ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], { cwd: this.root })).trim();
+    return this.defaultBranchName;
+  }
+
+  private async base(): Promise<string> {
+    return `origin/${await this.defaultBranch()}`;
+  }
+
+  async push(worktree: string, branch: string): Promise<void> {
+    // The branch belongs to the job; a builder may have rewritten its own commits.
+    await git(worktree, 'push', '--force-with-lease', '-u', 'origin', `HEAD:refs/heads/${branch}`);
+  }
+
+  async createDraftPr(worktree: string, branch: string, title: string, body: string) {
+    const out = await run(
+      'gh',
+      ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'],
+      { cwd: worktree, input: body },
+    );
+    const url = out.trim().split('\n').at(-1)!;
+    const m = /\/pull\/(\d+)$/.exec(url);
+    if (!m) throw new Error(`could not read the PR number from gh output: ${out}`);
+    return { number: Number(m[1]), url };
+  }
+
+  async updatePr(pr: number, title: string, body: string): Promise<void> {
+    await run('gh', ['pr', 'edit', String(pr), '--title', title, '--body-file', '-'], { cwd: this.root, input: body });
+  }
+
+  async markReady(pr: number): Promise<void> {
+    await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
+  }
+
+  async prState(pr: number): Promise<PrState> {
+    const { state } = await runJson<{ state: string }>('gh', ['pr', 'view', String(pr), '--json', 'state'], { cwd: this.root });
+    return state === 'MERGED' ? 'merged' : state === 'CLOSED' ? 'closed' : 'open';
+  }
+
+  async changedFiles(worktree: string): Promise<string[]> {
+    const out = await git(worktree, 'diff', '--name-only', `${await this.base()}...HEAD`);
+    return out.split('\n').filter(Boolean);
+  }
+
+  async log(worktree: string): Promise<string> {
+    return (await git(worktree, 'log', '--oneline', `${await this.base()}..HEAD`)).trim();
+  }
+
+  async diffBase(): Promise<string> {
+    return this.base();
+  }
+}
+
+/** `wt` (worktrunk). */
+export class WtWorktrees implements Worktrees {
+  constructor(
+    private root: string,
+    private defaultBranch: () => Promise<string>,
+  ) {}
+
+  async create(branch: string): Promise<string> {
+    const base = await this.defaultBranch();
+    await git(this.root, 'fetch', '--quiet', 'origin', base);
+    const r = await runJson<{ path: string }>('wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json']);
+    return r.path;
+  }
+
+  async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
+    if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
+    const args = ['-C', this.root, 'remove', path, '--foreground', '--yes', '--force', opts.deleteBranch ? '--force-delete' : '--no-delete-branch'];
+    if (!opts.dryRun) await run('wt', args);
+    return `wt ${args.join(' ')}${branch ? ` (branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'})` : ''}`;
+  }
+}
+
+/** Plain `git worktree`, next to the main checkout. */
+export class GitWorktrees implements Worktrees {
+  constructor(
+    private root: string,
+    private defaultBranch: () => Promise<string>,
+  ) {}
+
+  async create(branch: string): Promise<string> {
+    const base = await this.defaultBranch();
+    const path = join(dirname(this.root), `${basename(this.root)}-${branch.replaceAll('/', '-')}`);
+    await git(this.root, 'fetch', '--quiet', 'origin', base);
+    await git(this.root, 'worktree', 'add', '--no-track', path, '-b', branch, `origin/${base}`);
+    return path;
+  }
+
+  async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
+    if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
+    const steps = [`git -C ${this.root} worktree remove --force ${path}`];
+    if (branch && opts.deleteBranch) steps.push(`git -C ${this.root} branch -D ${branch}`);
+    if (!opts.dryRun) {
+      await git(this.root, 'worktree', 'remove', '--force', path);
+      if (branch && opts.deleteBranch) await git(this.root, 'branch', '-D', branch);
+    }
+    return steps.join('; ');
+  }
+}
+
+/** The worktree directory is already gone (removed by hand or by `gh pr merge --delete-branch`). */
+async function pruneGone(root: string, path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
+  const steps = [`${path} is already gone; git worktree prune`];
+  const hasBranch = branch !== undefined && (await git(root, 'branch', '--list', branch)).trim() !== '';
+  if (hasBranch && opts.deleteBranch) steps.push(`git branch -D ${branch}`);
+  if (!opts.dryRun) {
+    await git(root, 'worktree', 'prune');
+    if (hasBranch && opts.deleteBranch) await git(root, 'branch', '-D', branch!);
+  }
+  return steps.join('; ');
+}
