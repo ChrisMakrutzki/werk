@@ -2,10 +2,10 @@
 // builds actions. Every board, git and PR call goes through the ports.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
-import { which } from './exec.js';
+import { run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
@@ -14,7 +14,7 @@ import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
 import { reviewerProfile, routeReviewers } from './routing.js';
-import { StateStore } from './state.js';
+import { EXCHANGE_DIR, StateStore } from './state.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, statusFor } from './types.js';
 
 /** A problem with the request or the agent's result: exit 2, state unchanged. */
@@ -90,6 +90,22 @@ export function resolveRunner(config: Config, root: string, path = process.env.P
 
 // ── transitions ────────────────────────────────────────────────────────────
 
+/** Keeps the worktree's .werk-job/ out of every commit, through the repo's shared info/exclude. */
+export async function excludeExchangeDir(worktree: string): Promise<void> {
+  let common: string;
+  try {
+    common = (await run('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+  } catch {
+    return; // not a git worktree (fixture)
+  }
+  const exclude = join(common, 'info', 'exclude');
+  const line = `/${EXCHANGE_DIR}/`;
+  const current = existsSync(exclude) ? readFileSync(exclude, 'utf8') : '';
+  if (current.split('\n').includes(line)) return;
+  mkdirSync(dirname(exclude), { recursive: true });
+  appendFileSync(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`);
+}
+
 function prBody(job: Job): string {
   return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
 }
@@ -105,6 +121,7 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
     case 'create-worktree': {
       const w = await ctx.worktrees.create(job.branch!, n);
       job.worktree = w.path;
+      await excludeExchangeDir(w.path);
       if (w.space) job.space = w.space;
       return;
     }
@@ -135,7 +152,7 @@ export function stickyBody(config: Config, job: Job): string {
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   const { job: next, effects } = transition(job, event, ctx.config);
   for (const e of effects) await perform(ctx, next, e);
-  if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage);
+  if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage, next.worktree);
   if (next.stage === 'review' && next.review.pending === null) {
     next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!));
   }
@@ -236,8 +253,8 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     return (job.review.pending ?? []).map((name) => {
       const r = config.reviewers.find((x) => x.name === name);
       if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
-      const prompt_file = store.promptFile(n, 'review', name);
-      const result_file = store.resultFile(n, 'review', name);
+      const prompt_file = store.promptFile(n, 'review', name, job.worktree);
+      const result_file = store.resultFile(n, 'review', name, job.worktree);
       writeFileSync(
         prompt_file,
         renderTemplate(root, ['review'], {
@@ -256,7 +273,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       );
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
-      const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.jobDir(n) };
+      const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree) };
       return {
         ...base,
         stage: job.stage,
@@ -272,8 +289,8 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
 
   const stage = job.stage as 'intake' | 'spec' | 'build';
   const stageConf = config.stages[stage];
-  const prompt_file = store.promptFile(n, stage);
-  const result_file = store.resultFile(n, stage);
+  const prompt_file = store.promptFile(n, stage, undefined, job.worktree);
+  const result_file = store.resultFile(n, stage, undefined, job.worktree);
   const vars: Record<string, string> = {
     issue_number: String(n),
     cwd,
@@ -297,7 +314,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       ...base,
       stage,
       kind: 'agent',
-      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd, job_dir: store.jobDir(n) }, session),
+      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree) }, session),
       prompt_file,
       result_file,
       session,
@@ -337,7 +354,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
       if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
-      const event = pr.state === 'merged' ? 'merged' : pr.conflicting ? 'conflict' : null;
+      const event = pr.state === 'merged' ? 'merged' : pr.state === 'closed' ? 'closed' : pr.conflicting ? 'conflict' : null;
       if (event) await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: event }));
     }
   }
@@ -386,7 +403,7 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
 
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
-      const file = store.resultFile(n, job.stage);
+      const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
       if (!r.ok) throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
       if (opts.session) job.sessions[job.stage] = opts.session;
@@ -405,7 +422,7 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
       const missing: string[] = [];
       const errors: string[] = [];
       for (const name of pending) {
-        const file = store.resultFile(n, 'review', name);
+        const file = store.resultFile(n, 'review', name, job.worktree);
         if (!existsSync(file)) {
           missing.push(name);
           continue;

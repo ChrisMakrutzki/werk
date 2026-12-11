@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { shellQuote } from '../src/engine.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
@@ -138,7 +139,8 @@ describe('walk from ready to done', () => {
     assert.equal(a.stage, 'build');
     assert.equal(a.worktree, join(fixture(), 'worktrees', 'feature-dark-mode-#7'));
     assert.equal(a.cwd, a.worktree);
-    assert.equal(a.agent.command, `stub-agent --prompt ${a.prompt_file} --out ${a.result_file}`);
+    assert.equal(a.agent.command, `stub-agent --prompt ${shellQuote(a.prompt_file)} --out ${shellQuote(a.result_file)}`);
+    assert.ok(a.prompt_file.startsWith(join(a.worktree, '.werk-job/')), 'build files live inside the worktree');
     assert.equal(a.agent.resume, undefined);
     const prompt = readFileSync(a.prompt_file, 'utf8');
     assert.match(prompt, /<spec>[\s\S]*Add a toggle\.[\s\S]*<\/spec>/);
@@ -159,7 +161,7 @@ describe('walk from ready to done', () => {
     assert.equal(g.out.stage, 'build');
     const [b] = ok('next');
     assert.equal(b.session, 'sess-1');
-    assert.equal(b.agent.resume, `stub-agent --resume sess-1 --prompt ${b.prompt_file}`);
+    assert.equal(b.agent.resume, `stub-agent --resume sess-1 --prompt ${shellQuote(b.prompt_file)}`);
     assert.match(readFileSync(b.prompt_file, 'utf8'), /This is a return[\s\S]*<gate-log>/);
     assert.equal(ok('status')[0].counters.gate_attempts, 1);
     rmSync(join(a.worktree, 'fail'));

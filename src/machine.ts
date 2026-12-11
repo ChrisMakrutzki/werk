@@ -15,6 +15,7 @@ export type Event =
   | { type: 'review'; results: Record<string, ReviewResult> }
   | { type: 'merged' }
   | { type: 'conflict' }
+  | { type: 'closed' }
   | { type: 'resume' };
 
 export type Effect =
@@ -45,6 +46,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   review: ['review'],
   merged: ['ready-to-merge'],
   conflict: ['ready-to-merge'],
+  closed: ['ready-to-merge'],
   resume: ['needs-human'],
 };
 
@@ -180,6 +182,10 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
     case 'conflict':
       job.feedback = { kind: 'conflict' };
       enterBuild(job, effects);
+      break;
+
+    case 'closed':
+      needsHuman(job, 'ready-to-merge', `PR #${job.pr?.number} was closed without merging; reopen it and resume, or drop the job`);
       break;
 
     case 'merged':

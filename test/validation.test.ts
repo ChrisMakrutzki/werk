@@ -123,3 +123,47 @@ describe('exec helpers', () => {
     assert.equal(firstWord('./checks.sh'), './checks.sh');
   });
 });
+
+describe('state locks', () => {
+  it('takes over a lock left by a dead process, and waits on a live one', async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, existsSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { StateStore, lockIsStale } = await import('../src/state.js');
+    const root = mkdtempSync(join(tmpdir(), 'werk-lock-'));
+    const store = new StateStore(root);
+    const lock = join(store.dir, '5.lock');
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, 'pid'), '999999');
+    assert.equal(lockIsStale(lock), true);
+    assert.equal(await store.withLock(5, async () => 'ran'), 'ran');
+    assert.equal(existsSync(lock), false);
+    mkdirSync(lock);
+    writeFileSync(join(lock, 'pid'), String(process.pid));
+    assert.equal(lockIsStale(lock), false);
+  });
+});
+
+describe('worktree exchange folder', () => {
+  it('is excluded from git once, through the shared info/exclude', async () => {
+    const { mkdtempSync, mkdirSync, writeFileSync, readFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { execFileSync } = await import('node:child_process');
+    const { excludeExchangeDir } = await import('../src/engine.js');
+    const base = mkdtempSync(join(tmpdir(), 'werk-ex-'));
+    const repo = join(base, 'repo');
+    const git = (cwd: string, ...a: string[]) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' });
+    mkdirSync(repo);
+    git(repo, 'init', '-q', '-b', 'main');
+    git(repo, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'init');
+    const wt = join(base, 'wt');
+    git(repo, 'worktree', 'add', '-q', wt, '-b', 'feature');
+    await excludeExchangeDir(wt);
+    await excludeExchangeDir(wt);
+    mkdirSync(join(wt, '.werk-job'));
+    writeFileSync(join(wt, '.werk-job', 'build.prompt.md'), 'x');
+    assert.equal(git(wt, 'status', '--porcelain'), '');
+    assert.equal(readFileSync(join(repo, '.git', 'info', 'exclude'), 'utf8').split('\n').filter((l) => l === '/.werk-job/').length, 1);
+  });
+});

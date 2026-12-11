@@ -5,6 +5,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, w
 import { join } from 'node:path';
 import type { Job } from './types.js';
 
+/** The folder inside a worktree for werk's prompt and result files; kept out of git by info/exclude. */
+export const EXCHANGE_DIR = '.werk-job';
+
 export class StateStore {
   readonly dir: string;
 
@@ -22,12 +25,22 @@ export class StateStore {
     return d;
   }
 
-  resultFile(issue: number, stage: string, reviewer?: string): string {
-    return join(this.jobDir(issue), reviewer ? `review.${reviewer}.result.json` : `${stage}.result.json`);
+  /**
+   * Where a stage's prompt and result files live: inside the job's worktree once it has one, so an agent working
+   * there reaches them without access to anything outside it; else the job's state folder.
+   */
+  exchangeDir(issue: number, worktree?: string): string {
+    const d = worktree ? join(worktree, EXCHANGE_DIR) : this.jobDir(issue);
+    mkdirSync(d, { recursive: true });
+    return d;
   }
 
-  promptFile(issue: number, stage: string, reviewer?: string): string {
-    return join(this.jobDir(issue), reviewer ? `review.${reviewer}.prompt.md` : `${stage}.prompt.md`);
+  resultFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.result.json` : `${stage}.result.json`);
+  }
+
+  promptFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.prompt.md` : `${stage}.prompt.md`);
   }
 
   get(issue: number): Job | undefined {
@@ -57,8 +70,8 @@ export class StateStore {
   }
 
   /** Clears the result files of a stage the job is entering, so stale results never count. */
-  clearResults(issue: number, stage: string): void {
-    const d = this.jobDir(issue);
+  clearResults(issue: number, stage: string, worktree?: string): void {
+    const d = this.exchangeDir(issue, worktree);
     const prefix = stage === 'review' ? 'review.' : `${stage}.`;
     for (const f of readdirSync(d)) {
       if (f.startsWith(prefix) && f.endsWith('.result.json')) rmSync(join(d, f));
@@ -73,9 +86,14 @@ export class StateStore {
     for (;;) {
       try {
         mkdirSync(lock);
+        writeFileSync(join(lock, 'pid'), String(process.pid));
         break;
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        if (lockIsStale(lock)) {
+          rmSync(lock, { recursive: true, force: true });
+          continue;
+        }
         if (Date.now() > deadline) throw new Error(`issue #${issue} is locked (${lock}); remove it if no werk process is running`);
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -85,5 +103,22 @@ export class StateStore {
     } finally {
       rmSync(lock, { recursive: true, force: true });
     }
+  }
+}
+
+/** A lock whose process is gone, left behind by a crash. A lock without a pid yet is being taken: not stale. */
+export function lockIsStale(lock: string): boolean {
+  let pid: number;
+  try {
+    pid = Number(readFileSync(join(lock, 'pid'), 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'ESRCH';
   }
 }
