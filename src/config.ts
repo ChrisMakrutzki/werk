@@ -6,13 +6,18 @@ import { STATUSES } from './types.js';
 
 export class ConfigError extends Error {}
 
+const DURATION = /^(\d+)(ms|s|m|h)$/;
+
+/** "90s", "20m", "1h" in milliseconds; null for anything else. */
+export function durationMs(s: string): number | null {
+  const m = DURATION.exec(s);
+  return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'] : null;
+}
+
 const Duration = z
   .string()
-  .regex(/^\d+(ms|s|m|h)$/, 'duration like "90s", "20m" or "1h"')
-  .transform((s) => {
-    const m = /^(\d+)(ms|s|m|h)$/.exec(s)!;
-    return Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'];
-  });
+  .regex(DURATION, 'duration like "90s", "20m" or "1h"')
+  .transform((s) => durationMs(s)!);
 
 const Profile = z
   .object({

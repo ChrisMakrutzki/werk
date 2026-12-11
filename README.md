@@ -58,13 +58,15 @@ Move issues to the board's ready column, then run `/werk` in the project (`/werk
 |---|---|
 | `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
+| `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
 | `werk report <issue> [--reviewer <name>] [--session <handle>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
-| `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
+| `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, since when (`since`), counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
+| `werk log [<issue>] [--since <duration>]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. |
 
-All take `--json` and `-C <dir>`. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
+All take `--json` and `-C <dir>`. The journal is `.werk/state/journal.jsonl`, one JSON object per line, only ever appended. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
 
 ## Config
 

@@ -30,6 +30,8 @@ A run can start where an earlier one stopped (the driver was killed or the sessi
 - **`kind: "agent"` with `agent.model`**: start a subagent with that model, passing the value untouched. Its whole brief: "Read `<prompt_file>` and follow it. Work in `<cwd>`." The prompt file holds everything; keep your own copy of it out of your context. When `session` is set, you may continue that earlier subagent instead, with the same brief; if continuing fails, start a fresh one, since the prompt alone is enough.
 - **`kind: "agent"` with `agent.command`**: run `agent.resume` when present, else `agent.command`, as a shell command in `cwd`, in the background, and wait for it to exit.
 
+Right after starting or continuing an agent action, run `werk started <issue>`, adding `--reviewer <name>` for a review action and `--session <handle>` when you have one already. It only writes the journal, which is how `werk log` and the dashboards see agents run; a failure here never stops the loop. `exec` actions journal themselves.
+
 ## Handling a finished action
 
 - **`exec`**: nothing to report; the command applied its own transition. Exit 1 with `"pass": false` is a failed gate, and the job is already back in `build`. Any output with an `error` field: tell the user.
