@@ -65,6 +65,7 @@ Move issues to the board's ready column, then run `/werk` in the project (`/werk
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
 | `werk log [<issue>] [--since <duration>]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. |
+| `werk dashboard` | Live in the terminal: jobs (row colour says who acts next: an agent, werk or a person), the board's stages, running agents with their model and run time (and pal's status, `needs you`), and the journal. Enter shows a job's detail, `o` opens its PR, `g` jumps to its pal space, `l` its gate log, `f` finished jobs, `?` the keys. Read-only. |
 
 All take `--json` and `-C <dir>`. The journal is `.werk/state/journal.jsonl`, one JSON object per line, only ever appended. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
 
