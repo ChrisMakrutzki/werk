@@ -13,8 +13,8 @@ export interface Source {
 }
 
 export interface Worktrees {
-  /** Creates the worktree for a branch off the default branch; returns its absolute path. */
-  create(branch: string, issue: number): Promise<string>;
+  /** Creates the worktree for a branch off the default branch: its absolute path, and its space when the runner has spaces. */
+  create(branch: string, issue: number): Promise<{ path: string; space?: string }>;
   /** Removes it; with dryRun, only says what it would do. */
   remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string>;
 }
@@ -25,7 +25,11 @@ export interface RemoveOptions {
   deleteBranch: boolean;
 }
 
-export type PrState = 'open' | 'merged' | 'closed';
+export interface PrState {
+  state: 'open' | 'merged' | 'closed';
+  /** Open and in conflict with the base branch. */
+  conflicting: boolean;
+}
 
 /** Git and pull requests. */
 export interface Forge {

@@ -209,6 +209,25 @@ describe('walk from ready to done', () => {
     assert.deepEqual(ok('next'), []);
   });
 
+  it('a PR that conflicts with the base goes back to build, then the code reviewer checks the resolution', () => {
+    const p = join(fixture(), 'prs', '1000.json');
+    write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: true });
+    const [b] = ok('next');
+    assert.equal(b.stage, 'build');
+    assert.match(readFileSync(b.prompt_file, 'utf8'), /conflicts with `main`[\s\S]*rebase/);
+    write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
+    write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
+    ok('report', '7');
+    ok('gate', '7');
+    const actions = ok('next');
+    assert.deepEqual(
+      actions.map((a: any) => a.reviewer),
+      ['code'],
+    );
+    write(actions[0].result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '7').stage, 'ready-to-merge');
+  });
+
   it('a merged PR removes the worktree and ends the job', () => {
     const p = join(fixture(), 'prs', '1000.json');
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' });

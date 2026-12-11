@@ -90,7 +90,8 @@ export interface Issue {
 
 export type Feedback =
   | { kind: 'gate'; log: string }
-  | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] };
+  | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] }
+  | { kind: 'conflict' };
 
 export interface Job {
   issue: number;
@@ -102,6 +103,8 @@ export interface Job {
   intake?: IntakeResult;
   branch?: string;
   worktree?: string;
+  /** The runner's space holding the worktree (pal), where the build agent runs. */
+  space?: string;
   pr?: { number: number; url: string };
   prText?: { pr_title: string; pr_body: string };
   counters: { gate_attempts: number; review_rounds: number };

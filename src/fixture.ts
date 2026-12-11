@@ -68,10 +68,10 @@ export class FixtureWorktrees implements Worktrees {
   private path(branch: string) {
     return join(this.dir, 'worktrees', branch.replaceAll('/', '-'));
   }
-  async create(branch: string): Promise<string> {
+  async create(branch: string) {
     const p = this.path(branch);
     mkdirSync(p, { recursive: true });
-    return p;
+    return { path: p };
   }
   async remove(path: string, _branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!opts.dryRun) rmSync(path, { recursive: true, force: true });
@@ -85,7 +85,8 @@ interface PrFile {
   title: string;
   body: string;
   draft: boolean;
-  state: PrState;
+  state: PrState['state'];
+  conflicting?: boolean;
 }
 
 export class FixtureForge implements Forge {
@@ -116,7 +117,8 @@ export class FixtureForge implements Forge {
     writeJson(this.prPath(pr), p);
   }
   async prState(pr: number): Promise<PrState> {
-    return readJson<PrFile>(this.prPath(pr)).state;
+    const p = readJson<PrFile>(this.prPath(pr));
+    return { state: p.state, conflicting: p.conflicting ?? false };
   }
   async changedFiles(worktree: string): Promise<string[]> {
     // The worktree dir name ends in "-#<issue>" with the default template; the fixture keys by issue.

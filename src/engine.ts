@@ -1,13 +1,13 @@
 // Commands on top of the state machine: performs effects, renders prompts,
 // builds actions. Every board, git and PR call goes through the ports.
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createWriteStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
 import { which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
-import { GitHubForge, GitWorktrees, WtWorktrees } from './git.js';
+import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { type Effect, type Event, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
@@ -45,26 +45,46 @@ export function makeCtx(root: string, config: Config): Ctx {
     };
   }
   const forge = new GitHubForge(root);
-  const runner = resolveRunner(config);
+  const runner = resolveRunner(config, root);
   const defaultBranch = () => forge.defaultBranch();
-  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
+  const worktrees =
+    runner.worktrees === 'pal'
+      ? new PalWorktrees(root, defaultBranch)
+      : runner.worktrees === 'wt'
+        ? new WtWorktrees(root, defaultBranch)
+        : new GitWorktrees(root, defaultBranch);
   return { root, config, store, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
 }
 
 export interface RunnerChoice {
-  name: 'plain';
-  worktrees: 'wt' | 'git';
+  name: 'pal' | 'plain';
+  worktrees: 'pal' | 'wt' | 'git';
   why: string;
 }
 
-/** auto picks pal when pal is on PATH and detects an app (milestone 4), else plain. */
-export function resolveRunner(config: Config, path = process.env.PATH): RunnerChoice {
-  if (config.runner === 'pal') throw new UsageError('runner "pal" is not implemented yet');
+/** Whether pal runs inside a terminal app: commands that need one (agent start) are listed only then. */
+function palDetectsApp(root: string): boolean {
+  try {
+    const out = execFileSync('pal', ['-C', root, 'list', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return (JSON.parse(out) as { commands?: { name: string }[] }).commands?.some((c) => c.name === 'agent start') ?? false;
+  } catch {
+    return false;
+  }
+}
+
+/** auto picks pal when pal is on PATH and detects an app, else plain. */
+export function resolveRunner(config: Config, root: string, path = process.env.PATH): RunnerChoice {
+  if (config.runner !== 'plain') {
+    const onPath = which('pal', path) !== null;
+    const app = onPath && palDetectsApp(root);
+    if (app) return { name: 'pal', worktrees: 'pal', why: `${config.runner === 'auto' ? 'auto → ' : ''}pal, app detected` };
+    if (config.runner === 'pal') throw new UsageError(onPath ? 'runner "pal": pal detects no terminal app here (Rex or the herdr app)' : 'runner "pal": pal is not on PATH');
+  }
   const wt = which('wt', path) !== null;
   return {
     name: 'plain',
     worktrees: wt ? 'wt' : 'git',
-    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}`,
+    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${config.runner === 'auto' ? 'pal detects no app, ' : ''}${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}`,
   };
 }
 
@@ -82,9 +102,12 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
     case 'write-spec':
       writeFileSync(join(ctx.store.jobDir(n), 'spec.md'), e.markdown);
       return;
-    case 'create-worktree':
-      job.worktree = await ctx.worktrees.create(job.branch!, n);
+    case 'create-worktree': {
+      const w = await ctx.worktrees.create(job.branch!, n);
+      job.worktree = w.path;
+      if (w.space) job.space = w.space;
       return;
+    }
     case 'push':
       return ctx.forge.push(job.worktree!, job.branch!);
     case 'create-pr':
@@ -140,6 +163,8 @@ export interface Action {
   agent?: AgentSpec;
   command?: string;
   worktree: string | null;
+  /** The runner's space holding the worktree (pal): where a build agent runs. */
+  space: string | null;
   /** Working directory for the agent or command: the worktree, else the main checkout. */
   cwd: string;
   prompt_file?: string;
@@ -186,6 +211,10 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const log = join(ctx.store.jobDir(job.issue), 'gate.log');
     return `This is a return: your earlier work failed the check. Fix it. The end of the check's output (full log: ${log}):\n\n${data('gate-log', tail(f.log, 200))}\n\nCommits so far on the branch:\n\n${commits}`;
   }
+  if (f.kind === 'conflict') {
+    const base = await ctx.forge.diffBase();
+    return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}`;
+  }
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file}:${x.line} (${x.reviewer}): ${x.summary}`).join('\n');
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
 }
@@ -200,7 +229,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   const n = job.issue;
   const issue = await ctx.source.get(n);
   const cwd = job.worktree ?? root;
-  const base = { issue: n, worktree: job.worktree ?? null, cwd, runner: ctx.runner };
+  const base = { issue: n, worktree: job.worktree ?? null, space: job.space ?? null, cwd, runner: ctx.runner };
 
   if (job.stage === 'review') {
     const diffBase = await ctx.forge.diffBase();
@@ -286,6 +315,7 @@ async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
         kind: 'exec',
         command: `werk -C ${shellQuote(ctx.root)} gate ${job.issue}`,
         worktree: job.worktree ?? null,
+        space: job.space ?? null,
         cwd: ctx.root,
         session: null,
         runner: ctx.runner,
@@ -306,7 +336,9 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     if (job.stage === 'spec-review') {
       if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
     } else if (job.stage === 'ready-to-merge' && job.pr) {
-      if ((await forge.prState(job.pr.number)) === 'merged') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'merged' }));
+      const pr = await forge.prState(job.pr.number);
+      const event = pr.state === 'merged' ? 'merged' : pr.conflicting ? 'conflict' : null;
+      if (event) await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: event }));
     }
   }
 
