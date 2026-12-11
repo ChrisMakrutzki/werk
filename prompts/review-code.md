@@ -1,0 +1,1 @@
+Correctness and fit: the change does what the spec says, handles its edge cases and errors, has tests that would fail without it, and follows the conventions of the code around it. Flag dead code, duplication of existing helpers, and changes outside the spec's scope.

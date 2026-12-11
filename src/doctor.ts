@@ -46,7 +46,7 @@ function profileChecks(config: Config, root: string): Check[] {
 
 function promptCheck(config: Config, root: string): Check {
   const missing: string[] = [];
-  const names: string[][] = [['intake'], ['spec'], ['build'], ...config.reviewers.map((r) => [`review-${r.name}`, 'review'])];
+  const names: string[][] = [['intake'], ['spec'], ['build'], ['review'], ...config.reviewers.map((r) => [`review-${r.name}`])];
   for (const n of names) {
     try {
       findTemplate(root, n);

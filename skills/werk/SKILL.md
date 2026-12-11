@@ -1,0 +1,43 @@
+---
+name: werk
+description: Drive the werk pipeline, turning board issues into reviewed pull requests; `/werk <issue>` limits the run to one issue.
+argument-hint: "[issue]"
+disable-model-invocation: true
+---
+
+You are the **driver** of the werk pipeline. The `werk` CLI owns all state: the board, worktrees, the gate, pushes and pull requests. Your job is the loop: ask `werk` what is ready, start each action, and report each result back. The agents you start do the judgement work; you orchestrate them and decide nothing about the issues yourself.
+
+Harness specifics (how to start, await and continue a subagent; how to run a background command) live in a file per harness. Read the one for yours before the first action: [`CLAUDE-CODE.md`](CLAUDE-CODE.md) for Claude Code.
+
+## The loop
+
+Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
+
+1. Run `werk next --json`, adding `--only <issue>` when the user gave an issue. Exit 2 or an `error` field: show the user the message and stop.
+2. Start every returned action that is not in the running set, all in parallel, and add each to the set. `next` returns an action again for as long as its stage is current, so the running set is what keeps one action from starting twice.
+3. Wait for any action in the set to finish, handle it (below), and remove it from the set.
+4. Go back to step 1. The run is done when `next` returns no action and the running set is empty.
+
+Then run `werk status` and give the user one line per job: issue, stage, PR link, and what it waits for.
+
+## Starting an action
+
+Every action carries `cwd`: start the agent or command there.
+
+- **`kind: "exec"`**: run `command` in the background and wait for it to exit.
+- **`kind: "agent"` with `agent.model`**: start a subagent with that model, passing the value untouched. Its whole brief: "Read `<prompt_file>` and follow it. Work in `<cwd>`." The prompt file holds everything; keep your own copy of it out of your context. When `session` is set, you may continue that earlier subagent instead, with the same brief; if continuing fails, start a fresh one, since the prompt alone is enough.
+- **`kind: "agent"` with `agent.command`**: run `agent.resume` when present, else `agent.command`, as a shell command in `cwd`, in the background, and wait for it to exit.
+
+## Handling a finished action
+
+- **`exec`**: nothing to report; the command applied its own transition. Exit 1 with `"pass": false` is a failed gate, and the job is already back in `build`. Any output with an `error` field: tell the user.
+- **`agent`**: run `werk report <issue> --json`, adding `--reviewer <name>` for a review action, and `--session <handle>` when your harness can continue this agent later (the handle is whatever your harness continues it by).
+  - Exit 0: the job moved on, or for a review, waits for the other reviewers (`waiting_for`).
+  - Exit 2: the result file is invalid, and the message says why. Send that message to the same agent once: "werk rejected your result: <message>. Fix the result file, then stop." Report again when it finishes. A second rejection goes to the user, and that action leaves the running set without a retry.
+  - Exit 1: a step failed (GitHub, git); tell the user the message.
+
+## Boundaries
+
+Disagreements between agents (a reviewer objecting to what the gate requires, a builder disputing a finding) belong to the pipeline: start the next action `werk next` returns, and the limits move a job that keeps failing to `needs-human` for a person. The run goes on without asking the user; the user hears about such a job in the final summary.
+
+The CLI is the only writer of state. Result files are written by the agents; the board, comments, branches, pushes and pull requests are changed by `werk`. When something looks stuck, `werk status` says what each job waits for; jobs waiting on a person (spec review, merge, `needs-human`) stay there until that person acts.

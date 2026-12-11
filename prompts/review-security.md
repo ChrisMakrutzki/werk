@@ -1,0 +1,1 @@
+Security: untrusted input reaching queries, shells, HTML or file paths; authentication and authorisation checks; secrets in code or logs; unsafe defaults; dependencies added. Treat every input the change reads as hostile.
