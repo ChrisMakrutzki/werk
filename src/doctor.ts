@@ -24,6 +24,15 @@ function executable(word: string, root: string): boolean {
   }
 }
 
+export const MIN_NODE = 26;
+
+export function nodeCheck(version: string = process.versions.node): Check {
+  const major = Number(version.split('.')[0]);
+  return major >= MIN_NODE
+    ? { name: 'node', ok: true, detail: `Node ${version}` }
+    : { name: 'node', ok: false, detail: `Node ${version} is too old; werk needs Node ${MIN_NODE} or later` };
+}
+
 async function attempt(name: string, fn: () => Promise<string>): Promise<Check> {
   try {
     return { name, ok: true, detail: await fn() };
@@ -95,9 +104,9 @@ export async function doctor(root: string): Promise<Check[]> {
   } catch (e) {
     if (!(e instanceof ConfigError)) throw e;
     // The rest of the environment can still be checked, so one doctor run names every failure.
-    return [{ name: 'config', ok: false, detail: e.message }, ...(await environmentChecks(root)).checks];
+    return [nodeCheck(), { name: 'config', ok: false, detail: e.message }, ...(await environmentChecks(root)).checks];
   }
-  const checks: Check[] = [{ name: 'config', ok: true, detail: '.werk/config.toml is valid' }];
+  const checks: Check[] = [nodeCheck(), { name: 'config', ok: true, detail: '.werk/config.toml is valid' }];
   checks.push(...profileChecks(config, root));
 
   const gateWord = firstWord(config.gate.command);
