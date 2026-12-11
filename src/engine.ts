@@ -256,7 +256,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       );
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
-      const vars = { prompt_file, result_file, worktree: cwd };
+      const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.jobDir(n) };
       return {
         ...base,
         stage: job.stage,
@@ -297,7 +297,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       ...base,
       stage,
       kind: 'agent',
-      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd }, session),
+      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd, job_dir: store.jobDir(n) }, session),
       prompt_file,
       result_file,
       session,
