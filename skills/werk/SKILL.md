@@ -16,9 +16,9 @@ Keep a **running set**: every action you have started and not yet finished, keye
 1. Run `werk next --json`, adding `--only <issue>` when the user gave an issue. Exit 2 or an `error` field: show the user the message and stop.
 2. Start every returned action that is not in the running set, all in parallel, and add each to the set. `next` returns an action again for as long as its stage is current, so the running set is what keeps one action from starting twice. An agent action whose `result_file` already exists finished while no driver was watching: report it (below) instead of starting it.
 3. Wait for any action in the set to finish, handle it (below), and remove it from the set.
-4. Go back to step 1. The run is done when `next` returns no action and the running set is empty.
+4. Go back to step 1. When `next` returns no action and the running set is empty, run `werk status --json`: while any job's `waiting_on` is `checks` (werk merges it once its CI passes), wait five minutes and go back to step 1, since `next` is what merges it. Otherwise the run is done.
 
-Then run `werk status` and give the user one line per job: issue, stage, PR link, and what it waits for.
+Then give the user one line per job from `werk status`: issue, stage, PR link, and what it waits for (`waiting_for`).
 
 ## Starting an action
 

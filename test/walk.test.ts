@@ -286,7 +286,9 @@ describe('waiting and limits', () => {
     writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
     try {
       ok('next', '--only', '20');
-      assert.equal(ok('status').find((j: any) => j.issue === 20).stage, 'ready-to-merge', 'pending checks: keep waiting');
+      const waiting = ok('status').find((j: any) => j.issue === 20);
+      assert.equal(waiting.stage, 'ready-to-merge', 'pending checks: keep waiting');
+      assert.equal(waiting.waiting_on, 'checks');
       write(join(fixture(), 'prs', '2000.json'), { ...JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')), checks: 'passing' });
       ok('next', '--only', '20');
       assert.equal(ok('status').find((j: any) => j.issue === 20).stage, 'done');
