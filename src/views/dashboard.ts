@@ -2,8 +2,6 @@
 // detail, open a PR in the browser or jump to a pal space; none changes a job.
 
 import { spawn } from 'node:child_process';
-import { type FSWatcher, watch } from 'node:fs';
-import { join } from 'node:path';
 import {
   center,
   Dialog,
@@ -20,29 +18,21 @@ import {
   type TableRow,
   text,
 } from 'tui';
-import { loadConfig } from '../config.js';
-import { makeCtx } from '../engine.js';
-import { run } from '../exec.js';
-import { Journal } from '../journal.js';
-import { StateStore } from '../state.js';
+import { startLive } from './live.js';
 import {
   type Actor,
   age,
   boardCounts,
   detailLines,
-  emptyLive,
   fullGateLog,
   type JobRow,
   jobRows,
   type Live,
   logLines,
-  type PalAgent,
-  palBuilders,
   palStatus,
   type RunningAgent,
   runningAgents,
   type Snapshot,
-  snapshot,
   spin,
 } from './model.js';
 import { ACTOR_STYLE, NEON, STATUS_STYLE, stageStyle } from './theme.js';
@@ -488,34 +478,19 @@ export function dashboardKeys(key: Key, model: DashModel, ui: DashUi, actions: D
 
 // ── live ───────────────────────────────────────────────────────────────────
 
-const CHECKS_EVERY = 30_000;
-const PAL_EVERY = 5_000;
-
 function opener(url: string): void {
   const cmd = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
   spawn(cmd, [url], { detached: true, stdio: 'ignore' }).unref();
 }
 
 export async function runDashboard(root: string): Promise<number> {
-  const config = loadConfig(root);
-  const ctx = makeCtx(root, config);
-  const store = new StateStore(root);
-  const journal = new Journal(root);
-  const load = () => snapshot(root, config, store.all(), journal.read());
-  const model: DashModel = { snap: load(), live: emptyLive() };
   const ui = newUi();
-
-  const timers: NodeJS.Timeout[] = [];
-  let watcher: FSWatcher | undefined;
-  let app: ReturnType<typeof runApp>;
-  const stopAll = () => {
-    for (const t of timers) clearInterval(t);
-    watcher?.close();
-  };
+  let app: ReturnType<typeof runApp> | undefined;
+  const project = startLive(root, () => app?.redraw());
   const actions: DashActions = {
     quit: () => {
-      stopAll();
-      app.stop();
+      project.stop();
+      app!.stop();
     },
     openUrl: (url) => {
       opener(url);
@@ -526,64 +501,12 @@ export async function runDashboard(root: string): Promise<number> {
       ui.message = `pal go ${target}`;
     },
   };
-
   app = runApp({
-    view: (frame) => drawDashboard(frame, model, ui, actions),
-    keys: (key) => dashboardKeys(key, model, ui, actions),
-    onSignal: stopAll,
+    view: (frame) => drawDashboard(frame, project, ui, actions),
+    keys: (key) => dashboardKeys(key, project, ui, actions),
+    onSignal: project.stop,
   });
-
-  // State and journal changes redraw within a moment; the clock ticks once a second for the ages.
-  let pending: NodeJS.Timeout | undefined;
-  const reload = () => {
-    clearTimeout(pending);
-    pending = setTimeout(() => {
-      model.snap = load();
-      app.redraw();
-    }, 150);
-  };
-  try {
-    watcher = watch(join(root, '.werk'), { recursive: true }, reload);
-  } catch {
-    timers.push(setInterval(reload, 2000));
-  }
-  timers.push(
-    setInterval(() => {
-      model.snap = { ...model.snap, now: Date.now() };
-      app.redraw();
-    }, 1000),
-  );
-
-  // GitHub and pal on slow timers, never per frame.
-  const refreshChecks = async () => {
-    for (const j of model.snap.jobs) {
-      if (!j.pr || j.stage === 'done' || j.stage === 'rejected') continue;
-      try {
-        model.live.checks.set(j.pr.number, await ctx.forge.checks(j.pr.number));
-      } catch {
-        // offline or gh missing: keep the last known
-      }
-    }
-    app.redraw();
-  };
-  const refreshPal = async () => {
-    try {
-      const out = JSON.parse(await run('pal', ['-C', root, 'agent', 'list', '--json'])) as { result: PalAgent[] };
-      const pal = palBuilders(out.result, model.snap.jobs);
-      model.live.pal = pal;
-      app.redraw();
-    } catch {
-      // pal gone or too old: no agent status
-    }
-  };
-  void refreshChecks();
-  timers.push(setInterval(() => void refreshChecks(), CHECKS_EVERY));
-  if (ctx.runner === 'pal') {
-    void refreshPal();
-    timers.push(setInterval(() => void refreshPal(), PAL_EVERY));
-  }
-
   const code = await app.done();
-  stopAll();
+  project.stop();
   return code;
 }

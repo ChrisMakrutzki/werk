@@ -27,6 +27,7 @@ Commands:
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   log [<issue>] [--since <duration>]       the journal, oldest first: claims, transitions, effects, agents, gates, checks
   dashboard                                jobs, board, running agents and the journal, live in the terminal; read-only
+  factory [--print [--width <cols>]]       the pipeline drawn from the config, live; --print writes it once as text
 
 Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
 
@@ -105,6 +106,8 @@ async function main(argv: string[]): Promise<number> {
         'dry-run': { type: 'boolean' },
         all: { type: 'boolean' },
         since: { type: 'string' },
+        print: { type: 'boolean' },
+        width: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -132,6 +135,17 @@ async function main(argv: string[]): Promise<number> {
       // Only the views load the terminal UI library.
       const { runDashboard } = await import('./views/dashboard.js');
       return await runDashboard(root);
+    }
+    if (cmd === 'factory') {
+      const { printFactory, runFactory } = await import('./views/factory.js');
+      if (!values.print) {
+        if (values.width !== undefined) throw new UsageError('--width only applies with --print');
+        return await runFactory(root);
+      }
+      const width = values.width === undefined ? (process.stdout.columns ?? 100) : Number(values.width);
+      if (!Number.isInteger(width) || width < 60) throw new UsageError('--width needs a number of columns, 60 or more');
+      console.log(printFactory(root, width));
+      return 0;
     }
     const ctx = engine.makeCtx(root, loadConfig(root));
     let out: unknown;
