@@ -191,6 +191,14 @@ const rows: Row[] = [
     check: (j) => (assert.deepEqual(j.review.pending, ['code']), assert.equal(j.feedback, undefined)),
   },
   {
+    name: 'ready-to-merge PR closed unmerged → needs-human, resume returns to ready-to-merge',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
+    event: { type: 'closed' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.match(j.reason!, /PR #4 was closed without merging/), assert.equal(j.worktree, '/w')),
+  },
+  {
     name: 'resume → the stage it left, counters reset',
     from: job('needs-human', { left: 'gate', worktree: '/w', counters: { gate_attempts: 3, review_rounds: 1 } }),
     event: { type: 'resume' },

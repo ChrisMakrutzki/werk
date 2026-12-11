@@ -93,7 +93,7 @@ werk keeps its own statuses and maps each to an option of the board's single-sel
 Stages and reviewers name a profile; a profile says how to run an agent. Which agent and model a project uses lives only in its config. A profile has exactly one of:
 
 - `model`: the driver starts one of its own subagents with this model. The value is passed untouched: it means whatever the driver's harness makes of it.
-- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files). An optional `resume` line with `{session}` continues an earlier run.
+- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files). Once a job has a worktree, its prompt and result files live inside it, in `.werk-job/` (kept out of git through the repo's `info/exclude`), so an agent working there needs no access outside it. An optional `resume` line with `{session}` continues an earlier run.
 
 The driver's own subagents, here with Claude Code model aliases:
 
@@ -110,13 +110,13 @@ Other harnesses as commands. The Claude Code line is tested; check the others ag
 
 ```toml
 [agents.claude-cli]                  # Claude Code, headless
-command = "claude -p --model sonnet --permission-mode acceptEdits --add-dir {job_dir} < {prompt_file}"
+command = "claude -p --model sonnet --permission-mode acceptEdits < {prompt_file}"
 
 [agents.codex]                       # OpenAI Codex CLI (untested here)
-command = "codex exec --model gpt-5-codex --cd {worktree} --add-dir {job_dir} - < {prompt_file}"
+command = "codex exec --model gpt-5-codex --cd {worktree} - < {prompt_file}"
 
 [agents.gemini]                      # Gemini CLI (untested here)
-command = "gemini --model gemini-2.5-pro --include-directories {job_dir} --yolo < {prompt_file}"
+command = "gemini --model gemini-2.5-pro --yolo < {prompt_file}"
 ```
 
 Any script that reads the prompt and writes a valid result file is a profile too; that is also how to plug in a harness not listed here.
