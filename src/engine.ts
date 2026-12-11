@@ -150,7 +150,7 @@ export function stickyBody(config: Config, job: Job): string {
   parts.push(`gate attempts ${job.counters.gate_attempts}/${config.limits.gate_attempts}`);
   parts.push(`review rounds ${job.counters.review_rounds}/${config.limits.review_rounds}`);
   if (job.pr) parts.push(`PR: ${job.pr.url}`);
-  const waits = waitingFor(job);
+  const waits = waitingFor(job, config);
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
@@ -506,14 +506,34 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   return { issue: n, pass, log: logFile, stage: after.stage };
 }
 
-export function waitingFor(job: Job): string | null {
+/** What a job waits on, for a driver to act on: its own work, the gate, CI checks (then werk merges), or a person. */
+export type WaitingOn = 'agent' | 'gate' | 'checks' | 'person' | 'slot' | null;
+
+export function waitingOn(job: Job, config: Config): WaitingOn {
+  switch (job.stage) {
+    case 'ready':
+      return 'slot';
+    case 'gate':
+      return 'gate';
+    case 'ready-to-merge':
+      return config.merge.auto === 'always' ? 'checks' : 'person';
+    case 'spec-review':
+    case 'needs-info':
+    case 'needs-human':
+      return 'person';
+    default:
+      return STAGE_KIND[job.stage] === 'agent' ? 'agent' : null;
+  }
+}
+
+export function waitingFor(job: Job, config: Config): string | null {
   switch (job.stage) {
     case 'ready':
       return 'a free slot';
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
-      return 'a person to merge the PR';
+      return config.merge.auto === 'always' ? 'the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':
@@ -532,7 +552,8 @@ export function status(ctx: Ctx) {
     counters: j.counters,
     worktree: j.worktree ?? null,
     pr: j.pr ?? null,
-    waiting_for: waitingFor(j),
+    waiting_on: waitingOn(j, ctx.config),
+    waiting_for: waitingFor(j, ctx.config),
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
   }));
 }
