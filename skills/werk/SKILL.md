@@ -18,7 +18,7 @@ Keep a **running set**: every action you have started and not yet finished, keye
 3. Wait for any action in the set to finish, handle it (below), and remove it from the set.
 4. Go back to step 1. When `next` returns no action and the running set is empty, run `werk status --json`: while any job's `waiting_on` is `checks` (werk merges it once its CI passes), wait five minutes and go back to step 1, since `next` is what merges it. Otherwise the run is done.
 
-Then give the user one line per job from `werk status`: issue, stage, PR link, and what it waits for (`waiting_for`).
+Then give the user one line per job this run touched, from `werk status --all` (plain `status` hides finished jobs): issue, stage, PR link, and what it waits for (`waiting_for`).
 
 ## Starting an action
 

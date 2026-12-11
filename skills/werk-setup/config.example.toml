@@ -47,8 +47,9 @@ review_rounds = 2                    # review rounds asking for changes before n
 approval = "none"                    # none | human: wait for the card in approved
 
 [merge]
-auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve and CI passes
-checks_timeout = "2h"                # with always: pending CI checks this long hand the PR to a person
+auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve and CI passes;
+                                     # low-risk: as always, but only PRs intake rated risk = "low"
+checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
 
 [stages.intake]
 agent = "strong"

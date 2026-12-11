@@ -19,7 +19,7 @@ Commands:
   report <issue> [--session <handle>] [--reviewer <name>]
                                            validate the stage's result file and transition
   gate <issue>                             run the gate in the job's worktree and transition
-  status                                   every job: stage, counters, worktree, PR, what it waits for
+  status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
 
@@ -52,7 +52,7 @@ function printHuman(cmd: string, out: unknown): void {
   }
   if (cmd === 'status') {
     const jobs = out as ReturnType<typeof engine.status>;
-    if (!jobs.length) return console.log('no jobs');
+    if (!jobs.length) return console.log('no jobs in progress');
     for (const j of jobs) {
       const extra = [
         `gate ${j.counters.gate_attempts}`,
@@ -88,6 +88,7 @@ async function main(argv: string[]): Promise<number> {
         session: { type: 'string' },
         reviewer: { type: 'string' },
         'dry-run': { type: 'boolean' },
+        all: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -130,7 +131,7 @@ async function main(argv: string[]): Promise<number> {
         return r.pass ? 0 : 1;
       }
       case 'status':
-        out = engine.status(ctx);
+        out = engine.status(ctx, values.all ?? false);
         break;
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd));

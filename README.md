@@ -28,7 +28,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 | `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
 | `gate` | CLI | pass → push, draft PR, `review` · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
 | `review` | agents, in parallel | all approve → PR ready for review, `ready-to-merge` · any `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human` |
-| `ready-to-merge` | person, or werk with `merge.auto = "always"` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · with `merge.auto = "always"`: CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
+| `ready-to-merge` | person, or werk with `merge.auto` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · when werk merges (`merge.auto = "always"`, or `"low-risk"` and intake rated the issue low risk): CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
 | `needs-human` | person | `werk resume <issue>` |
 
 Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. After a fix, only reviewers whose last verdict was `changes` run again. Every transition updates the card's status and one sticky comment on the issue.
@@ -60,7 +60,7 @@ Move issues to the board's ready column, then run `/werk` in the project (`/werk
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
 | `werk report <issue> [--reviewer <name>] [--session <handle>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
-| `werk status` | Every job: stage, counters, worktree, PR, what it waits for. |
+| `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
 
@@ -133,7 +133,7 @@ The check runs with `WERK_ISSUE` set to the issue number, so a project can apply
 
 ## Not yet
 
-`merge.auto = "low-risk"` (merge only what intake rated low risk) is rejected as not implemented; `never` (people merge, the default) and `always` work. Also outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
+Outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
 
 ## Development
 
