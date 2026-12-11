@@ -1,0 +1,72 @@
+# werk project config: .werk/config.toml, committed.
+# .werk/config.local.toml (gitignored) overrides any key, per person.
+
+concurrency = 3                      # jobs working at once
+runner = "auto"                      # auto | pal | plain
+branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
+
+# Agent profiles, named by role. Each has exactly one of:
+#   model   = passed untouched to the driver, which starts its own subagent with it
+#   command = a command line the driver runs in the worktree (or main checkout);
+#             placeholders {prompt_file} {result_file} {worktree} {job_dir}; optional
+#             resume = "..." with {session} continues an earlier run
+[agents.fast]
+model = "haiku"
+[agents.balanced]
+model = "sonnet"
+[agents.strong]
+model = "opus"
+
+[source]
+kind = "github-project"
+owner = "ChrisMakrutzki"             # user or organisation owning the board
+number = 6                           # the project number from its URL
+status_field = "Status"              # a single-select field
+# werk status → board option. ready and approved are read as input,
+# so each needs its own option; the others may share one.
+[source.status]
+ready = "Ready"
+in_progress = "In progress"
+needs_info = "Needs info"
+spec_review = "Spec review"
+approved = "Approved"
+needs_human = "Blocked"
+ready_to_merge = "In review"
+done = "Done"
+rejected = "Rejected"
+
+[gate]
+command = "[ -d node_modules ] || npm ci --silent; npm test"  # the project's checks, run in the worktree; exit 0 passes
+timeout = "20m"                      # WERK_ISSUE is set while it runs
+
+[limits]
+gate_attempts = 3                    # failed gates before needs-human
+review_rounds = 2                    # review rounds asking for changes before needs-human
+
+[spec]
+approval = "none"                    # none | human: wait for the card in approved
+
+[merge]
+auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve and CI passes;
+                                     # low-risk: as always, but only PRs intake rated risk = "low"
+checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
+
+[stages.intake]
+agent = "strong"
+[stages.spec]
+agent = "strong"
+[stages.build]
+agent = "balanced"
+skills = []                          # project skills the stage must use
+
+# The code reviewer always runs; the others when a flag from intake
+# or a paths glob on the diff matches. A reviewer named X takes its focus
+# from prompts/review-X.md, or .werk/prompts/review-X.md in the project.
+[[reviewers]]
+name = "code"
+agent = "balanced"
+agent_high_risk = "strong"         # replaces agent when intake says risk = high
+[[reviewers]]
+name = "security"
+agent = "strong"
+flags = ["security"]
