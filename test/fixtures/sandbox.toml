@@ -1,0 +1,55 @@
+concurrency = 3
+runner = "auto"
+
+[agents.fast]
+model = "haiku"
+[agents.balanced]
+model = "sonnet"
+[agents.strong]
+model = "sonnet"
+
+[agents.stub]                        # command profile: a script standing in for any CLI agent
+command = "/work/sandbox/.werk/stub-review.sh {result_file}"
+
+[source]
+kind = "github-project"
+owner = "ChrisMakrutzki"
+number = 5
+status_field = "Status"
+[source.status]
+ready = "Ready"
+in_progress = "In progress"
+needs_info = "Needs info"
+spec_review = "Spec review"
+approved = "Approved"
+needs_human = "Blocked"
+ready_to_merge = "In review"
+done = "Done"
+rejected = "Rejected"
+
+[gate]
+command = "/work/sandbox/.werk/gate.sh"
+timeout = "5m"
+
+[spec]
+approval = "none"
+
+[merge]
+auto = "always"
+checks_timeout = "30m"
+
+[stages.intake]
+agent = "strong"
+[stages.spec]
+agent = "strong"
+[stages.build]
+agent = "strong"
+
+[[reviewers]]
+name = "code"
+agent = "fast"
+agent_high_risk = "balanced"
+[[reviewers]]
+name = "tests"
+agent = "stub"
+paths = ["**/*.test.js"]
