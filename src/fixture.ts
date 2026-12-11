@@ -87,6 +87,7 @@ interface PrFile {
   draft: boolean;
   state: PrState['state'];
   conflicting?: boolean;
+  checks?: 'passing' | 'pending' | 'failing';
 }
 
 export class FixtureForge implements Forge {
@@ -115,6 +116,13 @@ export class FixtureForge implements Forge {
     const p = readJson<PrFile>(this.prPath(pr));
     p.draft = false;
     writeJson(this.prPath(pr), p);
+  }
+  async checks(pr: number) {
+    const state = readJson<PrFile>(this.prPath(pr)).checks ?? 'passing';
+    return { state, detail: state === 'failing' ? 'checks failed: ci' : state === 'pending' ? 'checks still pending: ci' : state };
+  }
+  async merge(pr: number): Promise<void> {
+    writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), state: 'merged' });
   }
   async prState(pr: number): Promise<PrState> {
     const p = readJson<PrFile>(this.prPath(pr));

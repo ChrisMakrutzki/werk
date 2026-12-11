@@ -268,6 +268,47 @@ describe('waiting and limits', () => {
     assert.equal(issue(10).status, 'ready');
   });
 
+  it('merge.auto = always merges a ready PR once its checks pass, and stops on failing checks', () => {
+    const state = join(root, '.werk', 'state');
+    const ready = (n: number, pr: number) => {
+      mkdirSync(join(fixture(), 'worktrees', `w${n}`), { recursive: true });
+      write(join(state, `${n}.json`), {
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w${n}`),
+        pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
+        review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+      });
+      addIssue(n, 'ready_to_merge');
+    };
+    ready(20, 2000);
+    ready(21, 2001);
+    write(join(fixture(), 'prs', '2000.json'), { number: 2000, branch: 'fix/w-#20', title: 't', body: 'b', draft: false, state: 'open', checks: 'pending' });
+    write(join(fixture(), 'prs', '2001.json'), { number: 2001, branch: 'fix/w-#21', title: 't', body: 'b', draft: false, state: 'open', checks: 'failing' });
+    writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
+    try {
+      ok('next', '--only', '20');
+      assert.equal(ok('status').find((j: any) => j.issue === 20).stage, 'ready-to-merge', 'pending checks: keep waiting');
+      write(join(fixture(), 'prs', '2000.json'), { ...JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')), checks: 'passing' });
+      ok('next', '--only', '20');
+      assert.equal(ok('status').find((j: any) => j.issue === 20).stage, 'done');
+      assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')).state, 'merged');
+      assert.ok(!existsSync(join(fixture(), 'worktrees', 'w20')));
+      ok('next', '--only', '21');
+      const j21 = ok('status').find((j: any) => j.issue === 21);
+      assert.equal(j21.stage, 'needs-human');
+      assert.match(j21.waiting_for, /checks failed: ci/);
+      // Checks that never finish: pending past merge.checks_timeout hands the job to a person.
+      ready(22, 2002);
+      write(join(state, '22.json'), { ...JSON.parse(readFileSync(join(state, '22.json'), 'utf8')), updated: new Date(Date.now() - 3 * 3600e3).toISOString() });
+      write(join(fixture(), 'prs', '2002.json'), { number: 2002, branch: 'fix/w-#22', title: 't', body: 'b', draft: false, state: 'open', checks: 'pending' });
+      ok('next', '--only', '22');
+      const j22 = ok('status').find((j: any) => j.issue === 22);
+      assert.equal(j22.stage, 'needs-human');
+      assert.match(j22.waiting_for, /checks still pending: ci after 180 minutes/);
+    } finally {
+      rmSync(join(root, '.werk', 'config.local.toml'));
+    }
+  });
+
   it('drop --dry-run changes nothing; drop clears state', () => {
     const d = ok('drop', '9', '--dry-run');
     assert.equal(d.dry_run, true);

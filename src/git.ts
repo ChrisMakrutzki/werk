@@ -2,7 +2,7 @@
 
 import { existsSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { run, runJson } from './exec.js';
+import { type ExecError, run, runJson } from './exec.js';
 import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 
 const git = (cwd: string, ...args: string[]) => run('git', ['-C', cwd, ...args]);
@@ -47,6 +47,32 @@ export class GitHubForge implements Forge {
     // A PR back from a conflict fix is ready already.
     const { isDraft } = await runJson<{ isDraft: boolean }>('gh', ['pr', 'view', String(pr), '--json', 'isDraft'], { cwd: this.root });
     if (isDraft) await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
+  }
+
+  async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
+    // gh pr checks exits non-zero while checks run or fail, and when the PR has none; the JSON says which.
+    let out: string;
+    try {
+      out = await run('gh', ['pr', 'checks', String(pr), '--json', 'name,bucket'], { cwd: this.root });
+    } catch (e) {
+      const err = e as ExecError;
+      if (/no checks reported/i.test(err.stderr)) return { state: 'passing', detail: 'no checks configured' };
+      out = err.stdout;
+      if (!out.trim()) throw e;
+    }
+    const checks = JSON.parse(out) as { name: string; bucket: string }[];
+    const failed = checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').map((c) => c.name);
+    if (failed.length) return { state: 'failing', detail: `checks failed: ${failed.join(', ')}` };
+    const pending = checks.filter((c) => c.bucket === 'pending').map((c) => c.name);
+    if (pending.length) return { state: 'pending', detail: `checks still pending: ${pending.join(', ')}` };
+    return { state: 'passing', detail: `${checks.length} checks passed` };
+  }
+
+  async merge(pr: number): Promise<void> {
+    await run('gh', ['pr', 'merge', String(pr), '--squash', '--delete-branch=false'], { cwd: this.root });
+    // The local branch belongs to the worktree, which cleanup removes; the remote branch goes here.
+    const { headRefName } = await runJson<{ headRefName: string }>('gh', ['pr', 'view', String(pr), '--json', 'headRefName'], { cwd: this.root });
+    await run('git', ['-C', this.root, 'push', 'origin', '--delete', headRefName]).catch(() => undefined);
   }
 
   async prState(pr: number): Promise<PrState> {
@@ -118,20 +144,18 @@ export class PalWorktrees implements Worktrees {
   ) {}
 
   async create(branch: string) {
-    // pal opens an existing branch as is, so the branch starts from a fresh origin/<default>.
+    // --base origin/<default>: pal fetches it first, so the branch starts from the remote's tip.
     const base = await this.defaultBranch();
-    await git(this.root, 'fetch', '--quiet', 'origin', base);
-    await git(this.root, 'branch', '--no-track', branch, `origin/${base}`);
-    const r = await pal<{ path: string; space_id: string }>(['-C', this.root, 'space', 'new', branch, '--no-focus']);
+    const r = await pal<{ path: string; space_id: string }>(['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus']);
     return { path: r.path, space: r.space_id };
   }
 
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
-    // --force also deletes a squash-merged branch, which git sees as unmerged; without it pal keeps an unmerged branch.
-    const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force'] : [])];
+    // After a merge the job's leftovers may be uncommitted (--force) and the branch goes; on drop both stay.
+    const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force', '--delete-branch'] : ['--keep-branch'])];
     if (!opts.dryRun) await pal(args);
-    return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept unless merged'}` : ''})`;
+    return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'}` : ''})`;
   }
 }
 

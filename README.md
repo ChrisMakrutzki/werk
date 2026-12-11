@@ -1,6 +1,6 @@
 # werk
 
-werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and merge what leaves it.
+werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and, unless a project lets werk merge, what leaves it.
 
 ```
 driver (an agent session running the werk skill)
@@ -28,7 +28,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 | `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
 | `gate` | CLI | pass → push, draft PR, `review` · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
 | `review` | agents, in parallel | all approve → PR ready for review, `ready-to-merge` · any `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human` |
-| `ready-to-merge` | person | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution |
+| `ready-to-merge` | person, or werk with `merge.auto = "always"` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · with `merge.auto = "always"`: CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
 | `needs-human` | person | `werk resume <issue>` |
 
 Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. After a fix, only reviewers whose last verdict was `changes` run again. Every transition updates the card's status and one sticky comment on the issue.
@@ -123,7 +123,7 @@ Any script that reads the prompt and writes a valid result file is a profile too
 
 ### Runners
 
-`runner = "auto"` uses pal when `pal` is on `PATH` and runs inside a terminal app it supports (Rex, the herdr app): each job's worktree gets its own space, and its builder works there in view. Otherwise `plain`: worktrees through `wt` when it is on `PATH`, else `git worktree add` next to the main checkout.
+`runner = "auto"` uses pal when `pal` is on `PATH` and `pal host` reports a terminal app it supports (Rex, the herdr app); pal needs `pal host`, `agent start --model`/`id` and `agent wait --after-start`: each job's worktree gets its own space, and its builder works there in view. Otherwise `plain`: worktrees through `wt` when it is on `PATH`, else `git worktree add` next to the main checkout.
 
 ### Prompts
 
@@ -133,7 +133,7 @@ The check runs with `WERK_ISSUE` set to the issue number, so a project can apply
 
 ## Not yet
 
-`merge.auto = "low-risk"` is rejected as not implemented; people merge. Also outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
+`merge.auto = "low-risk"` (merge only what intake rated low risk) is rejected as not implemented; `never` (people merge, the default) and `always` work. Also outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
 
 ## Development
 

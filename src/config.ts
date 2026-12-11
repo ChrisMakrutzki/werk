@@ -75,9 +75,11 @@ export const Config = z
     merge: z
       .object({
         auto: z
-          .enum(['never', 'low-risk'])
+          .enum(['never', 'low-risk', 'always'])
           .default('never')
-          .refine((v) => v === 'never', 'merge.auto = "low-risk" is not implemented yet'),
+          .refine((v) => v !== 'low-risk', 'merge.auto = "low-risk" is not implemented yet'),
+        /** How long werk waits for a ready PR's pending CI checks before handing it to a person. */
+        checks_timeout: Duration.default(2 * 3600e3),
       })
       .strict()
       .prefault({}),
