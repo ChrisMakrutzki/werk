@@ -7,5 +7,5 @@ With `"runner": "pal"`, a `build` action whose profile has `agent.model` runs in
 3. **Continue** (a `session`, or a found builder that is idle): `pal agent send <id> "<brief>" --json`. This is also how the builder receives a correction after an invalid result.
 4. **Await**: `pal agent wait <id> --after-start --timeout 3600 --json`, in the background. It returns after the agent's turn ends, or early with `needs_you: true` when the agent stops on a prompt or question. Then:
    - result file written: report it;
-   - `needs_you`: tell the user which builder waits (`pal agent read <id> --json` shows the prompt), and await again once they answered;
+   - `needs_you`: tell the user which builder waits (`pal agent read <id> --json` shows the prompt). `pal agent wait` returns at once while the builder still waits, so first wait for the answer: rerun `pal agent list --label "werk #N build" --json` every ten seconds, in the background, until the builder's `needs_you` is false, then await again;
    - turn ended without a result file: send "Write the result file as the prompt says, then stop." and await again.

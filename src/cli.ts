@@ -26,6 +26,7 @@ Commands:
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   log [<issue>] [--since <duration>]       the journal, oldest first: claims, transitions, effects, agents, gates, checks
+  dashboard                                jobs, board, running agents and the journal, live in the terminal; read-only
 
 Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
 
@@ -126,6 +127,11 @@ async function main(argv: string[]): Promise<number> {
       if (json) console.log(JSON.stringify(checks, null, 2));
       else for (const c of checks) console.log(`${c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}`);
       return checks.every((c) => c.ok) ? 0 : 1;
+    }
+    if (cmd === 'dashboard') {
+      // Only the views load the terminal UI library.
+      const { runDashboard } = await import('./views/dashboard.js');
+      return await runDashboard(root);
     }
     const ctx = engine.makeCtx(root, loadConfig(root));
     let out: unknown;
