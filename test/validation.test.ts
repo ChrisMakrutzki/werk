@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
+import { nodeCheck } from '../src/doctor.js';
 import { agentSpec } from '../src/engine.js';
 import { type IntakeResult, parseResult } from '../src/results.js';
 import { reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -166,5 +167,15 @@ describe('worktree exchange folder', () => {
     writeFileSync(join(wt, '.werk-job', 'build.prompt.md'), 'x');
     assert.equal(git(wt, 'status', '--porcelain'), '');
     assert.equal(readFileSync(join(repo, '.git', 'info', 'exclude'), 'utf8').split('\n').filter((l) => l === '/.werk-job/').length, 1);
+  });
+});
+
+describe('doctor node check', () => {
+  it('passes on the minimum and fails by name below it', () => {
+    assert.equal(nodeCheck('26.0.0').ok, true);
+    const old = nodeCheck('22.20.0');
+    assert.equal(old.ok, false);
+    assert.equal(old.name, 'node');
+    assert.match(old.detail, /Node 22\.20\.0 is too old; werk needs Node 26 or later/);
   });
 });
