@@ -121,6 +121,7 @@ describe('walk from ready to done', () => {
 
   it('intake accept → spec', () => {
     const [a] = ok('next');
+    ok('started', '7', '--session', 'sess-intake');
     write(a.result_file, { verdict: 'accept', type: 'feature', slug: 'dark-mode', risk: 'low', flags: [] });
     assert.equal(ok('report', '7').stage, 'spec');
   });
@@ -186,6 +187,9 @@ describe('walk from ready to done', () => {
 
   it('report waits until every reviewer is in, then sends changes back to build', () => {
     const [code, ux] = ok('next');
+    ok('started', '7', '--reviewer', 'code');
+    ok('started', '7', '--reviewer', 'ux');
+    assert.equal(werk('started', '7').code, 2, 'a review start names its reviewer');
     write(code.result_file, { verdict: 'changes', findings: [{ file: 'src/ui/button.tsx', line: 4, severity: 'must', summary: 'contrast too low' }] });
     const r = ok('report', '7', '--reviewer', 'code', '--session', 'rev-code');
     assert.deepEqual(r.waiting_for, ['ux']);
@@ -240,6 +244,103 @@ describe('walk from ready to done', () => {
     assert.ok(!existsSync(join(fixture(), 'worktrees', 'feature-dark-mode-#7')));
     assert.equal(issue(7).status, 'done');
   });
+
+  it('the journal tells the whole story in order', () => {
+    const entries: any[] = ok('log', '7');
+    assert.ok(entries.every((e) => e.issue === 7 && !Number.isNaN(Date.parse(e.at))));
+    assert.deepEqual(entries.map((e) => e.at), entries.map((e) => e.at).sort(), 'oldest first');
+    const who = (e: any) => (e.reviewer ? `${e.stage}/${e.reviewer}` : e.stage);
+    const brief = (e: any): string => {
+      switch (e.kind) {
+        case 'claimed':
+          return `claimed ${e.title}`;
+        case 'transition':
+          return `${e.from} > ${e.to} on ${e.event}${e.reviewers ? ` [${e.reviewers}]` : ''}`;
+        case 'effect':
+          return `effect ${e.effect}${e.pr ? ` #${e.pr.number}` : ''}`;
+        case 'started':
+          return `started ${who(e)} ${e.profile ?? e.command}`;
+        case 'report':
+          return `report ${who(e)} ${e.valid ? 'valid' : 'invalid'}${e.waiting_for ? ` waiting ${e.waiting_for}` : ''}`;
+        case 'gate':
+          return `gate ${e.pass ? 'pass' : 'fail'}`;
+        default:
+          return e.kind;
+      }
+    };
+    const gatePass = ['started gate test ! -e fail && echo all good', 'gate pass', 'effect push'];
+    assert.deepEqual(entries.map(brief), [
+      'claimed Issue 7',
+      'ready > intake on claim',
+      'report intake invalid',
+      'report intake invalid',
+      'started intake strong',
+      'report intake valid',
+      'intake > spec on intake',
+      'report spec valid',
+      'effect write-spec',
+      'effect comment',
+      'effect create-worktree',
+      'spec > build on spec',
+      'report build valid',
+      'build > gate on build',
+      'started gate test ! -e fail && echo all good',
+      'gate fail',
+      'gate > build on gate',
+      'report build valid',
+      'build > gate on build',
+      ...gatePass,
+      'effect create-pr #1000',
+      'gate > review on gate [code,ux]',
+      'started review/code fast',
+      'started review/ux strong',
+      'report review/code valid waiting ux',
+      'report review/ux valid',
+      'review > build on review',
+      'report build valid',
+      'build > gate on build',
+      ...gatePass,
+      'effect update-pr #1000',
+      'gate > review on gate [code]',
+      'report review valid',
+      'effect pr-ready #1000',
+      'review > ready-to-merge on review',
+      'ready-to-merge > build on conflict',
+      'report build valid',
+      'build > gate on build',
+      ...gatePass,
+      'effect update-pr #1000',
+      'gate > review on gate [code]',
+      'report review valid',
+      'effect pr-ready #1000',
+      'review > ready-to-merge on review',
+      'effect remove-worktree',
+      'ready-to-merge > done on merged',
+    ]);
+    // The fields each kind carries beyond its brief.
+    const first = (pred: (e: any) => boolean) => entries.find(pred);
+    assert.match(first((e) => e.kind === 'report' && !e.valid).error, /type is required/);
+    assert.deepEqual(first((e) => e.kind === 'started'), { at: entries[4].at, issue: 7, kind: 'started', stage: 'intake', session: 'sess-intake', profile: 'strong', model: 'm-strong' });
+    assert.equal(first((e) => e.kind === 'report' && e.stage === 'build').session, 'sess-1');
+    const gate = first((e) => e.kind === 'gate');
+    assert.equal(typeof gate.duration_ms, 'number');
+    assert.equal(gate.log, join(root, '.werk', 'state', '7', 'gate.log'));
+    const wt = first((e) => e.effect === 'create-worktree');
+    assert.equal(wt.path, join(fixture(), 'worktrees', 'feature-dark-mode-#7'));
+    assert.equal(wt.branch, 'feature/dark-mode-#7');
+    assert.equal(first((e) => e.effect === 'create-pr').pr.url, 'fixture://pr/1000');
+  });
+
+  it('log filters by issue and time; status says since when', () => {
+    assert.deepEqual(ok('log', '7', '--since', '1h').length, ok('log', '7').length);
+    assert.deepEqual(ok('log', '--since', '0s').length, 0);
+    assert.equal(werk('log', '--since', 'yesterday').code, 2);
+    const [s] = ok('status', '--all');
+    assert.equal(s.since, ok('log', '7').at(-1).at);
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  #7  ready-to-merge → done \[merged\]$/m);
+    assert.match(text, /#7  gate passed in \d+\.\ds \(log /);
+  });
 });
 
 describe('waiting and limits', () => {
@@ -288,12 +389,19 @@ describe('waiting and limits', () => {
     writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
     try {
       ok('next', '--only', '20');
+      ok('next', '--only', '20');
       const waiting = ok('status').find((j: any) => j.issue === 20);
       assert.equal(waiting.stage, 'ready-to-merge', 'pending checks: keep waiting');
       assert.equal(waiting.waiting_on, 'checks');
       write(join(fixture(), 'prs', '2000.json'), { ...JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')), checks: 'passing' });
       ok('next', '--only', '20');
       assert.equal(ok('status', '--all').find((j: any) => j.issue === 20).stage, 'done');
+      assert.deepEqual(
+        ok('log', '20').filter((e: any) => e.kind === 'checks').map((e: any) => e.state),
+        ['pending', 'passing'],
+        'a checks state is journaled once, when it changes',
+      );
+      assert.deepEqual(ok('log', '20').filter((e: any) => e.kind === 'effect').map((e: any) => e.effect), ['merge', 'remove-worktree']);
       assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')).state, 'merged');
       assert.ok(!existsSync(join(fixture(), 'worktrees', 'w20')));
       ok('next', '--only', '21');
@@ -331,6 +439,7 @@ describe('waiting and limits', () => {
     assert.equal(d.dry_run, true);
     assert.ok(existsSync(join(root, '.werk', 'state', '9.json')));
     ok('drop', '9');
+    assert.equal(ok('log', '9').at(-1).kind, 'dropped');
     assert.ok(!existsSync(join(root, '.werk', 'state', '9.json')));
   });
 

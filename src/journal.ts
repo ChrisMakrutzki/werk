@@ -1,0 +1,97 @@
+// .werk/state/journal.jsonl: what happened, one JSON object per line, only ever appended.
+// The CLI writes it; views and `werk log` read it. An agent runs from its `started` line until a valid
+// `report` for the same issue, stage and reviewer, or the job's next transition (a review report without a
+// reviewer covers the whole round). An invalid report sends the agent back to work: still running.
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import type { Effect } from './machine.js';
+import type { Stage } from './types.js';
+
+export type JournalEvent =
+  | { kind: 'claimed'; title: string }
+  | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
+  | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string }
+  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; profile?: string; model?: string; command?: string }
+  | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; error?: string; waiting_for?: string[] }
+  | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean }
+  | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
+  | { kind: 'dropped' };
+
+export type JournalEntry = { at: string; issue: number } & JournalEvent;
+
+export class Journal {
+  readonly file: string;
+
+  constructor(root: string) {
+    this.file = join(root, '.werk', 'state', 'journal.jsonl');
+  }
+
+  append(issue: number, event: JournalEvent): void {
+    mkdirSync(dirname(this.file), { recursive: true });
+    appendFileSync(this.file, JSON.stringify({ at: new Date().toISOString(), issue, ...event }) + '\n');
+  }
+
+  /** Every entry, oldest first; a line that does not parse (a torn write) is skipped. */
+  read(): JournalEntry[] {
+    if (!existsSync(this.file)) return [];
+    const out: JournalEntry[] = [];
+    for (const line of readFileSync(this.file, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        out.push(JSON.parse(line) as JournalEntry);
+      } catch {
+        // skip
+      }
+    }
+    return out;
+  }
+
+  /** The last entry of a kind for an issue. */
+  last<K extends JournalEntry['kind']>(issue: number, kind: K, entries = this.read()): Extract<JournalEntry, { kind: K }> | undefined {
+    return entries.findLast((e): e is Extract<JournalEntry, { kind: K }> => e.issue === issue && e.kind === kind);
+  }
+}
+
+function clock(iso: string): string {
+  const d = new Date(iso);
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function seconds(ms: number): string {
+  return ms < 60e3 ? `${(ms / 1e3).toFixed(1)}s` : `${Math.floor(ms / 60e3)}m${String(Math.round((ms % 60e3) / 1e3)).padStart(2, '0')}s`;
+}
+
+/** One entry as a line of text for `werk log`. */
+export function describe(e: JournalEntry): string {
+  const who = (stage: string, reviewer?: string) => (reviewer ? `${stage} (${reviewer})` : stage);
+  let what: string;
+  switch (e.kind) {
+    case 'claimed':
+      what = `claimed: ${e.title}`;
+      break;
+    case 'transition':
+      what = `${e.from} → ${e.to} [${e.event}]${e.reviewers ? ` reviewers: ${e.reviewers.join(', ')}` : ''}${e.reason ? `: ${e.reason}` : ''}`;
+      break;
+    case 'effect':
+      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.branch, e.path].filter(Boolean).join(' ');
+      break;
+    case 'started':
+      what = `started ${who(e.stage, e.reviewer)}: ${[e.profile ? `profile ${e.profile}` : null, e.model ? `model ${e.model}` : `command ${e.command}`, e.session ? `session ${e.session}` : null].filter(Boolean).join(', ')}`;
+      break;
+    case 'report':
+      what = `report ${who(e.stage, e.reviewer)}: ${e.valid ? 'valid' : `invalid: ${e.error}`}${e.waiting_for?.length ? `; waiting for ${e.waiting_for.join(', ')}` : ''}`;
+      break;
+    case 'gate':
+      what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
+      break;
+    case 'checks':
+      what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;
+      break;
+    case 'dropped':
+      what = 'dropped';
+      break;
+  }
+  return `${clock(e.at)}  #${e.issue}  ${what}`;
+}

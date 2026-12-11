@@ -2,10 +2,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ConfigError, loadConfig } from './config.js';
+import { ConfigError, durationMs, loadConfig } from './config.js';
 import { doctor } from './doctor.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
+import { describe, type JournalEntry } from './journal.js';
 import { TransitionError } from './machine.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
@@ -18,10 +19,13 @@ Commands:
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
   report <issue> [--session <handle>] [--reviewer <name>]
                                            validate the stage's result file and transition
+  started <issue> [--reviewer <name>] [--session <handle>]
+                                           the driver started an agent action; journals it, changes nothing
   gate <issue>                             run the gate in the job's worktree and transition
   status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
+  log [<issue>] [--since <duration>]       the journal, oldest first: claims, transitions, effects, agents, gates, checks
 
 Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
 
@@ -64,6 +68,16 @@ function printHuman(cmd: string, out: unknown): void {
     }
     return;
   }
+  if (cmd === 'log') {
+    const entries = out as JournalEntry[];
+    if (!entries.length) return console.log('no journal entries');
+    for (const e of entries) console.log(describe(e));
+    return;
+  }
+  if (cmd === 'started') {
+    const r = out as { issue: number; stage: string; reviewer?: string };
+    return console.log(`#${r.issue}: started ${r.stage}${r.reviewer ? ` (${r.reviewer})` : ''}`);
+  }
   if (cmd === 'drop') {
     const d = out as Awaited<ReturnType<typeof engine.drop>>;
     for (const s of d.steps) console.log(`${d.dry_run ? 'would ' : ''}${s}`);
@@ -89,6 +103,7 @@ async function main(argv: string[]): Promise<number> {
         reviewer: { type: 'string' },
         'dry-run': { type: 'boolean' },
         all: { type: 'boolean' },
+        since: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -129,6 +144,20 @@ async function main(argv: string[]): Promise<number> {
         out = r;
         print(cmd, out, json);
         return r.pass ? 0 : 1;
+      }
+      case 'started':
+        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
+        break;
+      case 'log': {
+        const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);
+        let from = 0;
+        if (values.since !== undefined) {
+          const ms = durationMs(values.since);
+          if (ms === null) throw new UsageError('--since needs a duration like "90s", "20m" or "1h"');
+          from = Date.now() - ms;
+        }
+        out = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
+        break;
       }
       case 'status':
         out = engine.status(ctx, values.all ?? false);

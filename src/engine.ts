@@ -5,10 +5,11 @@ import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
-import { run, which } from './exec.js';
+import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
+import { Journal, type JournalEvent } from './journal.js';
 import { type Effect, type Event, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
@@ -24,6 +25,7 @@ export interface Ctx {
   root: string;
   config: Config;
   store: StateStore;
+  journal: Journal;
   source: Source;
   worktrees: Worktrees;
   forge: Forge;
@@ -32,12 +34,14 @@ export interface Ctx {
 
 export function makeCtx(root: string, config: Config): Ctx {
   const store = new StateStore(root);
+  const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
     return {
       root,
       config,
       store,
+      journal,
       source: new FixtureSource(dir),
       worktrees: new FixtureWorktrees(dir),
       forge: new FixtureForge(dir),
@@ -53,7 +57,7 @@ export function makeCtx(root: string, config: Config): Ctx {
       : runner.worktrees === 'wt'
         ? new WtWorktrees(root, defaultBranch)
         : new GitWorktrees(root, defaultBranch);
-  return { root, config, store, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
+  return { root, config, store, journal, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
 }
 
 export interface RunnerChoice {
@@ -154,15 +158,46 @@ export function stickyBody(config: Config, job: Job): string {
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
+function effectEntry(ctx: Ctx, job: Job, e: Effect): Extract<JournalEvent, { kind: 'effect' }> {
+  switch (e.type) {
+    case 'create-worktree':
+      return { kind: 'effect', effect: e.type, path: job.worktree!, branch: job.branch! };
+    case 'remove-worktree':
+      return { kind: 'effect', effect: e.type, path: e.path, ...(e.branch ? { branch: e.branch } : {}) };
+    case 'push':
+      return { kind: 'effect', effect: e.type, branch: job.branch! };
+    case 'write-spec':
+      return { kind: 'effect', effect: e.type, path: join(ctx.store.jobDir(job.issue), 'spec.md') };
+    case 'create-pr':
+    case 'update-pr':
+    case 'pr-ready':
+    case 'merge':
+      return { kind: 'effect', effect: e.type, pr: job.pr! };
+    case 'comment':
+      return { kind: 'effect', effect: e.type };
+  }
+}
+
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   const { job: next, effects } = transition(job, event, ctx.config);
-  for (const e of effects) await perform(ctx, next, e);
+  for (const e of effects) {
+    await perform(ctx, next, e);
+    ctx.journal.append(next.issue, effectEntry(ctx, next, e));
+  }
   if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage, next.worktree);
   if (next.stage === 'review' && next.review.pending === null) {
     next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!));
   }
   next.updated = new Date().toISOString();
   ctx.store.save(next);
+  ctx.journal.append(next.issue, {
+    kind: 'transition',
+    from: job.stage,
+    to: next.stage,
+    event: event.type,
+    ...(next.reason ? { reason: next.reason } : {}),
+    ...(next.stage === 'review' && next.review.pending ? { reviewers: next.review.pending } : {}),
+  });
   await ctx.source.setStatus(next.issue, statusFor(next.stage));
   await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next));
   return next;
@@ -362,6 +397,10 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
       if (!event && werkMerges(job, config)) {
         const checks = await forge.checks(job.pr.number);
+        const seen = ctx.journal.last(job.issue, 'checks');
+        if (seen?.pr !== job.pr.number || seen.state !== checks.state || seen.detail !== checks.detail) {
+          ctx.journal.append(job.issue, { kind: 'checks', pr: job.pr.number, ...checks });
+        }
         // The job's last transition is when it reached ready-to-merge (or was resumed there).
         const waited = Date.now() - Date.parse(job.updated ?? new Date().toISOString());
         if (checks.state === 'passing') event = { type: 'auto-merge' };
@@ -387,6 +426,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     if (!restart && existing.stage !== 'needs-info') continue;
     await store.withLock(issue.number, async () => {
       if (restart) store.remove(issue.number);
+      ctx.journal.append(issue.number, { kind: 'claimed', title: issue.title });
       await advance(ctx, restart ? newJob(issue.number) : existing, { type: 'claim' });
     });
     free--;
@@ -423,7 +463,12 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
       const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
-      if (!r.ok) throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.session ? { session: opts.session } : {}) };
+      if (!r.ok) {
+        ctx.journal.append(n, { ...entry, valid: false, error: r.error });
+        throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
+      }
+      ctx.journal.append(n, { ...entry, valid: true });
       if (opts.session) job.sessions[job.stage] = opts.session;
       const event = { type: job.stage, result: r.value } as Event;
       const after = await advance(ctx, job, event);
@@ -449,7 +494,12 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
         if (r.ok) results[name] = r.value;
         else errors.push(`${name}: ${r.error}`);
       }
-      if (errors.length) throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(opts.session ? { session: opts.session } : {}) };
+      if (errors.length) {
+        ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
+        throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
+      }
+      ctx.journal.append(n, { ...entry, valid: true, ...(missing.length ? { waiting_for: missing } : {}) });
       if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
       if (missing.length) {
         store.save(job);
@@ -494,8 +544,11 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   const logFile = join(ctx.store.jobDir(n), 'gate.log');
   // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
   const env = { ...process.env, WERK_ISSUE: String(n) };
+  ctx.journal.append(n, { kind: 'started', stage: 'gate', command: ctx.config.gate.command });
+  const t0 = Date.now();
   const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, env);
   const pass = code === 0 && !timedOut;
+  ctx.journal.append(n, { kind: 'gate', pass, duration_ms: Date.now() - t0, log: logFile, ...(timedOut ? { timed_out: true } : {}) });
   const log = readFileSync(logFile, 'utf8');
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
@@ -553,9 +606,12 @@ export function waitingFor(job: Job, config: Config): string | null {
 /** Every job, finished ones (done, rejected) only with all. */
 export function status(ctx: Ctx, all = false) {
   const jobs = ctx.store.all().filter((j) => all || STAGE_KIND[j.stage] !== 'end');
+  const entries = ctx.journal.read();
   return jobs.map((j) => ({
     issue: j.issue,
     stage: j.stage,
+    /** When the job entered its stage; null for a job older than the journal. */
+    since: ctx.journal.last(j.issue, 'transition', entries)?.at ?? null,
     counters: j.counters,
     worktree: j.worktree ?? null,
     pr: j.pr ?? null,
@@ -563,6 +619,33 @@ export function status(ctx: Ctx, all = false) {
     waiting_for: waitingFor(j, ctx.config),
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
   }));
+}
+
+/** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
+export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
+  const job = jobOrFail(ctx, n);
+  if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+  let profile: string;
+  if (job.stage === 'review') {
+    const r = ctx.config.reviewers.find((x) => x.name === opts.reviewer);
+    if (!opts.reviewer || !r || !(job.review.pending ?? []).includes(opts.reviewer)) {
+      throw new UsageError(`in the review stage, started needs --reviewer with one of: ${(job.review.pending ?? []).join(', ')}`);
+    }
+    profile = reviewerProfile(r, job.intake);
+  } else {
+    if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+    profile = ctx.config.stages[job.stage as 'intake' | 'spec' | 'build'].agent;
+  }
+  const p = profileFor(ctx.config, profile);
+  ctx.journal.append(n, {
+    kind: 'started',
+    stage: job.stage,
+    ...(opts.reviewer ? { reviewer: opts.reviewer } : {}),
+    ...(opts.session ? { session: opts.session } : {}),
+    profile,
+    ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }),
+  });
+  return { issue: n, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}) };
 }
 
 export async function resume(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
@@ -580,7 +663,10 @@ export async function drop(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issu
     const steps: string[] = [];
     if (job.worktree) steps.push(await ctx.worktrees.remove(job.worktree, job.branch, { dryRun, deleteBranch: false }));
     steps.push(`clear state for #${n}`);
-    if (!dryRun) ctx.store.remove(n);
+    if (!dryRun) {
+      ctx.store.remove(n);
+      ctx.journal.append(n, { kind: 'dropped' });
+    }
     return { issue: n, dry_run: dryRun, steps };
   });
 }
