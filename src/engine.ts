@@ -360,7 +360,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
-      if (!event && config.merge.auto === 'always') {
+      if (!event && werkMerges(job, config)) {
         const checks = await forge.checks(job.pr.number);
         // The job's last transition is when it reached ready-to-merge (or was resumed there).
         const waited = Date.now() - Date.parse(job.updated ?? new Date().toISOString());
@@ -506,6 +506,11 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   return { issue: n, pass, log: logFile, stage: after.stage };
 }
 
+/** Whether werk merges this job's PR itself: always, or low-risk and intake rated it low. */
+export function werkMerges(job: Job, config: Config): boolean {
+  return config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && job.intake?.risk === 'low');
+}
+
 /** What a job waits on, for a driver to act on: its own work, the gate, CI checks (then werk merges), or a person. */
 export type WaitingOn = 'agent' | 'gate' | 'checks' | 'person' | 'slot' | null;
 
@@ -516,7 +521,7 @@ export function waitingOn(job: Job, config: Config): WaitingOn {
     case 'gate':
       return 'gate';
     case 'ready-to-merge':
-      return config.merge.auto === 'always' ? 'checks' : 'person';
+      return werkMerges(job, config) ? 'checks' : 'person';
     case 'spec-review':
     case 'needs-info':
     case 'needs-human':
@@ -533,7 +538,7 @@ export function waitingFor(job: Job, config: Config): string | null {
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
-      return config.merge.auto === 'always' ? 'the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
+      return werkMerges(job, config) ? 'the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':
@@ -545,8 +550,10 @@ export function waitingFor(job: Job, config: Config): string | null {
   }
 }
 
-export function status(ctx: Ctx) {
-  return ctx.store.all().map((j) => ({
+/** Every job, finished ones (done, rejected) only with all. */
+export function status(ctx: Ctx, all = false) {
+  const jobs = ctx.store.all().filter((j) => all || STAGE_KIND[j.stage] !== 'end');
+  return jobs.map((j) => ({
     issue: j.issue,
     stage: j.stage,
     counters: j.counters,

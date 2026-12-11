@@ -234,7 +234,8 @@ describe('walk from ready to done', () => {
     const p = join(fixture(), 'prs', '1000.json');
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' });
     ok('next');
-    const [s] = ok('status');
+    assert.deepEqual(ok('status'), [], 'finished jobs are hidden');
+    const [s] = ok('status', '--all');
     assert.equal(s.stage, 'done');
     assert.ok(!existsSync(join(fixture(), 'worktrees', 'feature-dark-mode-#7')));
     assert.equal(issue(7).status, 'done');
@@ -270,10 +271,11 @@ describe('waiting and limits', () => {
 
   it('merge.auto = always merges a ready PR once its checks pass, and stops on failing checks', () => {
     const state = join(root, '.werk', 'state');
-    const ready = (n: number, pr: number) => {
+    const ready = (n: number, pr: number, risk: 'low' | 'high' = 'low') => {
       mkdirSync(join(fixture(), 'worktrees', `w${n}`), { recursive: true });
       write(join(state, `${n}.json`), {
         issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w${n}`),
+        intake: { verdict: 'accept', type: 'fix', slug: 'w', risk, flags: [] },
         pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
       });
@@ -291,7 +293,7 @@ describe('waiting and limits', () => {
       assert.equal(waiting.waiting_on, 'checks');
       write(join(fixture(), 'prs', '2000.json'), { ...JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')), checks: 'passing' });
       ok('next', '--only', '20');
-      assert.equal(ok('status').find((j: any) => j.issue === 20).stage, 'done');
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 20).stage, 'done');
       assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')).state, 'merged');
       assert.ok(!existsSync(join(fixture(), 'worktrees', 'w20')));
       ok('next', '--only', '21');
@@ -306,6 +308,19 @@ describe('waiting and limits', () => {
       const j22 = ok('status').find((j: any) => j.issue === 22);
       assert.equal(j22.stage, 'needs-human');
       assert.match(j22.waiting_for, /checks still pending: ci after 180 minutes/);
+      // low-risk: werk merges only what intake rated low; a high-risk PR waits for a person even with green checks.
+      writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "low-risk"\n');
+      ready(23, 2003, 'high');
+      ready(24, 2004, 'low');
+      write(join(fixture(), 'prs', '2003.json'), { number: 2003, branch: 'fix/w-#23', title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+      write(join(fixture(), 'prs', '2004.json'), { number: 2004, branch: 'fix/w-#24', title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+      ok('next', '--only', '23');
+      ok('next', '--only', '24');
+      const all = ok('status', '--all');
+      const j23 = all.find((j: any) => j.issue === 23);
+      assert.equal(j23.stage, 'ready-to-merge');
+      assert.equal(j23.waiting_on, 'person');
+      assert.equal(all.find((j: any) => j.issue === 24).stage, 'done');
     } finally {
       rmSync(join(root, '.werk', 'config.local.toml'));
     }
