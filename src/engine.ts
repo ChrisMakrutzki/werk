@@ -11,7 +11,7 @@ import { GitHubForge, GitWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { type Effect, type Event, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
-import { data, renderTemplate } from './prompts.js';
+import { data, findTemplate, renderTemplate } from './prompts.js';
 import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
 import { reviewerProfile, routeReviewers } from './routing.js';
 import { StateStore } from './state.js';
@@ -211,13 +211,15 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       const result_file = store.resultFile(n, 'review', name);
       writeFileSync(
         prompt_file,
-        renderTemplate(root, [`review-${name}`, 'review'], {
+        renderTemplate(root, ['review'], {
           reviewer: name,
+          focus: readFileSync(findTemplate(root, [`review-${name}`]), 'utf8').trim(),
           issue_number: String(n),
           cwd,
           branch: job.branch ?? '',
           spec: readSpec(ctx, job),
           diff_command: `git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD`,
+          gate: config.gate.command,
           skills: skillsLine(r.skills),
           result_file,
           schema: JSON.stringify(resultJsonSchema('review'), null, 2),
@@ -251,12 +253,12 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     result_file,
     schema: JSON.stringify(resultJsonSchema(stage), null, 2),
   };
+  vars.gate = config.gate.command;
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
     vars.branch = job.branch ?? '';
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);
-    vars.gate = config.gate.command;
   }
   writeFileSync(prompt_file, renderTemplate(root, [stage], vars));
   const session = job.sessions[stage] ?? null;
@@ -394,10 +396,10 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
   });
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number, logFile: string): Promise<{ code: number | null; timedOut: boolean }> {
+function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; timedOut: boolean }> {
   return new Promise((done, fail) => {
     const log = createWriteStream(logFile);
-    const child = spawn(command, { cwd, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    const child = spawn(command, { cwd, env, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
     let timedOut = false;
@@ -423,7 +425,9 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
   const logFile = join(ctx.store.jobDir(n), 'gate.log');
-  const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile);
+  // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
+  const env = { ...process.env, WERK_ISSUE: String(n) };
+  const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, env);
   const pass = code === 0 && !timedOut;
   const log = readFileSync(logFile, 'utf8');
   const after = await ctx.store.withLock(n, async () => {

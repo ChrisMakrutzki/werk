@@ -1,0 +1,5 @@
+{
+  "name": "werk",
+  "description": "Turns board issues into reviewed pull requests: a werk CLI owns the state machine, coding agents do the judgement stages.",
+  "version": "0.0.0"
+}
