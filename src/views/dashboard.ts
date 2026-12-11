@@ -19,6 +19,7 @@ import {
   text,
 } from 'tui';
 import { startLive } from './live.js';
+import { drawTabBar, type MultiUi, tabKey } from './tabs.js';
 import {
   type Actor,
   age,
@@ -33,7 +34,10 @@ import {
   type RunningAgent,
   runningAgents,
   type Snapshot,
+  busy,
+  SPIN_MS,
   spin,
+  tabLabel,
 } from './model.js';
 import { ACTOR_STYLE, NEON, STATUS_STYLE, stageStyle } from './theme.js';
 import type { Stage } from '../types.js';
@@ -69,7 +73,7 @@ export function newUi(): DashUi {
   return { finished: false, pane: 'jobs', jobsIssue: null, agentKey: null, detail: null, gateLog: null, help: false, message: '' };
 }
 
-export { ACTOR_STYLE };
+export { ACTOR_STYLE, type MultiUi, tabLabel };
 
 const ACTOR_WORD: Record<Actor, string> = { agent: 'agent', werk: 'werk', person: 'you', none: '' };
 
@@ -408,19 +412,21 @@ function drawScrollDialog(frame: Frame, id: string, title: string, open: boolean
   );
 }
 
-export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, actions: DashActions): void {
+/** Draws one project's dashboard in `area` (the whole screen by default); dialogs cover the screen. */
+export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, actions: DashActions, area: Rect = frame.rect, moreKeys = ''): void {
   const rows = jobRows(model.snap, model.live, ui.finished);
   const agents = runningAgents(model.snap.entries, model.live);
-  const bottom = Math.min(12, Math.max(5, Math.floor((frame.rect.rows - 5) / 2)));
-  const board = boardLines(model, frame.rect.columns - 6);
-  const [header, boardRect, jobs, lower, footer] = split(frame.rect, 'rows', [1, 2 + board.length, -1, bottom, 1]);
+  const bottom = Math.min(12, Math.max(5, Math.floor((area.rows - 5) / 2)));
+  const board = boardLines(model, area.columns - 6);
+  const [header, boardRect, jobs, lower, footer] = split(area, 'rows', [1, 2 + board.length, -1, bottom, 1]);
   drawHeader(frame, header!, model, rows, agents);
   drawBoard(frame, boardRect!, board);
   drawJobs(frame, jobs!, model, ui, rows);
   const [left, right] = split(lower!, 'columns', [{ percent: 55 }, -1]);
   drawAgents(frame, left!, model, ui, agents);
   drawLog(frame, right!, model, ui);
-  text(frame, footer!.x + 1, footer!.y, ui.message || 'tab pane · enter detail · o PR · g space · l log · f finished · ? help · q quit', ui.message ? frame.theme.warning : frame.theme.muted, footer);
+  if (ui.message) text(frame, footer!.x + 1, footer!.y, ui.message, frame.theme.warning, footer);
+  else drawKeys(frame, footer!, `${moreKeys}tab pane · enter detail · o PR · g space · l log · f finished · ? help · q quit`);
 
   const detailRow = ui.detail === null ? undefined : jobRows(model.snap, model.live, true).find((r) => r.issue === ui.detail);
   drawScrollDialog(
@@ -483,30 +489,71 @@ function opener(url: string): void {
   spawn(cmd, [url], { detached: true, stdio: 'ignore' }).unref();
 }
 
-export async function runDashboard(root: string): Promise<number> {
-  const ui = newUi();
+// ── several projects ───────────────────────────────────────────────────────
+
+export interface ProjectTab {
+  model: DashModel;
+  ui: DashUi;
+  actions: DashActions;
+}
+
+export function drawProjects(frame: Frame, tabs: ProjectTab[], multi: MultiUi): void {
+  const area = drawTabBar(frame, tabs.map((t) => t.model), multi);
+  const t = tabs[multi.current]!;
+  drawDashboard(frame, t.model, t.ui, t.actions, area, tabs.length > 1 ? '[ ] project · ' : '');
+}
+
+export function projectsKeys(key: Key, tabs: ProjectTab[], multi: MultiUi): boolean {
+  if (tabKey(key, tabs.length, multi)) return true;
+  const t = tabs[multi.current]!;
+  return dashboardKeys(key, t.model, t.ui, t.actions);
+}
+
+/** Live dashboards for one or more projects, a tab each. */
+export async function runDashboard(roots: string[]): Promise<number> {
   let app: ReturnType<typeof runApp> | undefined;
-  const project = startLive(root, () => app?.redraw());
-  const actions: DashActions = {
-    quit: () => {
-      project.stop();
-      app!.stop();
-    },
-    openUrl: (url) => {
-      opener(url);
-      ui.message = `opened ${url}`;
-    },
-    goSpace: (target) => {
-      spawn('pal', ['-C', root, 'go', target], { detached: true, stdio: 'ignore' }).unref();
-      ui.message = `pal go ${target}`;
-    },
+  const projects = roots.map((root) => startLive(root, () => app?.redraw()));
+  const multi: MultiUi = { current: 0 };
+  // The spinner turns only while the open project has an agent at work.
+  const spinner = setInterval(() => {
+    const t = tabs[multi.current]!;
+    if (!busy(t.model.snap, t.model.live)) return;
+    for (const x of tabs) x.ui.tick = (x.ui.tick ?? 0) + 1;
+    app?.redraw();
+  }, SPIN_MS);
+  const stopAll = () => {
+    clearInterval(spinner);
+    projects.forEach((p) => p.stop());
   };
+  const tabs: ProjectTab[] = projects.map((project, i) => {
+    const ui: DashUi = { ...newUi(), tick: 0 };
+    const root = roots[i]!;
+    return {
+      model: project,
+      ui,
+      actions: {
+        quit: () => {
+          stopAll();
+          app!.stop();
+        },
+        openUrl: (url) => {
+          opener(url);
+          ui.message = `opened ${url}`;
+        },
+        goSpace: (target) => {
+          spawn('pal', ['-C', root, 'go', target], { detached: true, stdio: 'ignore' }).unref();
+          ui.message = `pal go ${target}`;
+        },
+      },
+    };
+  });
   app = runApp({
-    view: (frame) => drawDashboard(frame, project, ui, actions),
-    keys: (key) => dashboardKeys(key, project, ui, actions),
-    onSignal: project.stop,
+    theme: NEON,
+    view: (frame) => drawProjects(frame, tabs, multi),
+    keys: (key) => projectsKeys(key, tabs, multi),
+    onSignal: stopAll,
   });
   const code = await app.done();
-  project.stop();
+  stopAll();
   return code;
 }

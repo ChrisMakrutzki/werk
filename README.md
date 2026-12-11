@@ -64,11 +64,55 @@ Move issues to the board's ready column, then run `/werk` in the project (`/werk
 | `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, since when (`since`), counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
-| `werk log [<issue>] [--since <duration>]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. |
-| `werk dashboard` | Live in the terminal: jobs (row colour says who acts next: an agent, werk or a person), the board's stages, running agents with their model and run time (and pal's status, `needs you`), and the journal. Enter shows a job's detail, `o` opens its PR, `g` jumps to its pal space, `l` its gate log, `f` finished jobs, `?` the keys. Read-only. |
-| `werk factory [--print [--width <cols>]]` | The pipeline drawn from the config: board → intake → spec (→ spec review) → build → gate → a box per reviewer with its routing → merge, with needs-info and needs-human as side lanes, each agent box showing its profile and model or command, in one colour per profile. On top, live: jobs in their stage's box, running agents with time and pal status, this round's reviewers lit, gate pass and fail counts, a status line and the latest journal lines. `--print` writes it once as plain text. Read-only. |
+| `werk log [<issue>] [--since <duration>] [--stats]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. `--stats`: time per stage, builds, gate runs and review rounds per job, merges per day. |
+| `werk dashboard [<dir>...]` | Live in the terminal: jobs (row colour says who acts next: an agent, werk or a person), the board's stages, running agents with their model and run time (and pal's status, `needs you`), and the journal. Enter shows a job's detail, `o` opens its PR, `g` jumps to its pal space, `l` its gate log, `f` finished jobs, `?` the keys. With folders (`werk dashboard ~/projects/*`), a tab for each that has `.werk/config.toml`, switched with `[` `]` or `1`–`9`. Read-only. |
+| `werk factory [<dir>...] [--print [--width <cols>]]` | The pipeline drawn from the config: board → intake → spec (→ spec review) → build → gate → a box per reviewer with its routing → merge, with needs-info and needs-human as side lanes, each agent box showing its profile and model or command, in one colour per profile. On top, live: jobs in their stage's box, running agents with time and pal status, this round's reviewers lit, gate pass and fail counts, a status line and the latest journal lines. `--print` writes it once as plain text. With folders, like the dashboard, a tab for each that has `.werk/config.toml` (with `--print`, a section each). Read-only. |
 
 All take `--json` and `-C <dir>`. The journal is `.werk/state/journal.jsonl`, one JSON object per line, only ever appended. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
+
+### Watching it work
+
+`werk dashboard` and `werk factory` show a run while the driver works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with a command-profile reviewer, during a run: one builder waits on a person, two reviewers run, a PR waits for its checks. `werk factory --print --width 100` gives the same as text:
+
+```text
+╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────────────────────────╮
+│                                                                                                  │
+│ ╭─ board ──────────╮   ╭─ intake ─────────╮   ╭─ spec ───────────╮                               │
+│ │ ChrisMakrutzki/… │──▶│ strong · sonnet  │──▶│ strong · sonnet  │                               │
+│ │ "Ready" → claim… │   │ #10 ◌ queued     │   │ #11 ◌ queued     │                               │
+│ ╰──────────────────╯   ╰──────────────────╯   ╰──────────────────╯                               │
+│                                                         │                                        │
+│   ┌─────────────────────────────────────────────────────┘                                        │
+│   ▼                                                                                              │
+│ ╭─ build ──────────╮   ╭─ gate ───────────╮     ╭─ review code ────╮     ╭─ merge ──────────╮    │
+│ │ strong · sonnet  │──▶│ gate.sh          │───┬▶│ fast · haiku     │─┬──▶│ werk merges      │    │
+│ │ #13 ◆ needs you  │   │ pass 0 fail 0    │   │ │ high risk: bala… │ │   │ once checks pass │    │
+│ ╰──────────────────╯   │ #14 ◌ queued     │   │ │ always           │ │   │ #16 1h10m        │    │
+│                        ╰──────────────────╯   │ │ #15 3m ● running │ │   ╰──────────────────╯    │
+│                                               │ ╰──────────────────╯ │     │                     │
+│                                               │ ╭─ review tests ───╮ │     ▼                     │
+│                                               └▶│ stub · stub-rev… │─┘   ╭─ done ─────╮          │
+│                                                 │ paths **/*.test… │     │ done 1     │          │
+│                                                 │ #15 2m ● running │     │ rejected 1 │          │
+│                                                 ╰──────────────────╯     ╰────────────╯          │
+│                                                                                                  │
+│ side lanes, a person acts:                                                                       │
+│ ╭─ needs info ─────────────────────────────╮   ╭─ needs human ────────────────────────────╮      │
+│ │ an answer, then back to ready            │   │ a fix, then werk resume                  │      │
+│ │ #17 1h05m                                │   │ #18 gate failed 3 times                  │      │
+│ ╰──────────────────────────────────────────╯   ╰──────────────────────────────────────────╯      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ ■ strong sonnet   ■ fast haiku   ■ balanced sonnet   ■ stub stub-review.sh
+ builders [1/3]  reviewers [2]  gate [0]  waiting on checks [1]   needs you [1]
+╭─ log ────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 11:10:00  #20  ready → rejected [claim]                                                          │
+│ 11:48:00  #13  started build: profile strong, model sonnet, session block:abc                    │
+│ 11:57:00  #15  started review (code): profile fast, model haiku                                  │
+│ 11:58:00  #15  started review (tests): profile stub, command stub-review.sh                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+In the terminal each profile has its colour, on its boxes, legend and log lines, and the reviewers of the current round are drawn bold. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard.
 
 ## Config
 

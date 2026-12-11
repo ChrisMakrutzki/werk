@@ -338,7 +338,7 @@ exports[`factory layout > overlays the live state: jobs in their boxes, running 
   "│   ▼                                                                                                                  │",
   "│ ╭─ build ───────────╮   ╭─ gate ────────────╮     ╭─ review code ─────╮     ╭─ merge ───────────╮   ╭─ done ─────╮   │",
   "│ │ codex · codex     │──▶│ npm test          │───┬▶│ fast · haiku      │─┬──▶│ werk: low risk    │──▶│ done 1     │   │",
-  "│ │ #13 12m needs you │   │ pass 0 fail 0     │   │ │ high risk: strong │ │   │ else a person     │   │ rejected 1 │   │",
+  "│ │ #13 ◆ needs you   │   │ pass 0 fail 0     │   │ │ high risk: strong │ │   │ else a person     │   │ rejected 1 │   │",
   "│ ╰───────────────────╯   │ #14 ◌ queued      │   │ │ always            │ │   │ #16 1h10m         │   ╰────────────╯   │",
   "│                         ╰───────────────────╯   │ │ #15 ✓ reported    │ │   ╰───────────────────╯                    │",
   "│                                                 │ ╰───────────────────╯ │                                            │",

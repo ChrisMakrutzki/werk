@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, durationMs, loadConfig } from './config.js';
 import { doctor } from './doctor.js';
@@ -8,6 +8,7 @@ import * as engine from './engine.js';
 import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { TransitionError } from './machine.js';
+import { describeStats, stats } from './stats.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
 
@@ -25,11 +26,24 @@ Commands:
   status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
-  log [<issue>] [--since <duration>]       the journal, oldest first: claims, transitions, effects, agents, gates, checks
-  dashboard                                jobs, board, running agents and the journal, live in the terminal; read-only
-  factory [--print [--width <cols>]]       the pipeline drawn from the config, live; --print writes it once as text
+  log [<issue>] [--since <duration>] [--stats]
+                                           the journal, oldest first: claims, transitions, effects, agents, gates, checks;
+                                           --stats: time per stage, gate runs and review rounds per job, merges per day
+  dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
+                                           with folders, a tab for each that has .werk/config.toml
+  factory [<dir>...] [--print [--width <cols>]]
+                                           the pipeline drawn from the config, live; --print writes it once as text;
+                                           with folders, a tab (or with --print, a section) for each that has .werk/config.toml
 
 Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
+
+/** The folders a view shows: those given that hold .werk/config.toml, or the project itself when none is given. */
+function projectRoots(dirs: string[], root: string): string[] {
+  if (!dirs.length) return [root];
+  const roots = dirs.map((d) => resolve(d)).filter((d) => existsSync(join(d, '.werk', 'config.toml')));
+  if (!roots.length) throw new UsageError(`no folder with .werk/config.toml among: ${dirs.join(', ')}`);
+  return roots;
+}
 
 /** The nearest directory upwards holding .werk/config.toml, else dir itself. */
 function findRoot(dir: string): string {
@@ -107,6 +121,7 @@ async function main(argv: string[]): Promise<number> {
         all: { type: 'boolean' },
         since: { type: 'string' },
         print: { type: 'boolean' },
+        stats: { type: 'boolean' },
         width: { type: 'string' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
@@ -134,17 +149,18 @@ async function main(argv: string[]): Promise<number> {
     if (cmd === 'dashboard') {
       // Only the views load the terminal UI library.
       const { runDashboard } = await import('./views/dashboard.js');
-      return await runDashboard(root);
+      return await runDashboard(projectRoots(positionals.slice(1), root));
     }
     if (cmd === 'factory') {
       const { printFactory, runFactory } = await import('./views/factory.js');
       if (!values.print) {
         if (values.width !== undefined) throw new UsageError('--width only applies with --print');
-        return await runFactory(root);
+        return await runFactory(projectRoots(positionals.slice(1), root));
       }
       const width = values.width === undefined ? (process.stdout.columns ?? 100) : Number(values.width);
       if (!Number.isInteger(width) || width < 60) throw new UsageError('--width needs a number of columns, 60 or more');
-      console.log(printFactory(root, width));
+      const roots = projectRoots(positionals.slice(1), root);
+      console.log(roots.map((r) => (roots.length > 1 ? `── ${basename(r)} ──\n\n` : '') + printFactory(r, width)).join('\n\n'));
       return 0;
     }
     const ctx = engine.makeCtx(root, loadConfig(root));
@@ -176,7 +192,14 @@ async function main(argv: string[]): Promise<number> {
           if (ms === null) throw new UsageError('--since needs a duration like "90s", "20m" or "1h"');
           from = Date.now() - ms;
         }
-        out = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
+        const entries = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
+        if (values.stats) {
+          const s = stats(entries);
+          if (json) console.log(JSON.stringify(s, null, 2));
+          else console.log(describeStats(s));
+          return 0;
+        }
+        out = entries;
         break;
       }
       case 'status':

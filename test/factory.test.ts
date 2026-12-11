@@ -8,7 +8,10 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
-import { drawRaster, factoryKeys, type FactoryUi } from '../src/views/factory.js';
+import { drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi } from '../src/views/factory.js';
+import { emptyLive } from '../src/views/model.js';
+import type { MultiUi } from '../src/views/tabs.js';
+import { NEON } from '../src/views/theme.js';
 import { type Box, type Diagram, layout, rasterize, toText } from '../src/views/factory-layout.js';
 import { fixtureProject, NOW } from './views-fixture.js';
 
@@ -88,7 +91,7 @@ describe('factory layout', () => {
     const by = (id: string) => d.boxes.find((b) => b.id === id)!;
     assert.match(boxText(by('intake')), /#10 ◌ queued/);
     assert.match(boxText(by('spec-review')), /#12/);
-    assert.match(boxText(by('build')), /#13 12m needs you/);
+    assert.match(boxText(by('build')), /#13 ◆ needs you/);
     assert.match(boxText(by('gate')), /#14 ◌ queued/);
     assert.match(boxText(by('review:code')), /#15 ✓ reported/);
     assert.match(boxText(by('review:security')), /#15 2m ● running/);
@@ -137,5 +140,46 @@ describe('factory view', () => {
     app.settle();
     assert.equal(ui.top, r.height - 29);
     assert.match(app.screen().join('\n'), /╭─ log/);
+  });
+});
+
+describe('factory across projects', () => {
+  it('a tab per project, each with its own scroll; [ ] and digits switch', () => {
+    const tab = (name: string, jobs: boolean): FactoryTab => {
+      const { snap, live, root } = fixtureProject();
+      roots.push(root);
+      return { project: { snap: { ...snap, project: name, jobs: jobs ? snap.jobs : [] }, live: jobs ? live : emptyLive(), runner: 'fixture', stop: () => {} }, ui: { top: 0 } };
+    };
+    const tabs = [tab('pal', false), tab('werk-sandbox', true)];
+    const multi: MultiUi = { current: 0 };
+    let quit = 0;
+    let rows = 0;
+    const app = createTestApp({
+      columns: 100,
+      rows: 30,
+      theme: NEON,
+      view: (f) => {
+        rows = drawFactories(f, tabs, multi);
+      },
+      keys: (k) => factoriesKeys(k, tabs, multi, rows, () => quit++),
+    });
+    app.settle();
+    const screen = () => app.screen().join('\n');
+    assert.match(app.screen()[0]!, /1 pal 0.*2 werk-sandbox 9 · needs you/);
+    assert.match(app.screen()[1]!, /driver \/werk/, 'the view starts under the tab bar');
+    assert.match(app.screen().at(-1)!, /\[ \] project · q quit · ↑↓ scroll \(1–28 of \d+\)/);
+    assert.doesNotMatch(screen(), /#13/);
+    app.press(']');
+    app.settle();
+    assert.match(screen(), /#13 ◆ needs you/);
+    app.press('end');
+    app.settle();
+    assert.ok(tabs[1]!.ui.top > 0);
+    app.press('1');
+    app.settle();
+    assert.equal(multi.current, 0);
+    assert.equal(tabs[0]!.ui.top, 0, 'each tab keeps its own scroll');
+    app.press('q');
+    assert.equal(quit, 1);
   });
 });
