@@ -14,6 +14,7 @@ export type Event =
   | { type: 'gate'; pass: boolean; log: string }
   | { type: 'review'; results: Record<string, ReviewResult> }
   | { type: 'merged' }
+  | { type: 'conflict' }
   | { type: 'resume' };
 
 export type Effect =
@@ -43,6 +44,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   gate: ['gate'],
   review: ['review'],
   merged: ['ready-to-merge'],
+  conflict: ['ready-to-merge'],
   resume: ['needs-human'],
 };
 
@@ -128,12 +130,14 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
 
     case 'gate':
       if (event.pass) {
+        // After resolving a conflict, the code reviewer checks the resolution.
+        const afterConflict = job.feedback?.kind === 'conflict';
         job.counters.gate_attempts = 0;
         delete job.feedback;
         effects.push({ type: 'push' });
         effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
         job.stage = 'review';
-        job.review.pending = rerunReviewers(job);
+        job.review.pending = rerunReviewers(job) ?? (afterConflict ? ['code'] : null);
       } else {
         job.counters.gate_attempts += 1;
         job.feedback = { kind: 'gate', log: event.log };
@@ -173,9 +177,15 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
     }
 
+    case 'conflict':
+      job.feedback = { kind: 'conflict' };
+      enterBuild(job, effects);
+      break;
+
     case 'merged':
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
       delete job.worktree;
+      delete job.space;
       job.stage = 'done';
       break;
 

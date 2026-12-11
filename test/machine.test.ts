@@ -175,6 +175,22 @@ const rows: Row[] = [
     check: (j, e) => (assert.equal(j.worktree, undefined), assert.deepEqual(e[0], { type: 'remove-worktree', path: '/w', branch: 'fix/fix-login-#7' })),
   },
   {
+    name: 'ready-to-merge conflict → build with conflict feedback, keeps worktree',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: { code: 'approve', ux: 'approve' }, pending: null } }),
+    event: { type: 'conflict' },
+    to: 'build',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.feedback, { kind: 'conflict' }), assert.deepEqual(j.counters, { gate_attempts: 0, review_rounds: 0 })),
+  },
+  {
+    name: 'gate pass after a conflict fix → the code reviewer checks the resolution',
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, feedback: { kind: 'conflict' }, review: { verdicts: { code: 'approve', ux: 'approve' }, pending: null } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'update-pr'],
+    check: (j) => (assert.deepEqual(j.review.pending, ['code']), assert.equal(j.feedback, undefined)),
+  },
+  {
     name: 'resume → the stage it left, counters reset',
     from: job('needs-human', { left: 'gate', worktree: '/w', counters: { gate_attempts: 3, review_rounds: 1 } }),
     event: { type: 'resume' },

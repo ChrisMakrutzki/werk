@@ -91,7 +91,7 @@ export async function doctor(root: string): Promise<Check[]> {
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;
 
-  checks.push(await attempt('runner', async () => resolveRunner(config).why));
+  checks.push(await attempt('runner', async () => resolveRunner(config, root).why));
   checks.push(await ignoredCheck(root));
   checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'])).trim()));
 

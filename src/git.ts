@@ -44,12 +44,15 @@ export class GitHubForge implements Forge {
   }
 
   async markReady(pr: number): Promise<void> {
-    await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
+    // A PR back from a conflict fix is ready already.
+    const { isDraft } = await runJson<{ isDraft: boolean }>('gh', ['pr', 'view', String(pr), '--json', 'isDraft'], { cwd: this.root });
+    if (isDraft) await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
   }
 
   async prState(pr: number): Promise<PrState> {
-    const { state } = await runJson<{ state: string }>('gh', ['pr', 'view', String(pr), '--json', 'state'], { cwd: this.root });
-    return state === 'MERGED' ? 'merged' : state === 'CLOSED' ? 'closed' : 'open';
+    const r = await runJson<{ state: string; mergeable: string }>('gh', ['pr', 'view', String(pr), '--json', 'state,mergeable'], { cwd: this.root });
+    const state = r.state === 'MERGED' ? 'merged' : r.state === 'CLOSED' ? 'closed' : 'open';
+    return { state, conflicting: state === 'open' && r.mergeable === 'CONFLICTING' };
   }
 
   async changedFiles(worktree: string): Promise<string[]> {
@@ -73,11 +76,11 @@ export class WtWorktrees implements Worktrees {
     private defaultBranch: () => Promise<string>,
   ) {}
 
-  async create(branch: string): Promise<string> {
+  async create(branch: string) {
     const base = await this.defaultBranch();
     await git(this.root, 'fetch', '--quiet', 'origin', base);
     const r = await runJson<{ path: string }>('wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json']);
-    return r.path;
+    return { path: r.path };
   }
 
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
@@ -88,6 +91,50 @@ export class WtWorktrees implements Worktrees {
   }
 }
 
+interface PalResult<T> {
+  ok: boolean;
+  result: T;
+  error?: string;
+}
+
+/** Runs a pal command with --json; pal reports failures in the JSON as well as the exit code. */
+async function pal<T>(args: string[]): Promise<T> {
+  let out: string;
+  try {
+    out = await run('pal', [...args, '--json']);
+  } catch (e) {
+    const stdout = (e as { stdout?: string }).stdout ?? '';
+    const msg = stdout ? (JSON.parse(stdout) as PalResult<unknown>).error : undefined;
+    throw new Error(`pal ${args.join(' ')}: ${msg ?? (e as Error).message}`);
+  }
+  return (JSON.parse(out) as PalResult<T>).result;
+}
+
+/** pal: each worktree gets its own space in the terminal app, where the build agent runs. */
+export class PalWorktrees implements Worktrees {
+  constructor(
+    private root: string,
+    private defaultBranch: () => Promise<string>,
+  ) {}
+
+  async create(branch: string) {
+    // pal opens an existing branch as is, so the branch starts from a fresh origin/<default>.
+    const base = await this.defaultBranch();
+    await git(this.root, 'fetch', '--quiet', 'origin', base);
+    await git(this.root, 'branch', '--no-track', branch, `origin/${base}`);
+    const r = await pal<{ path: string; space_id: string }>(['-C', this.root, 'space', 'new', branch, '--no-focus']);
+    return { path: r.path, space: r.space_id };
+  }
+
+  async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
+    if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
+    // --force also deletes a squash-merged branch, which git sees as unmerged; without it pal keeps an unmerged branch.
+    const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force'] : [])];
+    if (!opts.dryRun) await pal(args);
+    return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept unless merged'}` : ''})`;
+  }
+}
+
 /** Plain `git worktree`, next to the main checkout. */
 export class GitWorktrees implements Worktrees {
   constructor(
@@ -95,12 +142,12 @@ export class GitWorktrees implements Worktrees {
     private defaultBranch: () => Promise<string>,
   ) {}
 
-  async create(branch: string): Promise<string> {
+  async create(branch: string) {
     const base = await this.defaultBranch();
     const path = join(dirname(this.root), `${basename(this.root)}-${branch.replaceAll('/', '-')}`);
     await git(this.root, 'fetch', '--quiet', 'origin', base);
     await git(this.root, 'worktree', 'add', '--no-track', path, '-b', branch, `origin/${base}`);
-    return path;
+    return { path };
   }
 
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {

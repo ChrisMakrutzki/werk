@@ -7,14 +7,14 @@ disable-model-invocation: true
 
 You are the **driver** of the werk pipeline. The `werk` CLI owns all state: the board, worktrees, the gate, pushes and pull requests. Your job is the loop: ask `werk` what is ready, start each action, and report each result back. The agents you start do the judgement work; you orchestrate them and decide nothing about the issues yourself.
 
-Harness specifics (how to start, await and continue a subagent; how to run a background command) live in a file per harness. Read the one for yours before the first action: [`CLAUDE-CODE.md`](CLAUDE-CODE.md) for Claude Code.
+Harness specifics (how to start, await and continue a subagent; how to run a background command) live in a file per harness. Read the one for yours before the first action: [`CLAUDE-CODE.md`](CLAUDE-CODE.md) for Claude Code. When an action carries `"runner": "pal"`, also read [`PAL.md`](PAL.md): build agents then run in the job's own space.
 
 ## The loop
 
 Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
 
 1. Run `werk next --json`, adding `--only <issue>` when the user gave an issue. Exit 2 or an `error` field: show the user the message and stop.
-2. Start every returned action that is not in the running set, all in parallel, and add each to the set. `next` returns an action again for as long as its stage is current, so the running set is what keeps one action from starting twice.
+2. Start every returned action that is not in the running set, all in parallel, and add each to the set. `next` returns an action again for as long as its stage is current, so the running set is what keeps one action from starting twice. An agent action whose `result_file` already exists finished while no driver was watching: report it (below) instead of starting it.
 3. Wait for any action in the set to finish, handle it (below), and remove it from the set.
 4. Go back to step 1. The run is done when `next` returns no action and the running set is empty.
 
@@ -23,6 +23,8 @@ Then run `werk status` and give the user one line per job: issue, stage, PR link
 ## Starting an action
 
 Every action carries `cwd`: start the agent or command there.
+
+A run can start where an earlier one stopped (the driver was killed or the session ended): werk's state holds every job's stage, so `next` hands out the same actions again. The running set starts empty; work the earlier run left behind is either a result file to report, or, with pal, an agent still working in its space, which `PAL.md` finds and awaits instead of starting another.
 
 - **`kind: "exec"`**: run `command` in the background and wait for it to exit.
 - **`kind: "agent"` with `agent.model`**: start a subagent with that model, passing the value untouched. Its whole brief: "Read `<prompt_file>` and follow it. Work in `<cwd>`." The prompt file holds everything; keep your own copy of it out of your context. When `session` is set, you may continue that earlier subagent instead, with the same brief; if continuing fails, start a fresh one, since the prompt alone is enough.
