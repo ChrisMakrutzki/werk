@@ -35,8 +35,9 @@ describe('config', () => {
     assert.throws(() => config({ agents: { ...BASE_CONFIG.agents, x: { model: 'a', resume: 'b' } } }), /"resume" needs "command"/);
   });
 
-  it('rejects merge.auto = low-risk as not implemented', () => {
+  it('rejects merge.auto = low-risk as not implemented, accepts always', () => {
     assert.throws(() => config({ merge: { auto: 'low-risk' } }), /not implemented yet/);
+    assert.equal(config({ merge: { auto: 'always' } }).merge.auto, 'always');
   });
 
   it('requires the code reviewer', () => {

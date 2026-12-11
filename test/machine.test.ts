@@ -199,6 +199,21 @@ const rows: Row[] = [
     check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.match(j.reason!, /PR #4 was closed without merging/), assert.equal(j.worktree, '/w')),
   },
   {
+    name: 'ready-to-merge auto-merge → merge, remove worktree, done',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
+    event: { type: 'auto-merge' },
+    to: 'done',
+    effects: ['merge', 'remove-worktree'],
+  },
+  {
+    name: 'ready-to-merge checks failed → needs-human with the checks named',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
+    event: { type: 'checks-failed', detail: 'checks failed: lint' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.match(j.reason!, /lint/)),
+  },
+  {
     name: 'resume → the stage it left, counters reset',
     from: job('needs-human', { left: 'gate', worktree: '/w', counters: { gate_attempts: 3, review_rounds: 1 } }),
     event: { type: 'resume' },

@@ -16,6 +16,8 @@ export type Event =
   | { type: 'merged' }
   | { type: 'conflict' }
   | { type: 'closed' }
+  | { type: 'auto-merge' }
+  | { type: 'checks-failed'; detail: string }
   | { type: 'resume' };
 
 export type Effect =
@@ -26,6 +28,7 @@ export type Effect =
   | { type: 'create-pr' }
   | { type: 'update-pr' }
   | { type: 'pr-ready' }
+  | { type: 'merge' }
   | { type: 'remove-worktree'; path: string; branch: string | undefined };
 
 export interface Transition {
@@ -47,6 +50,8 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   merged: ['ready-to-merge'],
   conflict: ['ready-to-merge'],
   closed: ['ready-to-merge'],
+  'auto-merge': ['ready-to-merge'],
+  'checks-failed': ['ready-to-merge'],
   resume: ['needs-human'],
 };
 
@@ -188,6 +193,13 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       needsHuman(job, 'ready-to-merge', `PR #${job.pr?.number} was closed without merging; reopen it and resume, or drop the job`);
       break;
 
+    case 'checks-failed':
+      needsHuman(job, 'ready-to-merge', `PR #${job.pr?.number} cannot auto-merge: ${event.detail}`);
+      break;
+
+    case 'auto-merge':
+      effects.push({ type: 'merge' });
+    // falls through: merged by werk, cleaned up as any merge
     case 'merged':
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
       delete job.worktree;

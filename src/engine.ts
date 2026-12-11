@@ -62,29 +62,32 @@ export interface RunnerChoice {
   why: string;
 }
 
-/** Whether pal runs inside a terminal app: commands that need one (agent start) are listed only then. */
-function palDetectsApp(root: string): boolean {
+/** The terminal app pal detects (`pal host`): rex, herdr-app or none; null when this pal is too old to say. */
+function palHost(root: string): string | null {
   try {
-    const out = execFileSync('pal', ['-C', root, 'list', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    return (JSON.parse(out) as { commands?: { name: string }[] }).commands?.some((c) => c.name === 'agent start') ?? false;
+    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    return (JSON.parse(out) as { result: { host: string } }).result.host;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** auto picks pal when pal is on PATH and detects an app, else plain. */
 export function resolveRunner(config: Config, root: string, path = process.env.PATH): RunnerChoice {
+  let autoNote = '';
   if (config.runner !== 'plain') {
     const onPath = which('pal', path) !== null;
-    const app = onPath && palDetectsApp(root);
-    if (app) return { name: 'pal', worktrees: 'pal', why: `${config.runner === 'auto' ? 'auto → ' : ''}pal, app detected` };
-    if (config.runner === 'pal') throw new UsageError(onPath ? 'runner "pal": pal detects no terminal app here (Rex or the herdr app)' : 'runner "pal": pal is not on PATH');
+    const host = onPath ? palHost(root) : null;
+    if (host && host !== 'none') return { name: 'pal', worktrees: 'pal', why: `${config.runner === 'auto' ? 'auto → ' : ''}pal in ${host}` };
+    const reason = !onPath ? 'pal is not on PATH' : host === null ? 'pal is too old (no `pal host`); update it' : 'pal detects no terminal app here (Rex or the herdr app)';
+    if (config.runner === 'pal') throw new UsageError(`runner "pal": ${reason}`);
+    if (config.runner === 'auto' && onPath && host === null) autoNote = `; ${reason}`;
   }
   const wt = which('wt', path) !== null;
   return {
     name: 'plain',
     worktrees: wt ? 'wt' : 'git',
-    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${config.runner === 'auto' ? 'pal detects no app, ' : ''}${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}`,
+    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}${autoNote}`,
   };
 }
 
@@ -134,6 +137,8 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
       return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, prBody(job));
     case 'pr-ready':
       return ctx.forge.markReady(job.pr!.number);
+    case 'merge':
+      return ctx.forge.merge(job.pr!.number);
     case 'remove-worktree':
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
@@ -354,8 +359,21 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
       if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
-      const event = pr.state === 'merged' ? 'merged' : pr.state === 'closed' ? 'closed' : pr.conflicting ? 'conflict' : null;
-      if (event) await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: event }));
+      let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
+      if (!event && config.merge.auto === 'always') {
+        const checks = await forge.checks(job.pr.number);
+        // The job's last transition is when it reached ready-to-merge (or was resumed there).
+        const waited = Date.now() - Date.parse(job.updated ?? new Date().toISOString());
+        if (checks.state === 'passing') event = { type: 'auto-merge' };
+        else if (checks.state === 'failing') event = { type: 'checks-failed', detail: checks.detail };
+        else if (waited > config.merge.checks_timeout) {
+          event = { type: 'checks-failed', detail: `${checks.detail} after ${Math.round(waited / 60e3)} minutes, longer than merge.checks_timeout` };
+        }
+      }
+      if (event) {
+        const e = event;
+        await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, e));
+      }
     }
   }
 
