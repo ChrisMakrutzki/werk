@@ -1,0 +1,145 @@
+# werk
+
+werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and merge what leaves it.
+
+```
+driver (an agent session running the werk skill)
+   │  werk next --json        → actions: one stage of one job, ready to run
+   │  runs each agent action; the agent writes a result file
+   │  werk report <issue>     → the CLI validates the result and transitions
+   ▼
+werk CLI ── board     (GitHub Project, through gh)
+         ├─ worktrees (pal spaces, wt, or git worktree)
+         ├─ gate      (the project's check command)
+         └─ state     (.werk/state/<issue>.json)
+```
+
+The CLI never calls a model, and an agent never changes state: it writes a JSON result, which `werk report` checks against the stage's schema before anything moves.
+
+## How a job runs
+
+A **job** is one issue on its way through the pipeline: one worktree, one branch, one pull request that closes the issue.
+
+| Stage | Who | Then |
+|---|---|---|
+| `intake` | agent | `accept` → `spec` · `needs-info` → question posted on the issue, wait · `reject` → reason posted, end |
+| `spec` | agent | spec posted on the issue → `spec-review` when `spec.approval = "human"`, else `build` |
+| `spec-review` | person | card moved to the approved status → `build` |
+| `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
+| `gate` | CLI | pass → push, draft PR, `review` · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
+| `review` | agents, in parallel | all approve → PR ready for review, `ready-to-merge` · any `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human` |
+| `ready-to-merge` | person | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution |
+| `needs-human` | person | `werk resume <issue>` |
+
+Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. After a fix, only reviewers whose last verdict was `changes` run again. Every transition updates the card's status and one sticky comment on the issue.
+
+## Install
+
+werk is not on the npm registry; install it from this checkout.
+
+```sh
+git clone <this repo> ~/projects/werk
+cd ~/projects/werk && npm install && npm install -g .   # werk on PATH (builds on install)
+```
+
+Needs Node 22 or later, `git`, and `gh` logged in with the `project` scope (`gh auth refresh -s project`).
+
+The skills ship as an Agent Skills plugin (`skills/`, with `.claude-plugin/plugin.json` for Claude Code). In Claude Code, load it for a session with `claude --plugin-dir ~/projects/werk`, or add it through a plugin marketplace you use. Its skills are then `/werk:werk` and `/werk:werk-setup`.
+
+## Set up a project
+
+Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
+
+## Run
+
+Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next `/werk` picks up every job where it stands, also after the driver was killed.
+
+| Command | Does |
+|---|---|
+| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
+| `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
+| `werk report <issue> [--reviewer <name>] [--session <handle>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. |
+| `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
+| `werk status` | Every job: stage, counters, worktree, PR, what it waits for. |
+| `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
+| `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
+
+All take `--json` and `-C <dir>`. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
+
+## Config
+
+`.werk/config.toml` is committed; `.werk/config.local.toml` (gitignored) overrides any key for one person, typically the agent profiles. The full reference with every key and its default, commented, is [`skills/werk-setup/config.example.toml`](skills/werk-setup/config.example.toml).
+
+### Status mapping
+
+werk keeps its own statuses and maps each to an option of the board's single-select status field under `[source.status]`:
+
+| werk status | Set when |
+|---|---|
+| `ready` | read: a person moved the card here; werk claims it |
+| `in_progress` | a job is working (intake to review) |
+| `needs_info` | intake asked a question; moving the card back to `ready` restarts intake |
+| `spec_review` | the spec waits for approval |
+| `approved` | read: a person approved the spec |
+| `needs_human` | a limit is spent or the builder is blocked |
+| `ready_to_merge` | the PR is ready for review |
+| `done` | the PR was merged |
+| `rejected` | intake rejected the issue |
+
+`ready` and `approved` are read as input, so each needs its own option; the others may share one. Only someone with write access to the board can move a card to `ready`: that is the pipeline's trust boundary.
+
+### Agent profiles
+
+Stages and reviewers name a profile; a profile says how to run an agent. Which agent and model a project uses lives only in its config. A profile has exactly one of:
+
+- `model`: the driver starts one of its own subagents with this model. The value is passed untouched: it means whatever the driver's harness makes of it.
+- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files). An optional `resume` line with `{session}` continues an earlier run.
+
+The driver's own subagents, here with Claude Code model aliases:
+
+```toml
+[agents.fast]
+model = "haiku"
+[agents.balanced]
+model = "sonnet"
+[agents.strong]
+model = "opus"
+```
+
+Other harnesses as commands. The Claude Code line is tested; check the others against your CLI version's `--help` before relying on them:
+
+```toml
+[agents.claude-cli]                  # Claude Code, headless
+command = "claude -p --model sonnet --permission-mode acceptEdits --add-dir {job_dir} < {prompt_file}"
+
+[agents.codex]                       # OpenAI Codex CLI (untested here)
+command = "codex exec --model gpt-5-codex --cd {worktree} --add-dir {job_dir} - < {prompt_file}"
+
+[agents.gemini]                      # Gemini CLI (untested here)
+command = "gemini --model gemini-2.5-pro --include-directories {job_dir} --yolo < {prompt_file}"
+```
+
+Any script that reads the prompt and writes a valid result file is a profile too; that is also how to plug in a harness not listed here.
+
+### Runners
+
+`runner = "auto"` uses pal when `pal` is on `PATH` and runs inside a terminal app it supports (Rex, the herdr app): each job's worktree gets its own space, and its builder works there in view. Otherwise `plain`: worktrees through `wt` when it is on `PATH`, else `git worktree add` next to the main checkout.
+
+### Prompts
+
+One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow.
+
+The check runs with `WERK_ISSUE` set to the issue number, so a project can apply rules only werk's gate runs.
+
+## Not yet
+
+`merge.auto = "low-risk"` is rejected as not implemented; people merge. Also outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
+
+## Development
+
+```sh
+npm install
+npm test        # compiles, then runs node:test: the stage table, validation, and a CLI walk against a fixture board
+```
+
+`source.kind = "fixture"` with `dir = "<path>"` runs the whole CLI against a fixture directory instead of GitHub; see `src/fixture.ts`.

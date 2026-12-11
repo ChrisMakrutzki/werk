@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, loadConfig } from './config.js';
@@ -11,6 +11,7 @@ import { TransitionError } from './machine.js';
 const USAGE = `werk: turns board issues into reviewed pull requests
 
 Usage: werk [-C <dir>] [--json] <command> [args]
+       werk --version
 
 Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
@@ -88,10 +89,16 @@ async function main(argv: string[]): Promise<number> {
         reviewer: { type: 'string' },
         'dry-run': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
+        version: { type: 'boolean' },
       },
     });
     json = values.json ?? false;
     const cmd = positionals[0];
+    if (values.version) {
+      const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
+      console.log(pkg.version);
+      return 0;
+    }
     if (values.help || !cmd) {
       console.log(USAGE);
       return cmd || values.help ? 0 : 2;
