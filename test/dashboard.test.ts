@@ -4,7 +4,7 @@ process.env.TZ = 'UTC';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { after, describe, it, snapshot } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTestApp } from 'tui';
 import type { JournalEntry } from '../src/journal.js';
 import { type DashActions, dashboardKeys, drawDashboard, drawProjects, FLASH_MS, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
@@ -13,7 +13,7 @@ import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
 
 // Snapshots live beside the TypeScript sources, not in dist.
-snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, `file://${file}`)));
+snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
 
 const roots: string[] = [];
 after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
@@ -319,7 +319,7 @@ describe('running agents', () => {
   const e = (issue: number, ev: Record<string, unknown>): JournalEntry => ({ at: '2026-12-11T10:00:00Z', issue, ...ev }) as JournalEntry;
   const names = (entries: JournalEntry[]) => runningAgents(entries, emptyLive()).map((a) => `${a.issue} ${a.stage}${a.reviewer ? `/${a.reviewer}` : ''}`);
 
-  it('end at a valid report, the gate result, a transition or a drop', () => {
+  it('end at a valid report, the gate result, a transition, a drop or being left for a person', () => {
     const started = (issue: number, stage: string, reviewer?: string) => e(issue, { kind: 'started', stage, reviewer, profile: 'p', model: 'm' });
     assert.deepEqual(
       names([
@@ -335,8 +335,13 @@ describe('running agents', () => {
         e(5, { kind: 'transition', from: 'spec', to: 'build', event: 'spec' }),
         started(6, 'build'),
         e(6, { kind: 'dropped' }),
+        started(7, 'build'),
+        e(7, { kind: 'abandoned', stage: 'build', error: 'x' }),
+        started(8, 'review', 'code'),
+        started(8, 'review', 'ux'),
+        e(8, { kind: 'abandoned', stage: 'review', reviewer: 'code', error: 'x' }),
       ]),
-      ['1 build', '2 review/ux', '3 gate'],
+      ['1 build', '2 review/ux', '3 gate', '8 review/ux'],
     );
     assert.deepEqual(names([started(3, 'gate'), e(3, { kind: 'gate', pass: true, duration_ms: 1, log: 'l' })]), []);
   });

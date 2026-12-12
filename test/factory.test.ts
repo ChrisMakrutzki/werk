@@ -4,7 +4,7 @@ process.env.TZ = 'UTC';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync } from 'node:fs';
 import { after, describe, it, snapshot } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
@@ -15,7 +15,7 @@ import { NEON } from '../src/views/theme.js';
 import { type Box, type Diagram, layout, rasterize, textMeter, toText } from '../src/views/factory-layout.js';
 import { fixtureProject, NOW } from './views-fixture.js';
 
-snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, `file://${file}`)));
+snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
 
 const fixture = (name: string): Config => parseConfig(parse(readFileSync(fileURLToPath(new URL(`../../test/fixtures/${name}.toml`, import.meta.url)), 'utf8')));
 

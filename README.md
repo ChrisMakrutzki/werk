@@ -61,10 +61,13 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 
 Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next `/werk` picks up every job where it stands, also after the driver was killed.
 
+Without a Claude session, `werk run` is the same loop as werk's own code, for configs whose agent profiles are all `command` profiles: it runs unattended (cron, a server, CI), starts each command, reports each result in process, and reruns an agent once when its result is rejected. A second rejection leaves the action for a person (journaled as `abandoned`). `--once` makes one pass and exits. SIGINT/SIGTERM stop its agents and exit 130/143; a later run picks up from state. Each child's output goes to `<stage>.run.log` in the job's state folder.
+
 | Command | Does |
 |---|---|
 | `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
+| `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, for `command` profiles only (a `model` profile is a usage error, exit 2). Prints one line per job it touched. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
 | `werk report <issue> [--reviewer <name>] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
@@ -199,7 +202,7 @@ The check runs with `WERK_ISSUE` set to the issue number, so a project can apply
 
 ## Not yet
 
-Outside this version: a headless driver (`werk run`), sources other than GitHub Projects, and run metrics.
+Outside this version: `model` profiles under `werk run` (#2), sources other than GitHub Projects, and run metrics.
 
 ## Development
 
