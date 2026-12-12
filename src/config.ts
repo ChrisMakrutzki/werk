@@ -87,6 +87,15 @@ export const Config = z
       })
       .strict()
       .prefault({}),
+    run: z
+      .object({ model_command: z.string().min(1).optional(), model_resume: z.string().min(1).optional() })
+      .strict()
+      .superRefine((r, ctx) => {
+        if (r.model_resume !== undefined && r.model_command === undefined) {
+          ctx.addIssue({ code: 'custom', path: ['model_resume'], message: '"model_resume" needs "model_command"' });
+        }
+      })
+      .prefault({}),
     stages: z.object({ intake: Stage, spec: Stage, build: Stage }).strict(),
     reviewers: z.array(Reviewer).default([]),
   })

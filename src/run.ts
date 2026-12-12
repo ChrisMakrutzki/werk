@@ -1,5 +1,5 @@
 // `werk run`: the driver loop of skills/werk/SKILL.md as werk's own code, for projects whose agent profiles are
-// all `command` profiles. It calls the engine in process and writes state only through `started` and `report`
+// `command` profiles, or model profiles with `[run] model_command`. It calls the engine in process and writes state only through `started` and `report`
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { spawn } from 'node:child_process';
@@ -145,7 +145,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   function start(a: Action): void {
     const r = launch(a);
     running.set(r.key, r);
-    say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]})`);
+    const how = a.kind === 'agent' ? (a.agent!.model !== undefined ? `model ${a.agent!.model}` : `command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]}`) : '';
+    say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (${how})`);
   }
 
   // ── handling ─────────────────────────────────────────────────────────────
@@ -263,8 +264,23 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
           if (a.agent!.model !== undefined) {
-            fail(`profile "${a.agent!.profile}" uses a model ("${a.agent!.model}"); werk run only runs command profiles (#2)`, 2);
-            break;
+            const m = engine.modelCommand(
+              ctx.config.run,
+              a.agent!.model,
+              {
+                prompt_file: a.prompt_file!,
+                result_file: a.result_file!,
+                worktree: a.cwd,
+                job_dir: ctx.store.exchangeDir(a.issue, a.worktree ?? undefined),
+                usage_file: ctx.store.usageFile(a.issue, a.stage, a.reviewer, a.worktree ?? undefined),
+              },
+              a.session,
+            );
+            if (m === null) {
+              fail(`profile "${a.agent!.profile}" uses a model ("${a.agent!.model}"); set [run] model_command to run model profiles under werk run`, 2);
+              break;
+            }
+            a.agent = { ...a.agent!, ...m };
           }
           if (existsSync(a.result_file!)) {
             await finishAgent(a);

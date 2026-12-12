@@ -53,6 +53,14 @@ function profileChecks(config: Config, root: string): Check[] {
   });
 }
 
+function runCheck(config: Config, root: string): Check[] {
+  const { model_command, model_resume } = config.run;
+  if (model_command === undefined) return [];
+  const words = [firstWord(model_command), ...(model_resume ? [firstWord(model_resume)] : [])];
+  const missing = [...new Set(words)].filter((w) => !executable(w, root));
+  return [missing.length ? { name: 'run model_command', ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: 'run model_command', ok: true, detail: `command ${words[0]}` }];
+}
+
 function promptCheck(config: Config, root: string): Check {
   const missing: string[] = [];
   const names: string[][] = [['intake'], ['spec'], ['build'], ['review'], ...config.reviewers.map((r) => [`review-${r.name}`])];
@@ -107,7 +115,7 @@ export async function doctor(root: string): Promise<Check[]> {
     return [nodeCheck(), { name: 'config', ok: false, detail: e.message }, ...(await environmentChecks(root)).checks];
   }
   const checks: Check[] = [nodeCheck(), { name: 'config', ok: true, detail: '.werk/config.toml is valid' }];
-  checks.push(...profileChecks(config, root));
+  checks.push(...profileChecks(config, root), ...runCheck(config, root));
 
   const gateWord = firstWord(config.gate.command);
   checks.push(

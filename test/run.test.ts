@@ -16,9 +16,15 @@ const STUB = `#!/bin/sh
 result="$1"; prompt="$2"
 name=$(basename "$result" .result.json)
 echo "$name" >> "$STUB_LOG"
+[ -n "$3" ] && echo "$name $3 $4" >> "$STUB_LOG.args"
 if [ "$name" = build ] && [ -e "$FIXTURE/sleep" ]; then sleep 30; fi
 case "$name" in
-  intake) echo '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}' > "$result" ;;
+  intake)
+    if [ -e "$FIXTURE/intake-invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; then
+      echo '{"verdict":"accept"}' > "$result"
+    else
+      echo '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}' > "$result"
+    fi ;;
   spec) echo '{"spec_markdown":"# Spec"}' > "$result" ;;
   build)
     if [ -e "$FIXTURE/always-invalid" ] || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
@@ -30,7 +36,7 @@ case "$name" in
 esac
 `;
 
-const config = (profile = 'stub') => `
+const config = (profile = 'stub', run = '') => `
 concurrency = 2
 [agents.stub]
 command = "stub-agent {result_file} {prompt_file}"
@@ -55,6 +61,7 @@ agent = "stub"
 [[reviewers]]
 name = "code"
 agent = "stub"
+${run}
 `;
 
 let root: string;
@@ -173,8 +180,49 @@ describe('werk run', () => {
     addIssue(7);
     const r = werk('run');
     assert.equal(r.code, 2);
-    assert.match(r.err, /profile "modeled" uses a model \("m-x"\); werk run only runs command profiles \(#2\)/);
+    assert.match(r.err, /profile "modeled" uses a model \("m-x"\); set \[run\] model_command/);
     assert.equal(stubCalls('intake'), 0);
+  });
+
+  const MODEL_RUN = '[run]\nmodel_command = "stub-agent {result_file} {prompt_file} {model}"';
+  const argsLog = () => (existsSync(`${stubLog}.args`) ? readFileSync(`${stubLog}.args`, 'utf8') : '');
+
+  it('runs a model profile through [run] model_command', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(config('modeled', MODEL_RUN));
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.match(argsLog(), /^intake m-x *$/m);
+    const started = journal().find((e) => e.kind === 'started' && e.stage === 'intake');
+    assert.ok(started && started.kind === 'started' && started.profile === 'modeled' && started.model === 'm-x');
+    assert.match(r.err, /#7 intake: started \(model m-x\)/);
+  });
+
+  it('reruns a rejected model action once', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(config('modeled', MODEL_RUN));
+    addIssue(7);
+    writeFileSync(join(fixture, 'intake-invalid-first'), '');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(stubCalls('intake'), 2);
+  });
+
+  it('runs model_resume for a model action with a recorded session', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(config('modeled', `${MODEL_RUN}\nmodel_resume = "stub-agent {result_file} {prompt_file} {model} {session}"`));
+    addIssue(7);
+    assert.equal(werk('next').code, 0);
+    const file = join(root, '.werk', 'state', '7.json');
+    const state = JSON.parse(readFileSync(file, 'utf8')) as { sessions?: Record<string, string> };
+    state.sessions = { ...state.sessions, intake: 's-1' };
+    writeFileSync(file, JSON.stringify(state));
+    const r = werk('run', '--once');
+    assert.equal(r.code, 0, r.err);
+    assert.match(argsLog(), /^intake m-x s-1$/m);
   });
 
   it('rejects a bad --only', () => {
