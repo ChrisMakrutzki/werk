@@ -56,6 +56,8 @@ export function roleStyle(role: Role, profiles: string[], frame: Frame): StyleIn
       return { ...ACTOR_STYLE.person, inverse: true };
     case 'issue':
       return { fg: ANSI.accent, bold: true };
+    case 'werk':
+      return ACTOR_STYLE.werk;
     default:
       return {};
   }
@@ -260,6 +262,7 @@ function borderColour(b: Box, profiles: string[]): number {
     const i = profiles.indexOf(b.border.slice(2));
     return PALETTE[(i < 0 ? 0 : i) % PALETTE.length]!;
   }
+  if (b.border === 'werk') return ANSI.cyan;
   return b.border === 'you' ? ANSI.magenta : ANSI.grey;
 }
 
@@ -389,7 +392,8 @@ export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
     timing(id);
   } else if (id.startsWith('review:')) {
     const r = c.reviewers.find((x) => `review:${x.name}` === id)!;
-    out.push(profile(r.agent));
+    if (r.check !== undefined) out.push(`check ${r.check}`, `timeout ${duration(r.timeout ?? c.gate.timeout)}`);
+    else out.push(profile(r.agent!));
     if (r.agent_high_risk) out.push(`high risk: ${profile(r.agent_high_risk)}`);
     const when = [
       ...(r.risk ? [`on risk ${r.risk}`] : []),

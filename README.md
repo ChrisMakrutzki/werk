@@ -27,7 +27,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 | `spec-review` | person | card moved to the approved status → `build` |
 | `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
 | `gate` | CLI | pass → push, draft PR, `review` · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
-| `review` | agents, in parallel | every blocking reviewer approves → PR ready for review, `ready-to-merge` · any blocking `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human`; advisory reviewers (`mode = "advisory"`) report in the same round but never decide it |
+| `review` | agents and check commands, in parallel | every blocking reviewer approves → PR ready for review, `ready-to-merge` · any blocking `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human`; advisory reviewers (`mode = "advisory"`) report in the same round but never decide it |
 | `ready-to-merge` | person, or werk with `merge.auto` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · when werk merges (`merge.auto = "always"`, or `"low-risk"` and intake rated the issue low risk): CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
 | `needs-human` | person | `werk resume <issue>` |
 
@@ -71,6 +71,7 @@ Without a Claude session, `werk run` is the same loop as werk's own code, for co
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
 | `werk report <issue> [--reviewer <name> [--failed]] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. `--reviewer <name> --failed` records that an advisory reviewer could not deliver a result this round (crash, no result file, a second invalid one): the round no longer waits for it, nothing is posted for it; it exits 2 for a blocking reviewer, a reviewer not in the round, or outside `review`. A `session` in the result file (a command's handle for `resume`) is stored like `--session`, which wins. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
+| `werk check <issue> --reviewer <name>` | Runs a check reviewer's command in the job's worktree (timeout, journaled with its time, log in `.werk/state/<issue>/check.<name>.log`) and reports its review: exit 0 approves, anything else is a `changes` review whose finding is the command's trimmed output. Exit 0 when the check passed, 1 when it failed, 2 for a usage error (not in review, not a check reviewer, not in this round). `werk next` hands it out as an `exec` action, so it works the same under `/werk` and `werk run`. |
 | `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, since when (`since`), counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
@@ -123,7 +124,7 @@ All take `--json` and `-C <dir>`. The journal is `.werk/state/journal.jsonl`, on
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-In the terminal each profile has its colour, on its boxes, legend and log lines, and the reviewers of the current round are drawn bold. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard.
+A check reviewer's box shows its command in werk's own colour (cyan) instead of a profile's; it adds nothing to the legend. In the terminal each profile has its colour, on its boxes, legend and log lines, and the reviewers of the current round are drawn bold. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard.
 
 ## Config
 
@@ -261,6 +262,20 @@ The code reviewer always runs. The other lanes ship as focus prompts; `/werk-set
 A shipped lane needs only its `[[reviewers]]` entry; no prompt copy in the project. To change a lane's focus, copy `prompts/review-<name>.md` to `.werk/prompts/` and edit it; the project's file replaces the shipped one.
 
 A reviewer is `mode = "blocking"` by default. With `mode = "advisory"` (any lane but `code`, which stays blocking) it runs in the same round and is routed like the others, but it never decides the round: a `changes` verdict does not send the job back to build or count toward `limits.review_rounds`, and its findings never reach the builder. When the round completes, each advisory reviewer with at least one finding gets one comment on the PR (journaled as a `pr-comment` effect), before the PR is marked ready or the job returns to build; an advisory approve without findings, or a failed one, posts nothing. The round waits for an advisory reviewer's report, or for the driver to report it `--failed`. On the dashboard its agent reads `review <name> (advisory)`.
+
+### Check reviewers
+
+A lane can be a deterministic command instead of an agent: axe for accessibility, Lighthouse, a bundle-size budget, a licence scan. Give it `check` instead of `agent`:
+
+```toml
+[[reviewers]]
+name = "a11y"
+check = "npx axe-ci {pr_url}"
+timeout = "5m"                       # default: gate.timeout
+flags = ["ui"]
+```
+
+A reviewer has exactly one of `agent` and `check`; `agent_high_risk` and `skills` need `agent`, `timeout` needs `check`, and the `code` reviewer cannot be a check. Routing (`flags`, `paths`, `always`, `risk`, `labels`, `min_diff_lines`) works as for agents. werk's CLI runs the command, not the driver: `werk next` hands it out as an `exec` action (`werk check <issue> --reviewer <name>`), which runs it in the job's worktree under the timeout with `WERK_ISSUE` and `WERK_REVIEWER` set, journals a `check` entry and reports the review. Exit 0 approves; anything else (non-zero exit, a signal, the timeout) is a `changes` review with one `must` finding: the filled command and its exit code, then the last 100 lines (at most 4000 characters) of the output. `werk next` stops listing a check once it has reported; after a `changes` round only the checks that failed run again. A check reviewer needs no `prompts/review-<name>.md`. Placeholders, filled and shell-quoted like a profile's: `{pr_url}`, `{pr_number}`, `{worktree}`, `{branch}`, `{base}` (the base branch of the diff), `{issue}`; `werk doctor` checks the program and the placeholders.
 
 To add your own lane, add a `[[reviewers]]` entry with a `name`, an `agent`, and `flags` (each with a `when`, `{ name = "db", when = "..." }`) and/or `paths`, and write `.werk/prompts/review-<name>.md`: two or three sentences naming what the lane judges.
 

@@ -27,8 +27,9 @@ export function routeReviewers(config: Config, intake: IntakeResult | undefined,
     .map((r) => r.name);
 }
 
+/** The agent profile an agent reviewer runs on this job; a check reviewer has none. */
 export function reviewerProfile(r: Reviewer, intake: IntakeResult | undefined): string {
-  return intake?.risk === 'high' && r.agent_high_risk ? r.agent_high_risk : r.agent;
+  return intake?.risk === 'high' && r.agent_high_risk ? r.agent_high_risk : r.agent!;
 }
 
 /** What the flags intake always knew mean; a reviewer's `when` replaces them. */

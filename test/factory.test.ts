@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
-import { boxLines, boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi, PULSE_MS, route } from '../src/views/factory.js';
+import { boxLines, boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi, PULSE_MS, roleStyle, route } from '../src/views/factory.js';
 import { emptyLive, MOUSE } from '../src/views/model.js';
 import type { MultiUi } from '../src/views/tabs.js';
 import { NEON } from '../src/views/theme.js';
@@ -179,6 +179,72 @@ describe('reviewer triggers', () => {
     assert.ok(boxLines(s, d, 'review:perf').includes('runs on risk high, on labels perf, on diffs of 200+ lines'));
     assert.ok(boxLines(s, d, 'review:all').includes('runs always'));
     assert.ok(boxLines(s, d, 'review:none').includes('runs never'));
+  });
+});
+
+describe('check reviewers', () => {
+  const withCheck = () =>
+    parseConfig({
+      agents: { fast: { model: 'haiku' }, strong: { model: 'opus' } },
+      source: { kind: 'fixture', dir: 'fixture' },
+      gate: { command: 'npm test', timeout: '20m' },
+      stages: { intake: { agent: 'fast' }, spec: { agent: 'fast' }, build: { agent: 'fast' } },
+      reviewers: [
+        { name: 'code', agent: 'fast' },
+        { name: 'a11y', check: '/opt/tools/axe-ci {pr_url}', timeout: '5m', flags: ['ui'] },
+      ],
+    });
+  const by = (d: Diagram, id: string) => d.boxes.find((b) => b.id === id)!;
+
+  it('draws the command in werk\'s role, adds no legend entry, and routes like any reviewer', () => {
+    for (const width of [120, 80]) {
+      const b = by(empty(withCheck(), width), 'review:a11y');
+      assert.equal(b.border, 'werk');
+      assert.deepEqual(b.lines[0], [{ text: 'axe-ci {pr_url}', role: 'werk' }]);
+      assert.deepEqual(b.lines[1], [{ text: 'flags ui', role: 'muted' }]);
+      assert.ok(!boxText(b).includes('high risk'));
+    }
+    const d = empty(withCheck(), 120);
+    assert.deepEqual(d.profiles, ['fast', 'strong']);
+    assert.ok(text(d).includes('axe-ci {pr_url}'));
+    assert.equal(roleStyle('werk', d.profiles, { theme: NEON } as never).fg, 6, 'werk cyan, not a palette colour');
+  });
+
+  it('the box dialog shows the full command and its timeout', () => {
+    const { snap, root } = fixtureProject();
+    roots.push(root);
+    const c = withCheck();
+    const lines = boxLines({ ...snap, config: c } as typeof snap, empty(c, 120), 'review:a11y');
+    assert.deepEqual(lines.slice(0, 2), ['check /opt/tools/axe-ci {pr_url}', 'timeout 5m00s']);
+    assert.ok(lines.includes('runs on flags ui'));
+  });
+
+  it('a running check shows in werk\'s role from its started entry until its check entry', () => {
+    const { snap, root } = fixtureProject();
+    roots.push(root);
+    const c = withCheck();
+    const job = { ...snap.jobs.find((j) => j.stage === 'review')!, review: { verdicts: {}, pending: ['code', 'a11y'] } };
+    const at = (m: number) => new Date(NOW - m * 60e3).toISOString();
+    const started = { at: at(2), issue: job.issue, kind: 'started' as const, stage: 'review' as const, reviewer: 'a11y', command: '/opt/tools/axe-ci {pr_url}' };
+    const marker = (entries: typeof snap.entries) => {
+      const b = by(layout({ config: c, jobs: [job], entries, width: 120, now: NOW, runner: 'plain' }), 'review:a11y');
+      return b.lines.slice(2).flat();
+    };
+    const running = marker([started]);
+    assert.ok(running.some((s) => s.text.includes('2m') || s.text.includes('running')) && running.some((s) => s.role === 'werk'), JSON.stringify(running));
+    assert.ok(running.every((s) => !s.role?.startsWith('p:')));
+    const done = marker([started, { at: at(1), issue: job.issue, kind: 'check', reviewer: 'a11y', pass: false, duration_ms: 60e3, log: 'x.log', exit_code: 1 }]);
+    assert.ok(done.some((s) => s.text.includes('queued')), 'no longer running');
+    assert.ok(done.every((s) => s.role !== 'werk'));
+  });
+
+  it('the log strip draws a check line in werk\'s role', () => {
+    const { snap, root } = fixtureProject();
+    roots.push(root);
+    const entries = [{ at: new Date(NOW).toISOString(), issue: 15, kind: 'check' as const, reviewer: 'a11y', pass: true, duration_ms: 1200, log: 'x.log' }];
+    const d = layout({ config: withCheck(), jobs: snap.jobs, entries, width: 120, now: NOW, runner: 'plain' });
+    const log = by(d, 'log');
+    assert.match(boxText(log), /check \(a11y\) passed in 1\.2s/);
   });
 });
 

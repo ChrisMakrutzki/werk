@@ -292,7 +292,7 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const base = await ctx.forge.diffBase();
     return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}`;
   }
-  const list = f.findings.map((x) => `- [${x.severity}] ${x.file}:${x.line} (${x.reviewer}): ${x.summary}`).join('\n');
+  const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
 }
 
@@ -310,9 +310,18 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
 
   if (job.stage === 'review') {
     const diffBase = await ctx.forge.diffBase();
-    return (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).map((name) => {
+    // A check that already reported (its result file exists) waits for the round's others: no action to run again.
+    const todo = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).filter((name) => {
+      const r = config.reviewers.find((x) => x.name === name);
+      return r?.check === undefined || !existsSync(store.resultFile(n, 'review', name, job.worktree));
+    });
+    return todo.map((name): Action => {
       const r = config.reviewers.find((x) => x.name === name);
       if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
+      // A check reviewer is run and reported by the CLI itself: an exec action, no prompt.
+      if (r.check !== undefined) {
+        return { ...base, stage: job.stage, kind: 'exec', reviewer: name, ...(r.mode === 'advisory' ? { advisory: true as const } : {}), command: `werk -C ${shellQuote(root)} check ${n} --reviewer ${shellQuote(name)}`, cwd: root, session: null };
+      }
       const prompt_file = store.promptFile(n, 'review', name, job.worktree);
       const result_file = store.resultFile(n, 'review', name, job.worktree);
       writeFileSync(
@@ -509,6 +518,57 @@ export interface ReportOptions {
   tokens?: number;
 }
 
+function isCheck(name: string): string {
+  return `reviewer "${name}" is a check; werk check runs and reports it`;
+}
+
+/** Reads the pending reviewers' result files and reports them; a check's report carries no usage (nothing ran as an agent). */
+async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: boolean): Promise<ReportOutcome> {
+  const n = job.issue;
+  const { store } = ctx;
+  const pending = job.review.pending ?? [];
+  if (opts.session && !opts.reviewer) throw new UsageError('in the review stage, --session needs --reviewer <name>');
+  if (opts.reviewer && !pending.includes(opts.reviewer)) {
+    throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
+  }
+  const failed = [...new Set([...(job.review.failed ?? []), ...(opts.failed ? [opts.reviewer!] : [])])];
+  const results: Record<string, ReviewResult> = {};
+  const fileSessions: Record<string, string> = {};
+  const missing: string[] = [];
+  const errors: string[] = [];
+  for (const name of pending) {
+    if (failed.includes(name)) continue;
+    const file = store.resultFile(n, 'review', name, job.worktree);
+    if (!existsSync(file)) {
+      missing.push(name);
+      continue;
+    }
+    const r = readResult(file, 'review');
+    if (r.ok) {
+      const { session, ...result } = r.value;
+      results[name] = result;
+      if (session) fileSessions[name] = session;
+    } else errors.push(`${name}: ${r.error}`);
+  }
+  const reviewerSession = opts.reviewer ? (opts.session ?? fileSessions[opts.reviewer]) : undefined;
+  const usage = check ? undefined : runUsage(ctx, job, job.stage, opts, reviewerSession);
+  const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(reviewerSession ? { session: reviewerSession } : {}), ...(usage ? { usage } : {}) };
+  if (errors.length) {
+    ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
+    throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
+  }
+  ctx.journal.append(n, { ...entry, valid: true, ...(opts.failed ? { failed: true as const } : {}), ...(missing.length ? { waiting_for: missing } : {}) });
+  if (failed.length) job.review.failed = failed;
+  for (const [name, h] of Object.entries(fileSessions)) job.sessions[`review:${name}`] = h;
+  if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
+  if (missing.length) {
+    store.save(job);
+    return { issue: n, stage: job.stage, waiting_for: missing };
+  }
+  const after = await advance(ctx, job, { type: 'review', results, failed });
+  return { issue: n, stage: after.stage };
+}
+
 export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
@@ -542,54 +602,15 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
     }
 
     if (job.stage === 'review') {
-      const pending = job.review.pending ?? [];
-      if (opts.session && !opts.reviewer) throw new UsageError('in the review stage, --session needs --reviewer <name>');
-      if (opts.reviewer && !pending.includes(opts.reviewer)) {
-        throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
-      }
-      const failed = [...new Set([...(job.review.failed ?? []), ...(opts.failed ? [opts.reviewer!] : [])])];
-      const results: Record<string, ReviewResult> = {};
-      const fileSessions: Record<string, string> = {};
-      const missing: string[] = [];
-      const errors: string[] = [];
-      for (const name of pending) {
-        if (failed.includes(name)) continue;
-        const file = store.resultFile(n, 'review', name, job.worktree);
-        if (!existsSync(file)) {
-          missing.push(name);
-          continue;
-        }
-        const r = readResult(file, 'review');
-        if (r.ok) {
-          const { session, ...result } = r.value;
-          results[name] = result;
-          if (session) fileSessions[name] = session;
-        } else errors.push(`${name}: ${r.error}`);
-      }
-      const reviewerSession = opts.reviewer ? (opts.session ?? fileSessions[opts.reviewer]) : undefined;
-      const usage = runUsage(ctx, job, job.stage, opts, reviewerSession);
-      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(reviewerSession ? { session: reviewerSession } : {}), ...(usage ? { usage } : {}) };
-      if (errors.length) {
-        ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
-        throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
-      }
-      ctx.journal.append(n, { ...entry, valid: true, ...(opts.failed ? { failed: true as const } : {}), ...(missing.length ? { waiting_for: missing } : {}) });
-      if (failed.length) job.review.failed = failed;
-      for (const [name, h] of Object.entries(fileSessions)) job.sessions[`review:${name}`] = h;
-      if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
-      if (missing.length) {
-        store.save(job);
-        return { issue: n, stage: job.stage, waiting_for: missing };
-      }
-      const after = await advance(ctx, job, { type: 'review', results, failed });
-      return { issue: n, stage: after.stage };
+      if (opts.reviewer && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined) throw new UsageError(isCheck(opts.reviewer));
+      return reportReview(ctx, job, opts, false);
     }
 
     throw new UsageError(`issue #${n} is in stage "${job.stage}"; there is no result to report`);
   });
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; timedOut: boolean }> {
+function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv, what = 'gate'): Promise<{ code: number | null; timedOut: boolean }> {
   return new Promise((done, fail) => {
     const log = createWriteStream(logFile);
     const child = spawn(command, { cwd, env, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -607,7 +628,7 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
     child.on('error', fail);
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (timedOut) log.write(`\n[werk] gate timed out after ${timeoutMs / 1000}s\n`);
+      if (timedOut) log.write(`\n[werk] ${what} timed out after ${timeoutMs / 1000}s\n`);
       log.end(() => done({ code, timedOut }));
     });
   });
@@ -633,6 +654,73 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400) });
   });
   return { issue: n, pass, log: logFile, stage: after.stage };
+}
+
+const CHECK_LINES = 100;
+const CHECK_CHARS = 4000;
+
+/** The end of a check's output: its last 100 lines and at most 4000 characters, a cut marked. */
+function checkTail(output: string): string {
+  const text = output.trim();
+  const lines = text.split('\n');
+  let out = lines.slice(-CHECK_LINES).join('\n');
+  let cut = lines.length > CHECK_LINES;
+  if (out.length > CHECK_CHARS) {
+    out = out.slice(-CHECK_CHARS);
+    cut = true;
+  }
+  return cut ? `[… earlier output cut]\n${out}` : out;
+}
+
+/** The placeholders a check line may use. */
+export const CHECK_PLACEHOLDERS = ['pr_url', 'pr_number', 'worktree', 'branch', 'base', 'issue'] as const;
+
+/** Runs a check reviewer's command in the job's worktree and reports its result as that reviewer's review. */
+export async function check(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
+  const job = jobOrFail(ctx, n);
+  if (job.stage !== 'review') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "review"`);
+  if (!reviewerName) throw new UsageError('check needs --reviewer <name>');
+  const r = ctx.config.reviewers.find((x) => x.name === reviewerName);
+  if (!r) throw new UsageError(`no reviewer named "${reviewerName}"`);
+  if (r.check === undefined) throw new UsageError(`reviewer "${reviewerName}" is an agent, not a check`);
+  if (!(job.review.pending ?? []).includes(reviewerName)) throw new UsageError(`reviewer "${reviewerName}" is not in this round (${(job.review.pending ?? []).join(', ')})`);
+  if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
+  const worktree = job.worktree;
+  const logFile = join(ctx.store.jobDir(n), `check.${reviewerName}.log`);
+  const vars: Record<string, string> = {
+    pr_url: job.pr?.url ?? '',
+    pr_number: job.pr ? String(job.pr.number) : '',
+    worktree,
+    branch: job.branch ?? '',
+    base: await ctx.forge.diffBase(),
+    issue: String(n),
+  };
+  const command = fill(r.check, vars);
+  const timeout = r.timeout ?? ctx.config.gate.timeout;
+  const env = { ...process.env, WERK_ISSUE: String(n), WERK_REVIEWER: reviewerName };
+  ctx.journal.append(n, { kind: 'started', stage: 'review', reviewer: reviewerName, command: r.check });
+  const t0 = Date.now();
+  const { code, timedOut } = await runShell(command, worktree, timeout, logFile, env, 'check');
+  const pass = code === 0 && !timedOut;
+  ctx.journal.append(n, {
+    kind: 'check',
+    reviewer: reviewerName,
+    pass,
+    duration_ms: Date.now() - t0,
+    log: logFile,
+    ...(timedOut ? { timed_out: true as const } : {}),
+    ...(code !== null ? { exit_code: code } : {}),
+  });
+  const output = checkTail(readFileSync(logFile, 'utf8'));
+  const head = timedOut ? `check \`${command}\` timed out after ${timeout / 1000}s` : `check \`${command}\` failed (exit ${code ?? 'by a signal'})`;
+  const result: ReviewResult = pass ? { verdict: 'approve', findings: [] } : { verdict: 'changes', findings: [{ file: '', line: 0, severity: 'must', summary: output ? `${head}\n${output}` : head }] };
+  const outcome = await ctx.store.withLock(n, async () => {
+    const current = jobOrFail(ctx, n);
+    if (current.stage !== 'review' || !(current.review.pending ?? []).includes(reviewerName)) throw new UsageError(`issue #${n} left the review round while the check ran`);
+    writeFileSync(ctx.store.resultFile(n, 'review', reviewerName, current.worktree), JSON.stringify(result, null, 2) + '\n');
+    return reportReview(ctx, current, { reviewer: reviewerName }, true);
+  });
+  return { issue: n, reviewer: reviewerName, pass, log: logFile, stage: outcome.stage, ...(outcome.waiting_for ? { waiting_for: outcome.waiting_for } : {}) };
 }
 
 /** Whether werk merges this job's PR itself: always, or low-risk and intake rated it low. */
@@ -707,6 +795,7 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
     if (!opts.reviewer || !r || !(job.review.pending ?? []).includes(opts.reviewer)) {
       throw new UsageError(`in the review stage, started needs --reviewer with one of: ${(job.review.pending ?? []).join(', ')}`);
     }
+    if (r.check !== undefined) throw new UsageError(isCheck(r.name));
     profile = reviewerProfile(r, job.intake);
   } else {
     if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);

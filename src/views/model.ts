@@ -145,6 +145,9 @@ export function runningAgents(entries: JournalEntry[], live?: Live): RunningAgen
       case 'gate':
         running.delete(key(e.issue, 'gate'));
         break;
+      case 'check':
+        running.delete(key(e.issue, 'review', e.reviewer));
+        break;
       case 'transition':
       case 'dropped':
         endIssue(e.issue);

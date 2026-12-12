@@ -12,7 +12,7 @@ import type { Job, Stage } from '../types.js';
 import { age, type Live, palStatus, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
 /** How a cell is drawn: `p:<profile>` in that profile's colour, `lit` for a reviewer of the current round. */
-export type Role = '' | 'text' | 'muted' | 'line' | 'frame' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | `p:${string}`;
+export type Role = '' | 'text' | 'muted' | 'line' | 'frame' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | 'werk' | `p:${string}`;
 
 export interface Span {
   text: string;
@@ -97,7 +97,7 @@ function profileSpan(config: Config, name: string, narrow = false): Span {
 /** Profiles in the order the pipeline uses them, then the rest of the config's. */
 export function legendProfiles(config: Config): string[] {
   const used = [config.stages.intake.agent, config.stages.spec.agent, config.stages.build.agent];
-  for (const r of config.reviewers) used.push(r.agent, ...(r.agent_high_risk ? [r.agent_high_risk] : []));
+  for (const r of config.reviewers) if (r.agent !== undefined) used.push(r.agent, ...(r.agent_high_risk ? [r.agent_high_risk] : []));
   return [...new Set([...used, ...Object.keys(config.agents)])];
 }
 
@@ -129,26 +129,27 @@ export function textMeter(value: number, n: number): string {
   return ('█'.repeat(full) + (part ? EIGHTHS[part] : '')).padEnd(n, '░');
 }
 
-function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null): Span[] {
+function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null, as?: Role): Span[] {
+  const tone: Role = as ?? `p:${profile}`;
   if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   const status = a.status ? palStatus(a.status) : 'running';
   // A builder waiting on a person must read in full, so it goes without its age.
   if (status === 'needs you') return [{ text: `#${job.issue}`, role: 'bold' }, { text: narrow ? ' needs you' : ' ◆ needs you', role: 'you' }];
-  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: `p:${profile}` }];
+  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: tone }];
   if (usual) {
     // Its run against the stage's usual time, full at twice that: past it gold, past twice it red.
     const ratio = (now - Date.parse(a.started)) / usual;
     return [
       { text: `#${job.issue}`, role: 'bold' },
-      { text: ` ${spin(tick)} `, role: `p:${profile}` },
+      { text: ` ${spin(tick)} `, role: tone },
       { text: `${age(a.started, now)} ` },
-      { text: textMeter(ratio / 2, 6), role: ratio < 1 ? `p:${profile}` : ratio < 2 ? 'warn' : 'bad' },
+      { text: textMeter(ratio / 2, 6), role: ratio < 1 ? tone : ratio < 2 ? 'warn' : 'bad' },
     ];
   }
   return [
     { text: `#${job.issue}`, role: 'bold' },
     { text: ` ${age(a.started, now)} ` },
-    { text: `${spin(tick)} ${status}`, role: `p:${profile}` },
+    { text: `${spin(tick)} ${status}`, role: tone },
   ];
 }
 
@@ -228,7 +229,7 @@ function reviewerBoxes(c: Ctx): Box[] {
       if (!pending) continue;
       const a = c.running.find((x) => x.issue === j.issue && x.stage === 'review' && x.reviewer === r.name);
       if (a) {
-        markers.push(agentMarker(j, a, now, a.profile ?? r.agent, c.narrow, c.input.tick));
+        markers.push(agentMarker(j, a, now, a.profile ?? r.agent ?? '', c.narrow, c.input.tick, null, r.check !== undefined ? 'werk' : undefined));
         continue;
       }
       // Reported in this round: a valid report since the job entered review.
@@ -237,11 +238,12 @@ function reviewerBoxes(c: Ctx): Box[] {
       const failed = (j.review.failed ?? []).includes(r.name);
       markers.push([{ text: `#${j.issue}`, role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
     }
+    if (r.check !== undefined) return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, 'werk', [[{ text: shortCommand(r.check), role: 'werk' }], [{ text: routing(r), role: 'muted' }], ...capped(markers)], c.bw, markers.length > 0);
     const high = r.agent_high_risk ? [[{ text: `${c.narrow ? 'high: ' : 'high risk: '}${c.narrow ? profileWhat(config, r.agent_high_risk) : r.agent_high_risk}`, role: `p:${r.agent_high_risk}` as Role }]] : [];
     // A high-risk job runs the reviewer on its other profile: colour the box by the profile of the round.
     const profile = inReview.find((j) => (j.review.pending ?? []).includes(r.name));
     const border = `p:${profile ? reviewerProfile(r, profile.intake) : r.agent}` as Role;
-    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, border, [[profileSpan(config, r.agent, c.narrow)], ...high, [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
+    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, border, [[profileSpan(config, r.agent!, c.narrow)], ...high, [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
   });
 }
 
@@ -487,6 +489,7 @@ export function layout(input: FactoryInput): Diagram {
   const n = input.logLines ?? 5;
   const tail = entries.slice(-n);
   const profileOf = (e: JournalEntry): Role => {
+    if (e.kind === 'check') return 'werk';
     if (e.kind === 'started' && e.profile) return `p:${e.profile}`;
     if (e.kind === 'report') {
       const s = entries.findLast((x) => x.kind === 'started' && x.issue === e.issue && x.stage === e.stage && x.reviewer === e.reviewer);

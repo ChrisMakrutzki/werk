@@ -25,6 +25,7 @@ Commands:
   started <issue> [--reviewer <name>] [--session <handle>]
                                            the driver started an agent action; journals it, changes nothing
   gate <issue>                             run the gate in the job's worktree and transition
+  check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
   status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
@@ -115,8 +116,8 @@ function printHuman(cmd: string, out: unknown): void {
     for (const s of d.steps) console.log(`${d.dry_run ? 'would ' : ''}${s}`);
     return;
   }
-  const r = out as { issue: number; stage: string; waiting_for?: string[]; pass?: boolean; log?: string };
-  const gate = r.pass === undefined ? '' : `gate ${r.pass ? 'passed' : 'failed'} (log ${r.log}); `;
+  const r = out as { issue: number; stage: string; reviewer?: string; waiting_for?: string[]; pass?: boolean; log?: string };
+  const gate = r.pass === undefined ? '' : `${cmd === 'check' ? `check ${r.reviewer}` : 'gate'} ${r.pass ? 'passed' : 'failed'} (log ${r.log}); `;
   const waiting = r.waiting_for ? `; waiting for ${r.waiting_for.join(', ')}` : '';
   console.log(`#${r.issue}: ${gate}now ${r.stage}${waiting}`);
 }
@@ -196,6 +197,12 @@ async function main(argv: string[]): Promise<number> {
         break;
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));
+        out = r;
+        print(cmd, out, json);
+        return r.pass ? 0 : 1;
+      }
+      case 'check': {
+        const r = await engine.check(ctx, issueArg(positionals, cmd), values.reviewer);
         out = r;
         print(cmd, out, json);
         return r.pass ? 0 : 1;

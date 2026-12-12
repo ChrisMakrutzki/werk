@@ -45,6 +45,19 @@ paths = ["src/ui/**"]
 name = "security"
 agent = "strong"
 flags = ["security"]
+[[reviewers]]
+name = "size"
+check = "echo size ok {pr_url}"
+flags = [{ name = "checks", when = "a deterministic check applies" }]
+[[reviewers]]
+name = "axe"
+check = "test ! -e axe-fail || { echo 'button has no label' {pr_url}; exit 4; }"
+flags = ["checks"]
+[[reviewers]]
+name = "slow"
+check = "sleep 5"
+timeout = "1s"
+flags = ["slow"]
 `;
 
 let root: string;
@@ -576,5 +589,136 @@ describe('advisory reviewers', () => {
     const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8' }).stdout;
     assert.match(text, /pr-comment #1000 fixture:\/\/pr\/1000 \(perf, changes, 1 findings\)/);
     assert.match(text, /report review \(perf\): failed/);
+  });
+});
+
+/** Takes a fixture issue through intake, spec, build and the gate into review. Returns the job's worktree. */
+function toReview(n: number, flags: string[]): string {
+  addIssue(n, 'ready');
+  const [intake] = ok('next', '--only', String(n));
+  write(intake.result_file, { verdict: 'accept', type: 'fix', slug: 'checked', risk: 'low', flags });
+  ok('report', String(n));
+  const [spec] = ok('next', '--only', String(n));
+  write(spec.result_file, { spec_markdown: '# Spec' });
+  ok('report', String(n));
+  const [build] = ok('next', '--only', String(n));
+  write(build.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+  ok('report', String(n));
+  assert.equal(ok('gate', String(n)).stage, 'review');
+  return build.worktree;
+}
+
+describe('check reviewers', () => {
+  const journal = (n: number) => ok('log', String(n)) as any[];
+  let worktree: string;
+  let prUrl: string;
+
+  it('review hands out an agent action and an exec action per check, with no prompt for a check', () => {
+    worktree = toReview(30, ['checks']);
+    writeFileSync(join(worktree, 'axe-fail'), '');
+    prUrl = ok('status').find((j: any) => j.issue === 30).pr.url;
+    const actions = ok('next', '--only', '30');
+    assert.deepEqual(actions.map((a: any) => [a.kind, a.reviewer]), [['agent', 'code'], ['exec', 'size'], ['exec', 'axe']]);
+    const [, size, axe] = actions;
+    assert.equal(size.command, `werk -C ${root} check 30 --reviewer size`);
+    assert.equal(axe.command, `werk -C ${root} check 30 --reviewer axe`);
+    assert.deepEqual([size.stage, size.cwd, size.session, size.worktree, size.prompt_file, size.result_file], ['review', root, null, worktree, undefined, undefined]);
+    assert.ok(!existsSync(join(worktree, '.werk-job', 'review.size.prompt.md')));
+    assert.ok(!existsSync(join(worktree, '.werk-job', 'review.axe.prompt.md')));
+  });
+
+  it('usage errors exit 2 and change nothing', () => {
+    const state = readFileSync(join(root, '.werk', 'state', '30.json'), 'utf8');
+    const log = readFileSync(join(root, '.werk', 'state', 'journal.jsonl'), 'utf8');
+    for (const args of [
+      ['check', '30'],
+      ['check', '30', '--reviewer', 'nobody'],
+      ['check', '30', '--reviewer', 'code'],
+      ['check', '30', '--reviewer', 'slow'],
+      ['check', '99', '--reviewer', 'size'],
+      ['started', '30', '--reviewer', 'axe'],
+      ['report', '30', '--reviewer', 'axe'],
+    ]) {
+      assert.equal(werk(...args).code, 2, args.join(' '));
+    }
+    assert.match(werk('started', '30', '--reviewer', 'axe').out.error, /reviewer "axe" is a check; werk check runs and reports it/);
+    assert.equal(readFileSync(join(root, '.werk', 'state', '30.json'), 'utf8'), state);
+    assert.equal(readFileSync(join(root, '.werk', 'state', 'journal.jsonl'), 'utf8'), log);
+  });
+
+  it('an approving check waits for the others; a failing one exits 1', () => {
+    const size = werk('check', '30', '--reviewer', 'size');
+    assert.equal(size.code, 0);
+    assert.deepEqual([size.out.pass, size.out.reviewer, size.out.stage, size.out.waiting_for], [true, 'size', 'review', ['code', 'axe']]);
+    assert.match(readFileSync(size.out.log, 'utf8'), new RegExp(`size ok ${prUrl}`));
+    const axe = werk('check', '30', '--reviewer', 'axe');
+    assert.equal(axe.code, 1);
+    assert.deepEqual([axe.out.pass, axe.out.waiting_for], [false, ['code']]);
+    assert.equal(axe.out.log, join(root, '.werk', 'state', '30', 'check.axe.log'));
+    assert.deepEqual(ok('next', '--only', '30').map((a: any) => a.reviewer), ['code'], 'checks that reported are not handed out again');
+  });
+
+  it('the failed check goes back to build as a finding without a location', () => {
+    const [code] = ok('next', '--only', '30');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '30', '--reviewer', 'code').stage, 'build');
+    const [b] = ok('next', '--only', '30');
+    const prompt = readFileSync(b.prompt_file, 'utf8');
+    const findings = /<findings>([\s\S]*)<\/findings>/.exec(prompt)![1]!;
+    assert.match(findings, /- \[must\] \(axe\): check `test ! -e axe-fail/);
+    assert.match(findings, /failed \(exit 4\)\nbutton has no label /);
+    assert.ok(findings.includes(prUrl), 'the placeholder is filled');
+    assert.doesNotMatch(findings, /\(size\)/);
+  });
+
+  it('after the fix only the failed check reruns, and its approval finishes the review', () => {
+    rmSync(join(worktree, 'axe-fail'));
+    const [b] = ok('next', '--only', '30');
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '30');
+    ok('gate', '30');
+    const actions = ok('next', '--only', '30');
+    assert.deepEqual(actions.map((a: any) => [a.kind, a.reviewer]), [['exec', 'axe']]);
+    const r = werk('check', '30', '--reviewer', 'axe');
+    assert.equal(r.code, 0);
+    assert.equal(r.out.stage, 'ready-to-merge');
+    assert.equal(ok('status').find((j: any) => j.issue === 30).stage, 'ready-to-merge');
+  });
+
+  it('the journal has the start, the check and a report without usage', () => {
+    const entries = journal(30).filter((e) => e.reviewer === 'axe');
+    assert.deepEqual(
+      entries.map((e) => e.kind),
+      ['started', 'check', 'report', 'started', 'check', 'report'],
+    );
+    const [started, failed, reported, , passed] = entries;
+    assert.deepEqual([started.stage, started.command, started.profile, started.model], ['review', "test ! -e axe-fail || { echo 'button has no label' {pr_url}; exit 4; }", undefined, undefined]);
+    assert.deepEqual([failed.pass, failed.exit_code, failed.timed_out], [false, 4, undefined]);
+    assert.equal(typeof failed.duration_ms, 'number');
+    assert.equal(failed.log, join(root, '.werk', 'state', '30', 'check.axe.log'));
+    assert.deepEqual([passed.pass, passed.exit_code], [true, 0]);
+    assert.deepEqual([reported.stage, reported.valid, reported.usage], ['review', true, undefined]);
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '30'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /#30  check \(axe\) failed in \d+\.\ds \(log /);
+    assert.match(text, /#30  check \(axe\) passed in /);
+  });
+
+  it('log --stats keeps checks out of the gate counts', () => {
+    const [j] = ok('log', '30', '--stats').jobs;
+    assert.equal(j.gate_runs, 2);
+    assert.equal(j.gate_failures, 0);
+  });
+
+  it('a check past its timeout is a changes review that says so', () => {
+    const wt = toReview(31, ['slow']);
+    assert.ok(existsSync(wt));
+    const r = werk('check', '31', '--reviewer', 'slow');
+    assert.equal(r.code, 1);
+    assert.deepEqual([r.out.pass, r.out.waiting_for], [false, ['code']]);
+    const result = JSON.parse(readFileSync(join(wt, '.werk-job', 'review.slow.result.json'), 'utf8'));
+    assert.equal(result.verdict, 'changes');
+    assert.match(result.findings[0].summary, /^check `sleep 5` timed out after 1s/);
+    const check = journal(31).find((e) => e.kind === 'check');
+    assert.deepEqual([check.pass, check.timed_out], [false, true]);
   });
 });
