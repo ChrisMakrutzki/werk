@@ -12,7 +12,7 @@ import { boxLines, boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys,
 import { emptyLive, MOUSE } from '../src/views/model.js';
 import type { MultiUi } from '../src/views/tabs.js';
 import { NEON } from '../src/views/theme.js';
-import { type Box, type Diagram, layout, rasterize, textMeter, toText } from '../src/views/factory-layout.js';
+import { type Box, type Diagram, layout, type Span, rasterize, textMeter, toText } from '../src/views/factory-layout.js';
 import { fixtureProject, NOW } from './views-fixture.js';
 
 snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
@@ -238,13 +238,23 @@ describe('check reviewers', () => {
     assert.ok(done.every((s) => s.role !== 'werk'));
   });
 
-  it('the log strip draws a check line in werk\'s role', () => {
+  it('the log strip draws a check reviewer\'s started and check lines in werk\'s role', () => {
     const { snap, root } = fixtureProject();
     roots.push(root);
-    const entries = [{ at: new Date(NOW).toISOString(), issue: 15, kind: 'check' as const, reviewer: 'a11y', pass: true, duration_ms: 1200, log: 'x.log' }];
+    const at = (m: number) => new Date(NOW - m * 60e3).toISOString();
+    const entries = [
+      { at: at(2), issue: 15, kind: 'started' as const, stage: 'review' as const, reviewer: 'a11y', command: 'axe-ci {pr_url}' },
+      { at: at(1), issue: 15, kind: 'check' as const, reviewer: 'a11y', pass: false, duration_ms: 1200, log: 'x.log', exit_code: 1 },
+      { at: at(0), issue: 15, kind: 'started' as const, stage: 'review' as const, reviewer: 'code', profile: 'fast', model: 'haiku' },
+    ];
     const d = layout({ config: withCheck(), jobs: snap.jobs, entries, width: 120, now: NOW, runner: 'plain' });
-    const log = by(d, 'log');
-    assert.match(boxText(log), /check \(a11y\) passed in 1\.2s/);
+    const [started, check, agent] = by(d, 'log').lines;
+    const roles = (line: Span[]) => line.filter((x) => x.text.trim()).map((x) => x.role);
+    assert.match(started!.map((x) => x.text).join(''), /started review \(a11y\)/);
+    assert.ok(started!.slice(3).some((x) => x.role === 'werk'), JSON.stringify(started));
+    assert.match(check!.map((x) => x.text).join(''), /check \(a11y\) failed in 1\.2s/);
+    assert.ok(check!.some((x) => x.role === 'werk') && check!.some((x) => x.role === 'bad'), JSON.stringify(check));
+    assert.ok(!roles(agent!).includes('werk'), 'an agent reviewer\'s line is not werk\'s');
   });
 });
 

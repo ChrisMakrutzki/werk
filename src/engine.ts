@@ -518,7 +518,7 @@ export interface ReportOptions {
   tokens?: number;
 }
 
-function isCheck(name: string): string {
+function checkReviewerMessage(name: string): string {
   return `reviewer "${name}" is a check; werk check runs and reports it`;
 }
 
@@ -602,7 +602,7 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
     }
 
     if (job.stage === 'review') {
-      if (opts.reviewer && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined) throw new UsageError(isCheck(opts.reviewer));
+      if (opts.reviewer && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined) throw new UsageError(checkReviewerMessage(opts.reviewer));
       return reportReview(ctx, job, opts, false);
     }
 
@@ -610,7 +610,7 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
   });
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv, what = 'gate'): Promise<{ code: number | null; timedOut: boolean }> {
+function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv, what = 'gate'): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
   return new Promise((done, fail) => {
     const log = createWriteStream(logFile);
     const child = spawn(command, { cwd, env, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -626,10 +626,10 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
       }
     }, timeoutMs);
     child.on('error', fail);
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (timedOut) log.write(`\n[werk] ${what} timed out after ${timeoutMs / 1000}s\n`);
-      log.end(() => done({ code, timedOut }));
+      log.end(() => done({ code, signal, timedOut }));
     });
   });
 }
@@ -700,7 +700,7 @@ export async function check(ctx: Ctx, n: number, reviewerName: string | undefine
   const env = { ...process.env, WERK_ISSUE: String(n), WERK_REVIEWER: reviewerName };
   ctx.journal.append(n, { kind: 'started', stage: 'review', reviewer: reviewerName, command: r.check });
   const t0 = Date.now();
-  const { code, timedOut } = await runShell(command, worktree, timeout, logFile, env, 'check');
+  const { code, signal, timedOut } = await runShell(command, worktree, timeout, logFile, env, 'check');
   const pass = code === 0 && !timedOut;
   ctx.journal.append(n, {
     kind: 'check',
@@ -712,7 +712,7 @@ export async function check(ctx: Ctx, n: number, reviewerName: string | undefine
     ...(code !== null ? { exit_code: code } : {}),
   });
   const output = checkTail(readFileSync(logFile, 'utf8'));
-  const head = timedOut ? `check \`${command}\` timed out after ${timeout / 1000}s` : `check \`${command}\` failed (exit ${code ?? 'by a signal'})`;
+  const head = timedOut ? `check \`${command}\` timed out after ${timeout / 1000}s` : `check \`${command}\` failed (${code === null ? `killed by ${signal ?? 'a signal'}` : `exit ${code}`})`;
   const result: ReviewResult = pass ? { verdict: 'approve', findings: [] } : { verdict: 'changes', findings: [{ file: '', line: 0, severity: 'must', summary: output ? `${head}\n${output}` : head }] };
   const outcome = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
@@ -795,7 +795,7 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
     if (!opts.reviewer || !r || !(job.review.pending ?? []).includes(opts.reviewer)) {
       throw new UsageError(`in the review stage, started needs --reviewer with one of: ${(job.review.pending ?? []).join(', ')}`);
     }
-    if (r.check !== undefined) throw new UsageError(isCheck(r.name));
+    if (r.check !== undefined) throw new UsageError(checkReviewerMessage(r.name));
     profile = reviewerProfile(r, job.intake);
   } else {
     if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);

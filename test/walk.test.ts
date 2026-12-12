@@ -54,6 +54,11 @@ name = "axe"
 check = "test ! -e axe-fail || { echo 'button has no label' {pr_url}; exit 4; }"
 flags = ["checks"]
 [[reviewers]]
+name = "lint"
+check = "echo 'lint found 3 problems'; exit 3"
+mode = "advisory"
+flags = ["adv"]
+[[reviewers]]
 name = "slow"
 check = "sleep 5"
 timeout = "1s"
@@ -663,6 +668,14 @@ describe('check reviewers', () => {
     write(code.result_file, { verdict: 'approve', findings: [] });
     assert.equal(ok('report', '30', '--reviewer', 'code').stage, 'build');
     const [b] = ok('next', '--only', '30');
+    // Outside review a check is a usage error that changes nothing.
+    const state = readFileSync(join(root, '.werk', 'state', '30.json'), 'utf8');
+    const log = readFileSync(join(root, '.werk', 'state', 'journal.jsonl'), 'utf8');
+    const late = werk('check', '30', '--reviewer', 'size');
+    assert.equal(late.code, 2);
+    assert.match(late.out.error, /is in stage "build", not "review"/);
+    assert.equal(readFileSync(join(root, '.werk', 'state', '30.json'), 'utf8'), state);
+    assert.equal(readFileSync(join(root, '.werk', 'state', 'journal.jsonl'), 'utf8'), log);
     const prompt = readFileSync(b.prompt_file, 'utf8');
     const findings = /<findings>([\s\S]*)<\/findings>/.exec(prompt)![1]!;
     assert.match(findings, /- \[must\] \(axe\): check `test ! -e axe-fail/);
@@ -720,5 +733,25 @@ describe('check reviewers', () => {
     assert.match(result.findings[0].summary, /^check `sleep 5` timed out after 1s/);
     const check = journal(31).find((e) => e.kind === 'check');
     assert.deepEqual([check.pass, check.timed_out], [false, true]);
+  });
+
+  it('an advisory check that fails comments on the PR and does not send the job back to build', () => {
+    // The earlier cases hold both slots.
+    ok('drop', '30');
+    ok('drop', '31');
+    toReview(32, ['adv']);
+    const actions = ok('next', '--only', '32');
+    assert.deepEqual(actions.map((a: any) => [a.reviewer, a.advisory]), [['code', undefined], ['lint', true]]);
+    const r = werk('check', '32', '--reviewer', 'lint');
+    assert.equal(r.code, 1);
+    assert.deepEqual(r.out.waiting_for, ['code']);
+    const [code] = ok('next', '--only', '32');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '32', '--reviewer', 'code').stage, 'ready-to-merge');
+    assert.equal(ok('status').find((j: any) => j.issue === 32).counters.review_rounds, 0);
+    const pr = ok('status').find((j: any) => j.issue === 32).pr.number;
+    const comments = JSON.parse(readFileSync(join(fixture(), 'prs', `${pr}.json`), 'utf8')).comments as string[];
+    assert.match(comments[0]!, /advisory review `lint`: changes/);
+    assert.match(comments[0]!, /lint found 3 problems/);
   });
 });

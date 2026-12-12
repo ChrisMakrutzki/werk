@@ -489,7 +489,7 @@ export function layout(input: FactoryInput): Diagram {
   const n = input.logLines ?? 5;
   const tail = entries.slice(-n);
   const profileOf = (e: JournalEntry): Role => {
-    if (e.kind === 'check') return 'werk';
+    if (e.kind === 'check' || (e.kind === 'started' && e.stage === 'review' && config.reviewers.find((r) => r.name === e.reviewer)?.check !== undefined)) return 'werk';
     if (e.kind === 'started' && e.profile) return `p:${e.profile}`;
     if (e.kind === 'report') {
       const s = entries.findLast((x) => x.kind === 'started' && x.issue === e.issue && x.stage === e.stage && x.reviewer === e.reviewer);
@@ -513,13 +513,13 @@ export function logSpans(line: string, profile: Role): Span[] {
   const outcome = /→ done\b|\bpass(ed)?\b|auto-merge|\bfail(ed|ing)?\b|\binvalid\b|→ rejected|→ (needs-\w+|spec-review|ready-to-merge)|\bprofile \S+?(?=,|$)/g;
   let at = 0;
   for (const o of rest!.matchAll(outcome)) {
-    if (o.index > at) spans.push({ text: rest!.slice(at, o.index) });
+    if (o.index > at) spans.push({ text: rest!.slice(at, o.index), ...(profile === 'werk' ? { role: profile } : {}) });
     const t = o[0];
     const role: Role = t.startsWith('profile') ? profile : /fail|invalid|rejected/.test(t) ? 'bad' : /^→ (needs|spec|ready)/.test(t) ? 'you' : 'ok';
     spans.push({ text: t, role });
     at = o.index + t.length;
   }
-  if (at < rest!.length) spans.push({ text: rest!.slice(at) });
+  if (at < rest!.length) spans.push({ text: rest!.slice(at), ...(profile === 'werk' ? { role: profile } : {}) });
   return spans;
 }
 
