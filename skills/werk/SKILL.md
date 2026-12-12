@@ -47,4 +47,4 @@ Right after starting or continuing an agent action, run `werk started <issue>`, 
 
 Disagreements between agents (a reviewer objecting to what the gate requires, a builder disputing a finding) belong to the pipeline: start the next action `werk next` returns, and the limits move a job that keeps failing to `needs-human` for a person. The run goes on without asking the user; the user hears about such a job in the final summary.
 
-The CLI is the only writer of state. Result files are written by the agents; the board, comments, branches, pushes and pull requests are changed by `werk`. When something looks stuck, `werk status` says what each job waits for; jobs waiting on a person (spec review, merge, `needs-human`) stay there until that person acts.
+The CLI is the only writer of state. Result files are written by the agents; the board, comments, branches, pushes and pull requests are changed by `werk`. When something looks stuck, `werk status` says what each job waits for; jobs waiting on a person (spec review, merge, `needs-human`) stay there until that person acts (for `needs-human`: `werk resume <issue>`, or moving the card back to ready).

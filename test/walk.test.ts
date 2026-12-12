@@ -999,3 +999,87 @@ describe('carried commits', () => {
     assert.equal(ok('gate', '82').stage, 'review');
   });
 });
+
+describe('needs-human resume', () => {
+  let saved: string;
+  const stateFile = () => join(root, '.werk', 'state', '30.json');
+  const setStatus = (status: string) => write(join(fixture(), 'issues', '30.json'), { ...issue(30), status });
+
+  before(() => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-resume-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    addIssue(30, 'ready');
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  /** A job in build, blocked → needs-human; the stale blocked result stays on disk. */
+  function blockedInBuild() {
+    let [a] = ok('next', '--only', '30');
+    if (a.stage === 'intake') {
+      write(a.result_file, { verdict: 'accept', type: 'fix', slug: 'resume', risk: 'low', flags: [] });
+      ok('report', '30');
+      [a] = ok('next', '--only', '30');
+      write(a.result_file, { spec_markdown: '# Resume' });
+      ok('report', '30');
+      [a] = ok('next', '--only', '30');
+    }
+    assert.equal(a.stage, 'build');
+    write(a.result_file, { verdict: 'blocked', message: 'need a decision' });
+    assert.equal(ok('report', '30').stage, 'needs-human');
+    return a;
+  }
+
+  it('moving the card to ready resumes a needs-human job, without restarting it', () => {
+    const a = blockedInBuild();
+    assert.equal(issue(30).status, 'needs_human');
+    assert.deepEqual(ok('next', '--only', '30'), []);
+    const waiting = ok('status').find((j: any) => j.issue === 30).waiting_for;
+    assert.match(waiting, /`werk resume 30` or the card moved back to ready \(need a decision/);
+    setStatus('ready');
+    const [b] = ok('next', '--only', '30');
+    assert.equal(b.stage, 'build');
+    assert.equal(b.worktree, a.worktree);
+    assert.equal(ok('status').find((j: any) => j.issue === 30).stage, 'build');
+    const log = ok('log', '30') as any[];
+    assert.equal(log.filter((e) => e.kind === 'claimed').length, 1);
+    assert.equal(log.filter((e) => e.kind === 'transition').at(-1).event, 'resume');
+    assert.equal(issue(30).status, 'in_progress');
+    assert.ok(!existsSync(b.result_file), 'the stale blocked result is gone');
+  });
+
+  it('only the ready status resumes', () => {
+    const [a] = ok('next', '--only', '30');
+    write(a.result_file, { verdict: 'blocked', message: 'again' });
+    ok('report', '30');
+    setStatus('in_progress');
+    assert.deepEqual(ok('next', '--only', '30'), []);
+    assert.equal(ok('status').find((j: any) => j.issue === 30).stage, 'needs-human');
+  });
+
+  it('resume keeps a result written while waiting, and drops an older one', () => {
+    // Still needs-human from the test before; its blocked result predates the transition.
+    const file = join(JSON.parse(readFileSync(stateFile(), 'utf8')).worktree, '.werk-job', 'build.result.json');
+    assert.ok(existsSync(file));
+    ok('resume', '30');
+    assert.ok(!existsSync(file), 'stale result dropped');
+    const [a] = ok('next', '--only', '30');
+    write(a.result_file, { verdict: 'blocked', message: 'third' });
+    ok('report', '30');
+    // The builder finishes while the job waits: a result after the transition.
+    const state = JSON.parse(readFileSync(stateFile(), 'utf8'));
+    write(stateFile(), { ...state, updated: new Date(Date.now() - 60_000).toISOString() });
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B' });
+    assert.equal(ok('resume', '30').stage, 'build');
+    assert.ok(existsSync(a.result_file), 'fresh result kept');
+    const [b] = ok('next', '--only', '30');
+    assert.equal(b.result_file, a.result_file);
+    assert.equal(ok('report', '30').stage, 'gate');
+  });
+});
