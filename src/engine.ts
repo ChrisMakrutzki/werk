@@ -320,7 +320,7 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   }
   if (f.kind === 'behind') {
     const base = await ctx.forge.diffBase();
-    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}`;
+    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: write the result file as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'carried') {
     const base = await ctx.forge.diffBase();
