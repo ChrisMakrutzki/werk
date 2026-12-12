@@ -12,7 +12,7 @@ export type Event =
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
   | { type: 'gate'; pass: boolean; log: string }
-  | { type: 'review'; results: Record<string, ReviewResult> }
+  | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[] }
   | { type: 'merged' }
   | { type: 'conflict' }
   | { type: 'closed' }
@@ -28,6 +28,7 @@ export type Effect =
   | { type: 'create-pr' }
   | { type: 'update-pr' }
   | { type: 'pr-ready' }
+  | { type: 'pr-comment'; reviewer: string; verdict: 'approve' | 'changes'; findings: number; body: string }
   | { type: 'merge' }
   | { type: 'remove-worktree'; path: string; branch: string | undefined };
 
@@ -77,10 +78,25 @@ function needsHuman(job: Job, left: Stage, reason: string): void {
   job.reason = reason;
 }
 
-/** Reviewers to rerun: those whose last verdict was "changes"; null means route afresh. */
-function rerunReviewers(job: Job): string[] | null {
+export function isAdvisory(config: Config, name: string): boolean {
+  return config.reviewers.find((r) => r.name === name)?.mode === 'advisory';
+}
+
+function advisoryComment(name: string, r: ReviewResult): Effect {
+  const list = r.findings.map((f) => `- [${f.severity}] ${f.file}:${f.line}: ${f.summary}`).join('\n');
+  return {
+    type: 'pr-comment',
+    reviewer: name,
+    verdict: r.verdict,
+    findings: r.findings.length,
+    body: `**werk** · advisory review \`${name}\`: ${r.verdict} (does not block)\n\n${list}`,
+  };
+}
+
+/** Reviewers to rerun: blocking ones whose last verdict was "changes"; null means route afresh. */
+function rerunReviewers(job: Job, config: Config): string[] | null {
   const changes = Object.entries(job.review.verdicts)
-    .filter(([, v]) => v === 'changes')
+    .filter(([name, v]) => v === 'changes' && !isAdvisory(config, name))
     .map(([name]) => name);
   return changes.length ? changes : null;
 }
@@ -144,7 +160,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         effects.push({ type: 'push' });
         effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
         job.stage = 'review';
-        job.review.pending = rerunReviewers(job) ?? (afterConflict ? ['code'] : null);
+        delete job.review.failed;
+        job.review.pending = rerunReviewers(job, config) ?? (afterConflict ? ['code'] : null);
       } else {
         job.counters.gate_attempts += 1;
         job.feedback = { kind: 'gate', log: event.log };
@@ -158,16 +175,24 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
 
     case 'review': {
       const pending = job.review.pending ?? [];
-      const missing = pending.filter((name) => !event.results[name]);
+      const failed = event.failed ?? [];
+      const missing = pending.filter((name) => !event.results[name] && !(isAdvisory(config, name) && failed.includes(name)));
       if (missing.length) throw new TransitionError(`review results missing for: ${missing.join(', ')}`);
+      const blocking = pending.filter((name) => !isAdvisory(config, name));
       const findings: Extract<Feedback, { kind: 'review' }>['findings'] = [];
-      for (const name of pending) {
+      for (const name of blocking) {
         const r = event.results[name]!;
         job.review.verdicts[name] = r.verdict;
         findings.push(...r.findings.map((f) => ({ ...f, reviewer: name })));
       }
+      // Advisory findings go to the PR, never to the builder.
+      for (const { name } of config.reviewers) {
+        const r = event.results[name];
+        if (pending.includes(name) && isAdvisory(config, name) && r && r.findings.length) effects.push(advisoryComment(name, r));
+      }
       job.review.pending = null;
-      if (pending.every((name) => job.review.verdicts[name] === 'approve')) {
+      delete job.review.failed;
+      if (blocking.every((name) => job.review.verdicts[name] === 'approve')) {
         effects.push({ type: 'pr-ready' });
         job.stage = 'ready-to-merge';
         break;
@@ -176,7 +201,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       job.feedback = { kind: 'review', findings };
       if (job.counters.review_rounds >= config.limits.review_rounds) {
         // Keep the reviewers to rerun so resume returns to the same review.
-        job.review.pending = rerunReviewers(job);
+        job.review.pending = rerunReviewers(job, config);
         needsHuman(job, 'review', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);
       } else {
         enterBuild(job, effects);

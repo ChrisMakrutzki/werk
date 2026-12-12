@@ -115,6 +115,8 @@ export interface Job {
     verdicts: Record<string, 'approve' | 'changes'>;
     /** Reviewers of the current round; null until routed. */
     pending: string[] | null;
+    /** Advisory reviewers reported failed in the current round; cleared when the round completes. */
+    failed?: string[];
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

@@ -107,6 +107,13 @@ flags = ["security"]
 # risk = "high"
 # labels = ["performance"]
 # min_diff_lines = 400
+# An advisory reviewer runs in the same round but only comments on the PR: its findings
+# never send the job back to build (the code reviewer must stay blocking, the default):
+# [[reviewers]]
+# name = "docs"
+# agent = "fast"
+# mode = "advisory"                  # "blocking" (default) or "advisory"
+# flags = ["docs"]
 # A reviewer for another flag (needs .werk/prompts/review-db.md):
 # [[reviewers]]
 # name = "db"

@@ -111,6 +111,13 @@ describe('dashboard', () => {
     assert.doesNotMatch(s, /review code/, 'the code reviewer reported');
   });
 
+  it('labels a running advisory reviewer', () => {
+    const d = dashboard(160);
+    d.model.snap.config.reviewers.find((r) => r.name === 'security')!.mode = 'advisory';
+    d.press('f', 'f');
+    assert.match(d.screen(), /#15 +review security \(advisory\) +strong · opus +\d+m/);
+  });
+
   it('Tab moves between the panes', () => {
     const d = dashboard();
     assert.equal(d.app.focused(), 'jobs/content');
@@ -344,6 +351,16 @@ describe('running agents', () => {
       ['1 build', '2 review/ux', '3 gate', '8 review/ux'],
     );
     assert.deepEqual(names([started(3, 'gate'), e(3, { kind: 'gate', pass: true, duration_ms: 1, log: 'l' })]), []);
+  });
+
+  it('end when an advisory reviewer is reported failed', () => {
+    assert.deepEqual(
+      names([
+        e(9, { kind: 'started', stage: 'review', reviewer: 'perf', profile: 'p', model: 'm' }),
+        e(9, { kind: 'report', stage: 'review', reviewer: 'perf', valid: true, failed: true }),
+      ]),
+      [],
+    );
   });
 });
 

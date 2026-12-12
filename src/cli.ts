@@ -20,7 +20,7 @@ Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
-  report <issue> [--session <handle>] [--reviewer <name>] [--tokens <n>]
+  report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]
                                            the driver started an agent action; journals it, changes nothing
@@ -81,7 +81,7 @@ function printHuman(cmd: string, out: unknown): void {
     const actions = out as engine.Action[];
     if (!actions.length) return console.log('no actions');
     for (const a of actions) {
-      const who = a.kind === 'exec' ? a.command : `${a.reviewer ? `${a.reviewer} reviewer, ` : ''}profile ${a.agent!.profile}`;
+      const who = a.kind === 'exec' ? a.command : `${a.reviewer ? `${a.reviewer} ${a.advisory ? 'advisory ' : ''}reviewer, ` : ''}profile ${a.agent!.profile}`;
       console.log(`#${a.issue} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
     }
     return;
@@ -134,6 +134,7 @@ async function main(argv: string[]): Promise<number> {
         once: { type: 'boolean' },
         session: { type: 'string' },
         reviewer: { type: 'string' },
+        failed: { type: 'boolean' },
         tokens: { type: 'string' },
         'dry-run': { type: 'boolean' },
         all: { type: 'boolean' },
@@ -191,7 +192,7 @@ async function main(argv: string[]): Promise<number> {
       case 'run':
         return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json });
       case 'report':
-        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, tokens: tokensArg(values.tokens) });
+        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, failed: values.failed, tokens: tokensArg(values.tokens) });
         break;
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));

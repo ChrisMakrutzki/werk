@@ -61,6 +61,8 @@ const Reviewer = z
     labels: z.array(z.string()).default([]),
     min_diff_lines: z.number().int().positive().optional(),
     skills: z.array(z.string()).default([]),
+    /** An advisory reviewer comments on the PR; it never sends the job back to build. */
+    mode: z.enum(['blocking', 'advisory']).default('blocking'),
   })
   .strict();
 export type Reviewer = z.infer<typeof Reviewer>;
@@ -129,6 +131,7 @@ export const Config = z
     c.reviewers.forEach((r, i) => {
       if (names.has(r.name)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, 'name'], message: `duplicate reviewer "${r.name}"` });
       names.add(r.name);
+      if (r.name === 'code' && r.mode === 'advisory') ctx.addIssue({ code: 'custom', path: ['reviewers', i, 'mode'], message: 'the "code" reviewer must be blocking' });
       for (const key of ['agent', 'agent_high_risk'] as const) {
         const p = r[key];
         if (p !== undefined && !has(p)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, key], message: `no agent profile named "${p}"` });

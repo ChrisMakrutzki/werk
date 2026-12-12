@@ -491,3 +491,90 @@ describe('waiting and limits', () => {
     assert.equal(werk('resume', '8').code, 2);
   });
 });
+
+describe('advisory reviewers', () => {
+  const ADVISORY_CONFIG = CONFIG.replace('[[reviewers]]\nname = "security"', '[[reviewers]]\nname = "perf"\nagent = "fast"\nmode = "advisory"\npaths = ["src/**"]\n\n[[reviewers]]\nname = "security"');
+  let saved: string;
+  const pr = () => JSON.parse(readFileSync(join(fixture(), 'prs', '1000.json'), 'utf8'));
+
+  before(() => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-advisory-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), ADVISORY_CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    addIssue(7, 'ready');
+    writeFileSync(join(fixture(), 'changed', '7.txt'), 'src/ui/button.tsx\n');
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  it('routes the advisory reviewer into the round and marks its action', () => {
+    let [a] = ok('next');
+    write(a.result_file, { verdict: 'accept', type: 'feature', slug: 'dark-mode', risk: 'low', flags: [] });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { spec_markdown: '# Spec' });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    ok('report', '7');
+    assert.equal(ok('gate', '7').stage, 'review');
+    const actions = ok('next');
+    assert.deepEqual(actions.map((x: any) => [x.reviewer, x.advisory]), [['code', undefined], ['ux', undefined], ['perf', true]]);
+    assert.deepEqual(ok('report', '7', '--reviewer', 'perf').waiting_for, ['code', 'ux', 'perf'], 'no result file yet');
+  });
+
+  it('--failed is refused for a blocking reviewer, a stranger and without --reviewer', () => {
+    assert.equal(werk('report', '7', '--reviewer', 'code', '--failed').code, 2);
+    assert.match(werk('report', '7', '--reviewer', 'code', '--failed').out.error, /only an advisory reviewer/);
+    assert.equal(werk('report', '7', '--reviewer', 'security', '--failed').code, 2);
+    assert.equal(werk('report', '7', '--failed').code, 2);
+    assert.deepEqual(ok('status')[0].reviewers, ['code', 'ux', 'perf']);
+  });
+
+  it('a failed advisory reviewer is not waited for and gets no action', () => {
+    const r = ok('report', '7', '--reviewer', 'perf', '--failed');
+    assert.deepEqual(r.waiting_for, ['code', 'ux']);
+    assert.deepEqual(ok('next').map((x: any) => x.reviewer), ['code', 'ux']);
+    const [code, ux] = ok('next');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    assert.deepEqual(ok('report', '7', '--reviewer', 'code').waiting_for, ['ux']);
+    write(ux.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '7', '--reviewer', 'ux').stage, 'ready-to-merge');
+    assert.deepEqual(pr().comments ?? [], [], 'a failed reviewer posts nothing');
+    const last = (ok('log', '7') as any[]).find((e) => e.kind === 'report' && e.failed);
+    assert.deepEqual([last.reviewer, last.valid], ['perf', true]);
+  });
+
+  it('an advisory changes verdict posts its findings and still reaches ready-to-merge', () => {
+    // A conflict sends the job around once more: the code reviewer alone checks the resolution, so route afresh.
+    const state = join(root, '.werk', 'state', '7.json');
+    const job = JSON.parse(readFileSync(state, 'utf8'));
+    job.stage = 'gate';
+    job.review = { verdicts: {}, pending: null };
+    writeFileSync(state, JSON.stringify(job));
+    assert.equal(ok('gate', '7').stage, 'review');
+    const actions = ok('next');
+    assert.deepEqual(actions.map((x: any) => x.reviewer), ['code', 'ux', 'perf']);
+    const [code, ux, perf] = actions;
+    write(perf.result_file, { verdict: 'changes', findings: [{ file: 'src/engine.ts', line: 120, severity: 'must', summary: 'N+1 calls to the forge' }] });
+    assert.deepEqual(ok('report', '7', '--reviewer', 'perf').waiting_for, ['code', 'ux']);
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    ok('report', '7', '--reviewer', 'code');
+    write(ux.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '7', '--reviewer', 'ux').stage, 'ready-to-merge');
+    const p = pr();
+    assert.equal(p.draft, false);
+    assert.deepEqual(p.comments, ['**werk** · advisory review `perf`: changes (does not block)\n\n- [must] src/engine.ts:120: N+1 calls to the forge']);
+    assert.equal(ok('status')[0].counters.review_rounds, 0);
+    const effect = (ok('log', '7') as any[]).findLast((e) => e.kind === 'effect' && e.effect === 'pr-comment');
+    assert.deepEqual([effect.reviewer, effect.verdict, effect.findings, effect.pr.number], ['perf', 'changes', 1, 1000]);
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /pr-comment #1000 fixture:\/\/pr\/1000 \(perf, changes, 1 findings\)/);
+    assert.match(text, /report review \(perf\): failed/);
+  });
+});

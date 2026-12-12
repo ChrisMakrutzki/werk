@@ -40,6 +40,7 @@ Right after starting or continuing an agent action, run `werk started <issue>`, 
 - **`agent`**: run `werk report <issue> --json`, adding `--reviewer <name>` for a review action, `--session <handle>` when your harness can continue this agent later (the handle is whatever your harness continues it by; a command agent's result file may carry its own `session`, so pass nothing for it, and the flag wins if you do), and `--tokens <n>` when your harness told you the tokens the agent used (werk reads Claude Code's own transcripts, so a Claude Code driver can leave it out).
   - Exit 0: the job moved on, or for a review, waits for the other reviewers (`waiting_for`).
   - Exit 2: the result file is invalid, and the message says why. Send that message to the same agent once: "werk rejected your result: <message>. Fix the result file, then stop." Report again when it finishes. A second rejection goes to the user, and that action leaves the running set without a retry.
+  - A review action with `"advisory": true` is an advisory reviewer: it only comments on the PR and never blocks the job. When its agent ends without a valid result, or its result is rejected a second time, run `werk report <issue> --reviewer <name> --failed` instead of handing it to the user; the round then no longer waits for it.
   - Exit 1: a step failed (GitHub, git); tell the user the message.
 
 ## Boundaries
