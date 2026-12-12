@@ -263,6 +263,20 @@ describe('werk run', () => {
     assert.match(describeEntry(journal().find((e) => e.kind === 'abandoned')!), /build left for a person: invalid build result/);
   });
 
+  it('reports an advisory reviewer with no result twice as failed, and the round completes', () => {
+    setup(config('stub', '[[reviewers]]\nname = "docs"\nagent = "stub"\nmode = "advisory"\nalways = true\n'));
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(stubCalls('review.docs'), 2);
+    const j = journal();
+    assert.ok(j.some((e) => e.kind === 'report' && e.reviewer === 'docs' && e.valid && e.failed === true));
+    assert.ok(!j.some((e) => e.kind === 'abandoned'));
+    assert.ok(!j.some((e) => e.kind === 'effect' && JSON.stringify(e).includes('pr-comment') && JSON.stringify(e).includes('docs')));
+    assert.match(r.err, /#7 review \(docs\): no valid result twice, reported failed/);
+  });
+
   it('reports a result file that already exists instead of starting the agent', () => {
     addIssue(7);
     assert.equal(werk('next').code, 0);

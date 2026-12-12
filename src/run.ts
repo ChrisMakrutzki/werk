@@ -428,6 +428,19 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       return;
     }
 
+    if (a.advisory && a.reviewer) {
+      // An advisory reviewer must not hold the round: report it failed so the blocking reviewers decide.
+      givenUp.add(k);
+      try {
+        const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, failed: true });
+        say(`#${a.issue} ${label(a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+      } catch (e) {
+        if (!(e instanceof UsageError)) failed = true;
+        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+      }
+      return;
+    }
+
     ctx.journal.append(a.issue, { kind: 'abandoned', stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), error: message });
     givenUp.add(k);
     failed = true;
