@@ -9,7 +9,7 @@ import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
 import { reviewerProfile } from '../routing.js';
 import type { Job, Stage } from '../types.js';
-import { age, type Live, palStatus, type RunningAgent, runningAgents, spin } from './model.js';
+import { age, type Live, palStatus, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
 /** How a cell is drawn: `p:<profile>` in that profile's colour, `lit` for a reviewer of the current round. */
 export type Role = '' | 'text' | 'muted' | 'line' | 'frame' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | `p:${string}`;
@@ -43,11 +43,19 @@ export interface Label {
   spans: Span[];
 }
 
+/** A connector from one box to the next in the flow, as the cells a job travels: what the view animates and traces. */
+export interface Link {
+  from: string;
+  to: string;
+  points: [number, number][];
+}
+
 export interface Diagram {
   width: number;
   height: number;
   boxes: Box[];
   paths: Path[];
+  links: Link[];
   labels: Label[];
   /** Profiles in legend order; a profile's colour is its index here. */
   profiles: string[];
@@ -105,12 +113,32 @@ function capped(lines: Span[][]): Span[][] {
   return lines.length > MAX_MARKERS ? [...lines.slice(0, MAX_MARKERS - 1), [{ text: `+${lines.length - MAX_MARKERS + 1} more`, role: 'muted' }]] : lines;
 }
 
-function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number): Span[] {
+const EIGHTHS = ' ▏▎▍▌▋▊▉';
+
+/** A bar `n` cells wide filled to `value` (0–1) in eighths, with a dotted track: text, so `--print` shows it too. */
+export function textMeter(value: number, n: number): string {
+  const fill = Math.round(Math.max(0, Math.min(1, value)) * n * 8);
+  const full = Math.floor(fill / 8);
+  const part = fill % 8;
+  return ('█'.repeat(full) + (part ? EIGHTHS[part] : '')).padEnd(n, '░');
+}
+
+function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null): Span[] {
   if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   const status = a.status ? palStatus(a.status) : 'running';
   // A builder waiting on a person must read in full, so it goes without its age.
   if (status === 'needs you') return [{ text: `#${job.issue}`, role: 'bold' }, { text: narrow ? ' needs you' : ' ◆ needs you', role: 'you' }];
   if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: `p:${profile}` }];
+  if (usual) {
+    // Its run against the stage's usual time, full at twice that: past it gold, past twice it red.
+    const ratio = (now - Date.parse(a.started)) / usual;
+    return [
+      { text: `#${job.issue}`, role: 'bold' },
+      { text: ` ${spin(tick)} `, role: `p:${profile}` },
+      { text: `${age(a.started, now)} ` },
+      { text: textMeter(ratio / 2, 6), role: ratio < 1 ? `p:${profile}` : ratio < 2 ? 'warn' : 'bad' },
+    ];
+  }
   return [
     { text: `#${job.issue}`, role: 'bold' },
     { text: ` ${age(a.started, now)} ` },
@@ -135,16 +163,25 @@ function agentStageBox(c: Ctx, stage: 'intake' | 'spec' | 'build'): Box {
   const { config, now } = c.input;
   const profile = config.stages[stage].agent;
   const jobs = c.byStage(stage);
-  const markers = jobs.map((j) => agentMarker(j, c.running.find((a) => a.issue === j.issue && a.stage === stage), now, profile, c.narrow, c.input.tick));
+  const usual = usualTime(c.input.entries, stage);
+  const markers = jobs.map((j) => agentMarker(j, c.running.find((a) => a.issue === j.issue && a.stage === stage), now, profile, c.narrow, c.input.tick, usual));
   return box(stage, stage, `p:${profile}`, [[profileSpan(config, profile, c.narrow)], ...capped(markers)], c.bw, markers.length > 0);
 }
 
-function personMarkers(jobs: Job[], now: number, since: Map<number, string>, reason = false): Span[][] {
+function personMarkers(jobs: Job[], now: number, since: Map<number, string>): Span[][] {
   return jobs.map((j) => [
     { text: `#${j.issue}`, role: 'bold' as Role },
-    { text: reason && j.reason ? ` ${j.reason}` : ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role },
+    { text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role },
   ]);
 }
+
+/** A job waiting in the side lane: what unblocks it first, so a long reason is what gets cut. */
+function waitMarker(j: Job): Span[] {
+  const unblock = j.stage === 'needs-info' ? 'answer, card to ready' : `werk resume ${j.issue}`;
+  return [{ text: `#${j.issue}`, role: 'bold' }, { text: ` ${unblock}`, role: 'text' }, ...(j.reason ? [{ text: ` · ${j.reason}`, role: 'muted' as Role }] : [])];
+}
+
+const GATE_MARKS = 6;
 
 function gateBox(c: Ctx): Box {
   const { config, entries, now } = c.input;
@@ -161,7 +198,13 @@ function gateBox(c: Ctx): Box {
     'muted',
     [
       [{ text: shortCommand(config.gate.command), role: 'muted' }],
-      [{ text: `pass ${pass}`, role: 'ok' }, { text: ' ' }, { text: `fail ${runs.length - pass}`, role: runs.length - pass ? 'bad' : 'muted' }],
+      runs.length
+        ? [
+            // The last runs, oldest first, then the totals.
+            ...runs.slice(-GATE_MARKS).map((e): Span => (e.kind === 'gate' && e.pass ? { text: '✓', role: 'ok' } : { text: '✗', role: 'bad' })),
+            { text: ` ${pass}/${runs.length} passed`, role: 'muted' },
+          ]
+        : [{ text: 'no runs yet', role: 'muted' }],
       ...capped(markers),
     ],
     c.bw,
@@ -272,6 +315,23 @@ function ports(n: FlowNode) {
   };
 }
 
+function nodeBoxes(n: FlowNode): Box[] {
+  return n.kind === 'box' ? [n.box] : n.boxes;
+}
+
+/** From a box of a node to the node's port `to`: nothing for a box, along the group's right rail for a group. */
+function exitPoints(n: FlowNode, b: Box, to: [number, number]): [number, number][] {
+  if (n.kind === 'box') return [];
+  const outX = n.x + n.w - 1;
+  return [[b.x + b.w, b.y + 1], [outX, b.y + 1], [outX, to[1]]];
+}
+
+/** From the node's port `from` into a box of it: nothing for a box, down the group's left rail for a group. */
+function entryPoints(n: FlowNode, b: Box, from: [number, number]): [number, number][] {
+  if (n.kind === 'box') return [];
+  return [[n.x, from[1]], [n.x, b.y + 1], [b.x - 1, b.y + 1]];
+}
+
 function groupPaths(n: Extract<FlowNode, { kind: 'group' }>): Path[] {
   const paths: Path[] = [];
   const first = n.boxes[0]!;
@@ -315,6 +375,11 @@ export function layout(input: FactoryInput): Diagram {
   const left = 2;
   const right = W - 2;
   const paths: Path[] = [];
+  const links: Link[] = [];
+  /** A link for every box of `from` to every box of `to`, through the connector `via`. */
+  const link = (from: FlowNode, to: FlowNode, via: [number, number][]) => {
+    for (const a of nodeBoxes(from)) for (const b of nodeBoxes(to)) links.push({ from: a.id, to: b.id, points: [...exitPoints(from, a, via[0]!), ...via, ...entryPoints(to, b, via.at(-1)!)] });
+  };
   let x = left;
   let y = 2;
   let row: FlowNode[] = [];
@@ -327,6 +392,7 @@ export function layout(input: FactoryInput): Diagram {
       const p = prev.box;
       place(n, p.x, p.y + p.h + 2);
       paths.push({ points: [[p.x + 2, p.y + p.h], [p.x + 2, p.y + p.h + 1]], arrow: true });
+      link(prev, n, [[p.x + 2, p.y + p.h], [p.x + 2, p.y + p.h + 1]]);
       rowBottom = Math.max(rowBottom, p.y + p.h + 1 + nodeHeight(n));
     } else if (row.length && (n.row || x + GAP + nw > right)) {
       // Wrap: down from the last node, left along a gap row, down into the next.
@@ -335,6 +401,7 @@ export function layout(input: FactoryInput): Diagram {
       const from = ports(prev!).bottom;
       const to = ports(n).top;
       paths.push({ points: [from, [from[0], rowBottom + 2], [to[0], rowBottom + 2], to], arrow: ports(n).topArrow });
+      link(prev!, n, [from, [from[0], rowBottom + 2], [to[0], rowBottom + 2], to]);
       x = left + nw;
       y = nextY;
       row = [n];
@@ -345,6 +412,7 @@ export function layout(input: FactoryInput): Diagram {
       if (prev && row.length) {
         const p = ports(n);
         paths.push({ points: [ports(prev).outRight, p.inLeft], arrow: p.inArrow });
+        link(prev, n, [ports(prev).outRight, p.inLeft]);
       }
       x = nx + nw;
       row.push(n);
@@ -354,28 +422,29 @@ export function layout(input: FactoryInput): Diagram {
     prev = n;
   }
 
-  // Side lanes: where a job waits for a person, outside the flow.
+  // The side lane: where a job waits for a person, outside the flow. A question goes back to ready once
+  // answered on the issue; anything else stuck waits for a fix and `werk resume`.
   const labels: Label[] = [];
   let sy = rowBottom + 2;
-  labels.push({ x: left, y: sy, spans: [{ text: 'side lanes, a person acts:', role: 'muted' }] });
+  labels.push({ x: left, y: sy, spans: [{ text: 'side lane, a person acts:', role: 'muted' }] });
   sy += 1;
-  const sideW = Math.min(Math.max(bw, Math.floor((right - left - GAP) / 2)), 44);
-  const info = box('needs-info', 'needs info', c.byStage('needs-info').length ? 'you' : 'muted', [[{ text: 'an answer, then back to ready', role: 'muted' }], ...capped(personMarkers(c.byStage('needs-info'), now, since, true))], sideW, c.byStage('needs-info').length > 0);
-  const human = box('needs-human', 'needs human', c.byStage('needs-human').length ? 'you' : 'muted', [[{ text: 'a fix, then werk resume', role: 'muted' }], ...capped(personMarkers(c.byStage('needs-human'), now, since, true))], sideW, c.byStage('needs-human').length > 0);
-  info.x = left;
-  info.y = sy;
-  if (left + sideW + GAP + sideW <= right) {
-    human.x = left + sideW + GAP;
-    human.y = sy;
-  } else {
-    human.x = left;
-    human.y = sy + info.h;
-  }
-  const contentBottom = Math.max(human.y + human.h, info.y + info.h);
+  const waiting = [...c.byStage('needs-info'), ...c.byStage('needs-human')];
+  const sideW = Math.min(right - left, 2 * Math.min(Math.max(bw, Math.floor((right - left - GAP) / 2)), 44) + GAP);
+  const you = box(
+    'needs-you',
+    'waiting on you',
+    waiting.length ? 'you' : 'muted',
+    [[{ text: 'a question to answer, or a fix then werk resume', role: 'muted' }], ...capped(waiting.map(waitMarker))],
+    sideW,
+    waiting.length > 0,
+  );
+  you.x = left;
+  you.y = sy;
+  const contentBottom = you.y + you.h;
 
   const boxes: Box[] = [];
   for (const n of nodes) boxes.push(...(n.kind === 'box' ? [n.box] : n.boxes));
-  boxes.push(info, human);
+  boxes.push(you);
 
   // The frame: the driver and runner around the pipeline.
   const frameH = contentBottom + 1;
@@ -422,7 +491,7 @@ export function layout(input: FactoryInput): Diagram {
   log.x = 0;
   log.y = ly;
 
-  return { width: W, height: log.y + log.h, boxes: [frame, ...boxes, log], paths, labels, profiles };
+  return { width: W, height: log.y + log.h, boxes: [frame, ...boxes, log], paths, links, labels, profiles };
 }
 
 /** A log line as spans: the time muted, the issue in the accent, the profile's name in its colour, outcomes in theirs. */

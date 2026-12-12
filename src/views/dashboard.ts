@@ -334,13 +334,12 @@ function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], 
 const SHORT_STAGE: Partial<Record<string, string>> = {
   'spec-review': 'approve',
   'ready-to-merge': 'merge',
-  'needs-info': 'info',
-  'needs-human': 'human',
+  'waiting on you': 'you',
   rejected: 'rej',
 };
 
 /** The flow, then the side tracks and the ends, each group set off from the last. */
-const SIDE: Partial<Record<string, string>> = { 'needs-info': '  ┊  ', 'needs-human': '   ', done: '  ┊  ', rejected: '   ' };
+const SIDE: Partial<Record<string, string>> = { 'needs-human': '  ┊  ', done: '  ┊  ', rejected: '   ' };
 
 interface BoardItem {
   stage: Stage;
@@ -351,7 +350,17 @@ interface BoardItem {
 
 /** The board's stages in lines that fit `columns`: shortened names first, then more lines. */
 function boardLines(model: DashModel, columns: number): BoardItem[][] {
-  const all = boardCounts(model.snap.jobs).map((c, i) => ({ stage: c.stage, name: c.stage as string, count: c.count, sep: i === 0 ? '' : (SIDE[c.stage] ?? ' › ') }));
+  // needs-info and needs-human are one lane: both wait on a person.
+  const counts = boardCounts(model.snap.jobs);
+  const info = counts.find((c) => c.stage === 'needs-info')!.count;
+  const all = counts
+    .filter((c) => c.stage !== 'needs-info')
+    .map((c, i) => ({
+      stage: c.stage,
+      name: c.stage === 'needs-human' ? 'waiting on you' : (c.stage as string),
+      count: c.stage === 'needs-human' ? c.count + info : c.count,
+      sep: i === 0 ? '' : (SIDE[c.stage] ?? ' › '),
+    }));
   const width = (cs: BoardItem[]) => cs.reduce((n, c, i) => n + `${c.name} ${c.count}`.length + (i ? c.sep.length : 0), 0);
   let items = all;
   if (width(items) > columns) items = all.map((c) => ({ ...c, name: SHORT_STAGE[c.name] ?? c.name }));
@@ -573,8 +582,22 @@ function detailView(frame: Frame, sections: DetailSection[], columns: number): L
   return out;
 }
 
+/** A job's detail in a dialog, while `issue` is set and `open`: also what the factory view shows on a click. */
+export function drawJobDetail(frame: Frame, model: DashModel, issue: number | null, onClose: () => void, keys?: (key: Key) => boolean, open = true): void {
+  const row = issue === null ? undefined : jobRows(model.snap, model.live, true).find((r) => r.issue === issue);
+  drawScrollDialog(
+    frame,
+    'detail',
+    row ? `#${row.issue}` : '',
+    row !== undefined && open,
+    row ? (columns) => detailView(frame, detailSections(model.snap, row, model.live), columns) : [],
+    onClose,
+    keys,
+  );
+}
+
 /** A dialog with scrolling lines: plain text, or styled lines laid out to the dialog's width. */
-function drawScrollDialog(
+export function drawScrollDialog(
   frame: Frame,
   id: string,
   title: string,
@@ -718,16 +741,7 @@ export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, action
   else if (ui.message) text(frame, footer!.x + 1, footer!.y, ui.message, frame.theme.warning, footer);
   else drawKeys(frame, footer!, ui.filter ? [['esc', `clear /${ui.filter}`], ...footerHints(footer!.columns - 20, moreKeys)] : footerHints(footer!.columns, moreKeys));
 
-  const detailRow = ui.detail === null ? undefined : jobRows(model.snap, model.live, true).find((r) => r.issue === ui.detail);
-  drawScrollDialog(
-    frame,
-    'detail',
-    detailRow ? `#${detailRow.issue}` : '',
-    detailRow !== undefined && ui.gateLog === null,
-    detailRow ? (columns) => detailView(frame, detailSections(model.snap, detailRow, model.live), columns) : [],
-    () => (ui.detail = null),
-    (key) => commandKey(action(key), model, ui, actions),
-  );
+  drawJobDetail(frame, model, ui.detail, () => (ui.detail = null), (key) => commandKey(action(key), model, ui, actions), ui.gateLog === null);
   drawScrollDialog(frame, 'gatelog', ui.gateLog === null ? '' : `#${ui.gateLog} gate log`, ui.gateLog !== null, ui.gateLog === null ? [] : fullGateLog(model.snap.root, ui.gateLog), () => (ui.gateLog = null));
   drawScrollDialog(frame, 'help', 'keys', ui.help, HELP, () => (ui.help = false), undefined, true);
   drawStats(frame, model, ui.stats, () => (ui.stats = false));
