@@ -1,7 +1,7 @@
 // Local job state: .werk/state/<issue>.json is the truth for a running job;
 // .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Job } from './types.js';
 
@@ -74,12 +74,14 @@ export class StateStore {
     rmSync(join(this.dir, String(issue)), { recursive: true, force: true });
   }
 
-  /** Clears the result files of a stage the job is entering, so stale results never count. */
-  clearResults(issue: number, stage: string, worktree?: string): void {
+  /** Clears the result files of a stage the job is entering, so stale results never count. Files modified after `keepNewerThan` (ms) stay. */
+  clearResults(issue: number, stage: string, worktree?: string, keepNewerThan?: number): void {
     const d = this.exchangeDir(issue, worktree);
     const prefix = stage === 'review' ? 'review.' : `${stage}.`;
     for (const f of readdirSync(d)) {
-      if (f.startsWith(prefix) && f.endsWith('.result.json')) rmSync(join(d, f));
+      if (!f.startsWith(prefix) || !f.endsWith('.result.json')) continue;
+      if (keepNewerThan !== undefined && statSync(join(d, f)).mtimeMs > keepNewerThan) continue;
+      rmSync(join(d, f));
     }
   }
 

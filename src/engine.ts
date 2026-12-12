@@ -190,7 +190,11 @@ export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
     await perform(ctx, next, e);
     ctx.journal.append(next.issue, effectEntry(ctx, next, e));
   }
-  if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage, next.worktree);
+  if (next.stage !== job.stage) {
+    // A resume keeps a result written after the job entered needs-human.
+    const since = event.type === 'resume' && job.updated ? Date.parse(job.updated) : NaN;
+    ctx.store.clearResults(next.issue, next.stage, next.worktree, Number.isNaN(since) ? undefined : since);
+  }
   if (next.stage === 'review' && next.review.pending === null) {
     const needs = (f: (r: (typeof ctx.config.reviewers)[number]) => boolean) => ctx.config.reviewers.some(f);
     const labels = needs((r) => r.labels.length > 0) ? (await ctx.source.get(next.issue)).labels : [];
@@ -454,6 +458,13 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   for (const job of store.all().filter((j) => mine(j.issue))) {
     if (job.stage === 'spec-review') {
       if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
+    } else if (job.stage === 'needs-human') {
+      if ((await source.get(job.issue)).status === 'ready') {
+        await store.withLock(job.issue, async () => {
+          const current = store.get(job.issue);
+          if (current?.stage === 'needs-human') await advance(ctx, current, { type: 'resume' });
+        });
+      }
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
@@ -846,7 +857,7 @@ export function waitingFor(job: Job, config: Config): string | null {
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':
-      return `a person, then \`werk resume ${job.issue}\` (${job.reason ?? ''})`;
+      return `a person, then \`werk resume ${job.issue}\` or the card moved back to ready (${job.reason ?? ''})`;
     case 'gate':
       return 'the gate to run';
     default:
