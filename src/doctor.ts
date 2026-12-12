@@ -129,6 +129,14 @@ export async function doctor(root: string): Promise<Check[]> {
   const source = config.source;
 
   checks.push(await attempt('runner', async () => resolveRunner(config, root).why));
+  try {
+    if (resolveRunner(config, root).name === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
+      const word = firstWord(config.run.pal_agent);
+      checks.push(executable(word, root) ? { name: 'pal agent', ok: true, detail: config.run.pal_agent } : { name: 'pal agent', ok: false, detail: `run.pal_agent: ${word} is not on PATH` });
+    }
+  } catch {
+    // the runner check above names the failure
+  }
   const env = await environmentChecks(root);
   checks.push(...env.checks);
   if (!env.ghReady) return checks;

@@ -36,6 +36,71 @@ case "$name" in
 esac
 `;
 
+const FAKE_PAL = `const fs = require('fs');
+const path = require('path');
+const F = process.env.FIXTURE;
+const dir = path.join(F, 'pal', 'agents');
+fs.mkdirSync(dir, { recursive: true });
+let args = process.argv.slice(2);
+fs.appendFileSync(process.env.PAL_LOG, JSON.stringify(args) + '\\n');
+let cwd = null;
+if (args[0] === '-C') { cwd = args[1]; args = args.slice(2); }
+const out = (o, code = 0) => { console.log(JSON.stringify(o)); process.exit(code); };
+const ok = (result) => out({ ok: true, result });
+const marker = (n) => fs.existsSync(path.join(F, n));
+const consume = (n) => { if (!marker(n)) return false; fs.rmSync(path.join(F, n)); return true; };
+const file = (id) => path.join(dir, id + '.json');
+const load = (id) => (fs.existsSync(file(id)) ? JSON.parse(fs.readFileSync(file(id), 'utf8')) : null);
+const save = (a) => fs.writeFileSync(file(a.id), JSON.stringify(a));
+const flag = (n) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
+function writeResult(a) {
+  if (consume('pal-no-result-first')) return;
+  const bad = marker('pal-always-invalid') || consume('pal-invalid-first');
+  fs.writeFileSync(path.join(a.dir, '.werk-job', 'build.result.json'), JSON.stringify(bad ? { verdict: 'done' } : { verdict: 'done', pr_title: 'Add thing', pr_body: 'It adds the thing.' }));
+}
+const [group, cmd] = args;
+if (group !== 'agent') out({ ok: false, error: 'unknown ' + group }, 1);
+if (cmd === 'list') {
+  const agents = fs.readdirSync(dir).map((f) => load(f.replace('.json', '')));
+  const want = flag('--label');
+  const mine = agents.filter((a) => a.dir === flag('--dir') && (!want || a.label.endsWith(want)));
+  for (const a of mine) {
+    if (a.needs_you) { a.polls = (a.polls || 0) + 1; const report = { ...a }; if (a.polls > 2) a.needs_you = false; save(a); Object.assign(a, report); }
+  }
+  ok(mine.map(({ id, label, dir, status, needs_you }) => ({ id, label, dir, status, needs_you: !!needs_you })));
+}
+if (cmd === 'start') {
+  const id = 'ag' + (fs.readdirSync(dir).length + 1);
+  const a = { id, label: 'space / ' + flag('--label'), dir: cwd, status: 'idle', needs_you: false };
+  save(a);
+  writeResult(a);
+  ok({ id });
+}
+const id = args[2];
+const a = load(id);
+if (!a) out({ ok: false, error: 'no agent ' + id }, 1);
+if (cmd === 'send') { writeResult(a); ok({ id }); }
+if (cmd === 'read') ok({ id, text: 'a prompt' });
+if (cmd === 'wait') {
+  if (consume('pal-timeout-first')) out({ ok: false, error: 'still working after 3600s', result: { id, status: 'working' } }, 1);
+  if (consume('pal-needs-you')) { a.needs_you = true; a.polls = 0; save(a); ok({ id, status: 'blocked', needs_you: true }); }
+  const wait = () => {
+    if (marker('pal-block')) return setTimeout(wait, 50);
+    if (a.result_on_wait) writeResult(a);
+    ok({ id, status: 'idle', needs_you: false });
+  };
+  wait();
+} else if (cmd !== 'send' && cmd !== 'read') out({ ok: false, error: 'unknown ' + cmd }, 1);
+`;
+
+const palConfig = () =>
+  config()
+    .replace('concurrency = 2', 'concurrency = 2\nrunner = "pal"')
+    .replace('[agents.stub]', '[agents.builder]\nmodel = "m-build"\n[agents.stub]')
+    .replace('[stages.build]\nagent = "stub"', '[stages.build]\nagent = "builder"')
+    .replace('command = "test ! -e fail"', `command = 'if [ -e "$FIXTURE/gate-once" ]; then rm "$FIXTURE/gate-once"; exit 1; fi'`) +
+  '\n[run]\npal_agent = "fake-claude --permission-mode auto"\n';
+
 const config = (profile = 'stub', run = '') => `
 concurrency = 2
 [agents.stub]
@@ -67,23 +132,28 @@ ${run}
 let root: string;
 let fixture: string;
 let stubLog: string;
+let palLog: string;
 const procs: ReturnType<typeof spawn>[] = [];
 
 function setup(cfg = config()) {
   root = mkdtempSync(join(tmpdir(), 'werk-run-'));
   fixture = join(root, 'fixture');
   stubLog = join(root, 'stub.log');
+  palLog = join(root, 'pal.log');
   mkdirSync(join(root, '.werk'));
   writeFileSync(join(root, '.werk', 'config.toml'), cfg);
   mkdirSync(join(fixture, 'issues'), { recursive: true });
   mkdirSync(join(root, 'bin'));
   writeFileSync(join(root, 'bin', 'werk'), `#!/bin/sh\nexec "${process.execPath}" "${CLI}" "$@"\n`);
   writeFileSync(join(root, 'bin', 'stub-agent'), STUB);
+  writeFileSync(join(root, 'bin', 'pal.js'), FAKE_PAL);
+  writeFileSync(join(root, 'bin', 'pal'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'pal.js')}" "$@"\n`);
+  chmodSync(join(root, 'bin', 'pal'), 0o755);
   chmodSync(join(root, 'bin', 'werk'), 0o755);
   chmodSync(join(root, 'bin', 'stub-agent'), 0o755);
 }
 
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture });
+const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, WERK_PAL_POLL_MS: '50' });
 
 function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -103,6 +173,16 @@ const journal = (): JournalEntry[] =>
 const stubCalls = (name: string) => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter((l) => l === name).length : 0);
 const worktree = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; worktree: string }[]).find((j) => j.issue === n)!.worktree;
 const stage = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; stage: string }[]).find((j) => j.issue === n)?.stage;
+
+const palCalls = (): string[][] => (existsSync(palLog) ? readFileSync(palLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
+const palCmd = (verb: string) => palCalls().filter((c) => (c[0] === '-C' ? c[3] : c[1]) === verb);
+const mark = (name: string) => writeFileSync(join(fixture, name), '');
+const palSetup = () => {
+  rmSync(root, { recursive: true, force: true });
+  setup(palConfig());
+};
+const sessions = (n: number): string | undefined =>
+  (JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8')) as { sessions?: Record<string, string> }).sessions?.build;
 
 beforeEach(() => setup());
 afterEach(() => {
@@ -268,5 +348,169 @@ describe('werk run', () => {
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
+  });
+});
+
+describe('werk run, builders in pal spaces', () => {
+  beforeEach(palSetup);
+
+  it('starts the build in the job\'s space and reports with the pal id', () => {
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const wt = worktree(7);
+    const list = palCmd('list')[0]!;
+    assert.deepEqual(list, ['agent', 'list', '--dir', wt, '--label', 'werk #7 build', '--json']);
+    const [start] = palCmd('start');
+    assert.deepEqual(start!.slice(0, 5), ['-C', wt, 'agent', 'start', 'fake-claude --permission-mode auto']);
+    assert.deepEqual(start!.slice(5, 7), ['--model', 'm-build']);
+    assert.match(start![8]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\.$/);
+    assert.deepEqual(start!.slice(9), ['--label', 'werk #7 build', '--json']);
+    assert.deepEqual(palCmd('wait')[0], ['agent', 'wait', 'ag1', '--after-start', '--timeout', '3600', '--json']);
+    const j = journal();
+    assert.ok(j.some((e) => e.kind === 'started' && e.stage === 'build' && e.session === 'ag1'));
+    assert.ok(j.some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag1'));
+    assert.equal(sessions(7), 'ag1');
+    assert.equal(stubCalls('build'), 0);
+    assert.match(r.err, /#7 build: started in pal \(ag1\)/);
+  });
+
+  it('continues the same agent for the next build', () => {
+    addIssue(7);
+    mark('gate-once');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(palCmd('start').length, 1);
+    const sends = palCmd('send');
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0]!.slice(0, 3), ['agent', 'send', 'ag1']);
+    assert.match(r.err, /#7 build: continued in pal \(ag1\)/);
+    assert.equal(sessions(7), 'ag1');
+  });
+
+  it('awaits a builder it finds working, without --after-start', () => {
+    addIssue(7);
+    for (let i = 0; i < 5 && stage(7) !== 'build'; i++) assert.equal(werk('run', '--once').code, 0);
+    assert.equal(stage(7), 'build');
+    mkdirSync(join(fixture, 'pal', 'agents'), { recursive: true });
+    writeFileSync(join(fixture, 'pal', 'agents', 'ag9.json'), JSON.stringify({ id: 'ag9', label: 'space / werk #7 build', dir: worktree(7), status: 'working', needs_you: false, result_on_wait: true }));
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(palCmd('start').length, 0);
+    assert.equal(palCmd('send').length, 0);
+    assert.deepEqual(palCmd('wait')[0], ['agent', 'wait', 'ag9', '--timeout', '3600', '--json']);
+    assert.match(r.err, /#7 build: awaiting builder in pal \(ag9\)/);
+    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag9'));
+    assert.equal(stage(7), 'ready-to-merge');
+  });
+
+  it('journals needs-you once, polls until answered, then awaits again', () => {
+    addIssue(7);
+    mark('pal-needs-you');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const needs = journal().filter((e) => e.kind === 'needs-you');
+    assert.equal(needs.length, 1);
+    assert.ok(needs[0]!.kind === 'needs-you' && needs[0]!.session === 'ag1' && needs[0]!.stage === 'build');
+    assert.match(r.err, /#7 build: needs you in pal \(ag1\); pal agent read ag1 shows the prompt/);
+    assert.ok(palCmd('list').length >= 4, 'polled until answered');
+    const waits = palCmd('wait');
+    assert.equal(waits.length, 2);
+    assert.ok(!waits[1]!.includes('--after-start'));
+  });
+
+  it('sends one nudge when the turn ends without a result file', () => {
+    addIssue(7);
+    mark('pal-no-result-first');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const sends = palCmd('send');
+    assert.equal(sends.length, 1);
+    assert.deepEqual(sends[0], ['agent', 'send', 'ag1', 'Write the result file as the prompt says, then stop.', '--json']);
+    assert.match(r.err, /#7 build: nudged \(no result file\)/);
+  });
+
+  it('sends a rejection to the same agent, once', () => {
+    addIssue(7);
+    mark('pal-invalid-first');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(palCmd('start').length, 1);
+    const sends = palCmd('send');
+    assert.equal(sends.length, 1);
+    assert.match(sends[0]![3]!, /^werk rejected your result: invalid build result for #7: .*\. Fix the result file, then stop\.$/);
+    assert.ok(!readFileSync(join(worktree(7), '.werk-job', 'build.prompt.md'), 'utf8').includes('werk rejected'));
+    assert.match(r.err, /#7 build: result rejected, sent to the builder/);
+  });
+
+  it('leaves a builder whose results stay invalid for a person', () => {
+    addIssue(7);
+    mark('pal-always-invalid');
+    const r = werk('run');
+    assert.equal(r.code, 1, r.err);
+    assert.equal(stage(7), 'build');
+    assert.equal(palCmd('send').length, 1);
+    assert.equal(journal().filter((e) => e.kind === 'abandoned').length, 1);
+    assert.match(r.err, /#7 build: result rejected twice, left for a person/);
+  });
+
+  it('waits again after pal\'s own timeout', () => {
+    addIssue(7);
+    mark('pal-timeout-first');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const waits = palCmd('wait');
+    assert.equal(waits.length, 2);
+    assert.ok(waits[0]!.includes('--after-start') && !waits[1]!.includes('--after-start'));
+  });
+
+  it('gives a build up when the wait fails otherwise', () => {
+    addIssue(7);
+    mark('pal-gone');
+    writeFileSync(join(root, 'bin', 'pal'), `#!/bin/sh\ncase "$*" in *"agent wait"*) echo '{"ok":false,"error":"no such agent"}'; exit 1;; esac\nexec "${process.execPath}" "${join(root, 'bin', 'pal.js')}" "$@"\n`);
+    const r = werk('run');
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, /#7 build: pal agent wait ag1 failed: no such agent/);
+    assert.equal(stage(7), 'build');
+  });
+
+  it('on SIGTERM leaves the agent in its space, and the next run finds it', async () => {
+    addIssue(7);
+    mark('pal-block');
+    const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(child);
+    const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
+    for (let i = 0; i < 300 && palCmd('wait').length === 0; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.equal(palCmd('wait').length, 1, 'waiting on the builder');
+    child.kill('SIGTERM');
+    assert.equal(await exited, 143);
+    assert.equal(stage(7), 'build');
+    assert.ok(palCalls().every((c) => !['stop', 'close', 'kill'].includes((c[0] === '-C' ? c[3]! : c[1]!))), 'the agent is never stopped');
+    rmSync(join(fixture, 'pal-block'));
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(palCmd('start').length, 1);
+    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag1'));
+    assert.equal(stage(7), 'ready-to-merge');
+  });
+
+  it('runs no pal call without the pal runner', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(palConfig().replace('runner = "pal"\n', ''));
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 2);
+    assert.match(r.err, /profile "builder" uses a model \("m-build"\)/);
+    assert.deepEqual(palCalls(), []);
+  });
+
+  it('describes a needs-you entry', () => {
+    assert.match(describeEntry({ at: '2026-01-01T10:00:00Z', issue: 7, kind: 'needs-you', stage: 'build', session: 'ag1' }), /#7  build needs you in pal \(ag1\)$/);
   });
 });

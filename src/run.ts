@@ -2,12 +2,13 @@
 // `command` profiles, or model profiles with `[run] model_command`. It calls the engine in process and writes state only through `started` and `report`
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
-import { spawn } from 'node:child_process';
+import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { appendFileSync, closeSync, existsSync, openSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
+import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
 
@@ -36,7 +37,86 @@ interface Running {
   log: string;
   /** Sent SIGTERM by an interrupt: its result is not reported. */
   killed: boolean;
+  /** A build in a pal space: the pal calls it waits on, instead of a child process. */
+  pal?: PalControl;
 }
+
+/** The pal subprocesses one pal build waits on, stoppable without touching its agent. */
+interface PalControl {
+  /** The pal agent id, once known. */
+  id: string | null;
+  stopped: boolean;
+  stop(): void;
+  call(args: string[]): Promise<PalReply>;
+  /** Resolves after ms, or when stopped. */
+  sleep(ms: number): Promise<void>;
+}
+
+interface PalReply {
+  ok: boolean;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  result: any;
+  error?: string;
+}
+
+interface PalAgent {
+  id: string;
+  label: string;
+  status?: string;
+  needs_you?: boolean;
+}
+
+/** How a pal build's sequence ended: the builder's turn is over, the agent or pal is gone, or werk run was interrupted. */
+type PalEnd = 'turn' | 'gone' | 'stopped';
+
+const PAL_NUDGE = 'Write the result file as the prompt says, then stop.';
+/** Ten seconds between needs-you polls; WERK_PAL_POLL_MS shortens it for the CLI-driven tests. */
+const palPollMs = (): number => Number(process.env.WERK_PAL_POLL_MS) || 10_000;
+
+function palControl(): PalControl {
+  const children = new Set<ChildProcess>();
+  const sleepers = new Set<() => void>();
+  const ctl: PalControl = {
+    id: null,
+    stopped: false,
+    stop() {
+      ctl.stopped = true;
+      for (const c of children) c.kill('SIGTERM');
+      for (const w of sleepers) w();
+    },
+    call(args) {
+      if (ctl.stopped) return Promise.resolve({ ok: false, result: null, error: 'stopped' });
+      return new Promise((resolve) => {
+        const child = execFile('pal', args, { env: process.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+          children.delete(child);
+          // A failed call still answers with the envelope on stdout (a timed-out wait carries the status).
+          try {
+            const j = JSON.parse(stdout) as { ok?: boolean; result?: unknown; error?: string };
+            resolve({ ok: j.ok === true, result: j.result ?? null, error: j.error });
+          } catch {
+            resolve({ ok: false, result: null, error: (stderr.trim() || err?.message || 'unparsable output').split('\n')[0] });
+          }
+        });
+        children.add(child);
+      });
+    },
+    sleep(ms) {
+      return new Promise((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer);
+          sleepers.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        sleepers.add(done);
+      });
+    },
+  };
+  return ctl;
+}
+
+/** A build in a pal space: a model profile, with a runner that has spaces. */
+const palBuild = (a: Action): boolean => a.kind === 'agent' && a.stage === 'build' && a.agent?.model !== undefined && a.runner === 'pal';
 
 const key = (a: Action): string => (a.kind === 'exec' ? a.command! : a.result_file!);
 const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` : a.stage);
@@ -85,6 +165,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const givenUp = new Set<string>();
   /** Actions rejected once this run, with the paragraph their prompt carries for the rerun. */
   const rejected = new Map<string, string>();
+  /** Pal builds sent the no-result-file nudge this run: at most once each. */
+  const nudged = new Set<string>();
   const touched = new Set<number>();
   const startStages = new Map(engine.status(ctx, true).map((j) => [j.issue, j.stage]));
 
@@ -105,13 +187,18 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       for (const r of running.values()) {
         if (r.action.kind === 'agent') {
           r.killed = true;
-          killGroup(r.child, 'SIGTERM');
+          // A pal build stops waiting on pal; its agent keeps working in its space.
+          if (r.pal) r.pal.stop();
+          else killGroup(r.child, 'SIGTERM');
         }
       }
       wake();
     } else {
       hard = true;
-      for (const r of running.values()) killGroup(r.child, 'SIGKILL');
+      for (const r of running.values()) {
+        if (r.pal) r.pal.stop();
+        else killGroup(r.child, 'SIGKILL');
+      }
       hardStop();
     }
   };
@@ -143,10 +230,144 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   function start(a: Action): void {
+    if (palBuild(a)) {
+      running.set(key(a), palRunning(a, (ctl) => palSequence(a, ctl)));
+      return;
+    }
     const r = launch(a);
     running.set(r.key, r);
     const how = a.kind === 'agent' ? (a.agent!.model !== undefined ? `model ${a.agent!.model}` : `command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]}`) : '';
     say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (${how})`);
+  }
+
+  // ── pal builds ───────────────────────────────────────────────────────────
+
+  const brief = (a: Action) => `Read \`${a.prompt_file}\` and follow it. Work in \`${a.cwd}\`.`;
+  const builderLabel = (a: Action) => `werk #${a.issue} build`;
+
+  /** The builders pal lists for this job, else a failure message. */
+  async function palList(a: Action, ctl: PalControl): Promise<PalAgent[] | string> {
+    const r = await ctl.call(['agent', 'list', '--dir', a.worktree ?? a.cwd, '--label', builderLabel(a), '--json']);
+    if (!r.ok) return r.error ?? 'failed';
+    return (Array.isArray(r.result) ? (r.result as PalAgent[]) : []).filter((x) => builderIssue(x.label) === a.issue);
+  }
+
+  /** Journals a started builder (a failure is printed and ignored) with the pal id as its session. */
+  function palStarted(a: Action, id: string): void {
+    try {
+      engine.started(ctx, a.issue, { session: id });
+    } catch (e) {
+      say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
+    }
+  }
+
+  /** Step 4: waits for the builder's turn; a needs_you wait polls until answered, a timeout waits again. */
+  async function palAwait(a: Action, ctl: PalControl, id: string, afterStart: boolean): Promise<PalEnd> {
+    let after = afterStart;
+    for (;;) {
+      const r = await ctl.call(['agent', 'wait', id, ...(after ? ['--after-start'] : []), '--timeout', '3600', '--json']);
+      if (ctl.stopped) return 'stopped';
+      after = false;
+      if (r.result?.needs_you === true) {
+        const end = await palNeedsYou(a, ctl, id);
+        if (end) return end;
+        continue;
+      }
+      if (r.ok) return 'turn';
+      if (r.result?.status === 'working') continue; // pal's own timeout: a builder may work for hours
+      say(`#${a.issue} ${label(a)}: pal agent wait ${id} failed: ${r.error ?? 'failed'}`);
+      return 'gone';
+    }
+  }
+
+  /** Step 5: journals the wait once, then polls until the builder is answered; null when it is. */
+  async function palNeedsYou(a: Action, ctl: PalControl, id: string): Promise<PalEnd | null> {
+    ctx.journal.append(a.issue, { kind: 'needs-you', stage: a.stage, session: id });
+    say(`#${a.issue} ${label(a)}: needs you in pal (${id}); pal agent read ${id} shows the prompt`);
+    for (;;) {
+      await ctl.sleep(palPollMs());
+      if (ctl.stopped) return 'stopped';
+      const list = await palList(a, ctl);
+      if (ctl.stopped) return 'stopped';
+      if (typeof list === 'string') {
+        say(`#${a.issue} ${label(a)}: pal agent list failed: ${list}`);
+        return 'gone';
+      }
+      const agent = list.find((x) => x.id === id);
+      if (!agent) {
+        say(`#${a.issue} ${label(a)}: pal agent ${id} is gone`);
+        return 'gone';
+      }
+      if (agent.needs_you !== true) return null;
+    }
+  }
+
+  /** Sends the builder a message, then awaits its turn; a failed send is the agent being gone. */
+  async function palSend(a: Action, ctl: PalControl, id: string, text: string): Promise<PalEnd> {
+    const r = await ctl.call(['agent', 'send', id, text, '--json']);
+    if (ctl.stopped) return 'stopped';
+    if (!r.ok) {
+      say(`#${a.issue} ${label(a)}: pal agent send ${id} failed: ${r.error ?? 'failed'}`);
+      return 'gone';
+    }
+    return palAwait(a, ctl, id, true);
+  }
+
+  /** Step 2: a new builder in the job's space. */
+  async function palStart(a: Action, ctl: PalControl): Promise<PalEnd> {
+    const r = await ctl.call(['-C', a.worktree ?? a.cwd, 'agent', 'start', ctx.config.run.pal_agent, '--model', a.agent!.model!, '--task', brief(a), '--label', builderLabel(a), '--json']);
+    if (ctl.stopped) return 'stopped';
+    const id = (r.result as { id?: unknown } | null)?.id;
+    if (!r.ok || typeof id !== 'string') {
+      say(`#${a.issue} ${label(a)}: pal agent start failed: ${r.error ?? 'no id'}`);
+      return 'gone';
+    }
+    ctl.id = id;
+    palStarted(a, id);
+    say(`#${a.issue} ${label(a)}: started in pal (${id})`);
+    return palAwait(a, ctl, id, true);
+  }
+
+  /** Steps 1 to 4 for a build action: find the builder, else start one. */
+  async function palSequence(a: Action, ctl: PalControl): Promise<PalEnd> {
+    const list = await palList(a, ctl);
+    if (ctl.stopped) return 'stopped';
+    if (typeof list === 'string') {
+      say(`#${a.issue} ${label(a)}: pal agent list failed: ${list}`);
+      return 'gone';
+    }
+    const found = list.find((x) => x.id === a.session) ?? list[0];
+    if (!found) return palStart(a, ctl);
+    ctl.id = found.id;
+    if (found.needs_you === true) {
+      const end = await palNeedsYou(a, ctl, found.id);
+      return end ?? palAwait(a, ctl, found.id, false);
+    }
+    if (found.status === 'working') {
+      say(`#${a.issue} ${label(a)}: awaiting builder in pal (${found.id})`);
+      return palAwait(a, ctl, found.id, false);
+    }
+    const sent = await ctl.call(['agent', 'send', found.id, brief(a), '--json']);
+    if (ctl.stopped) return 'stopped';
+    if (!sent.ok) return palStart(a, ctl);
+    palStarted(a, found.id);
+    say(`#${a.issue} ${label(a)}: continued in pal (${found.id})`);
+    return palAwait(a, ctl, found.id, true);
+  }
+
+  /** A running pal build: `child.done` is the whole sequence, 0 for a finished turn, 1 for a builder given up, null when interrupted. */
+  function palRunning(a: Action, steps: (ctl: PalControl) => Promise<PalEnd>): Running {
+    const ctl = palControl();
+    const done = steps(ctl).then((end) => (end === 'turn' ? 0 : end === 'gone' ? 1 : null));
+    return { key: key(a), action: a, child: { pid: undefined, done }, log: logFile(a), killed: false, pal: ctl };
+  }
+
+  /** The id of the builder pal finds for an action, for reporting a result file that was already there. */
+  async function palFindId(a: Action): Promise<string | null> {
+    const ctl = palControl();
+    const list = await palList(a, ctl);
+    if (typeof list === 'string') return null;
+    return (list.find((x) => x.id === a.session) ?? list[0])?.id ?? null;
   }
 
   // ── handling ─────────────────────────────────────────────────────────────
@@ -162,12 +383,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const markHandled = (a: Action) => handled.set(key(a), mtime(a.result_file!));
 
   /** Reports a finished agent action; a first rejection starts it again, a second leaves it for a person. */
-  async function finishAgent(a: Action): Promise<void> {
+  async function finishAgent(a: Action, pal: string | null = null): Promise<void> {
     const k = key(a);
     const own = checkOwn(a);
     if (own === null) {
       try {
-        const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer });
+        const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(pal ? { session: pal } : {}) });
         markHandled(a);
         say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
       } catch (e) {
@@ -194,9 +415,15 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         return;
       }
       rejected.set(k, paragraph);
+      if (pal) {
+        // The builder still sits in its space: it gets the rejection there, the prompt file stays as it is.
+        say(`#${a.issue} ${label(a)}: result rejected, sent to the builder`);
+        running.set(k, palRunning(a, (ctl) => ((ctl.id = pal), palSend(a, ctl, pal, paragraph))));
+        return;
+      }
       appendFileSync(a.prompt_file!, `\n\n${paragraph}\n`);
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
-      const r = launch(a);
+      const r = palBuild(a) ? palRunning(a, (ctl) => palSequence(a, ctl)) : launch(a);
       running.set(k, r);
       return;
     }
@@ -219,6 +446,23 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       return;
     }
     if (r.killed) return;
+    if (r.pal) {
+      if (code !== 0) {
+        // The agent or pal is gone: state stays as it is and the action is left for this run.
+        givenUp.add(r.key);
+        failed = true;
+        return;
+      }
+      const id = r.pal.id!;
+      if (!existsSync(a.result_file!) && !nudged.has(r.key) && !stopped()) {
+        nudged.add(r.key);
+        say(`#${a.issue} ${label(a)}: nudged (no result file)`);
+        running.set(r.key, palRunning(a, (ctl) => ((ctl.id = id), palSend(a, ctl, id, PAL_NUDGE))));
+        return;
+      }
+      await finishAgent(a, id);
+      return;
+    }
     await finishAgent(a);
   }
 
@@ -233,6 +477,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   function restoreParagraphs(): void {
     for (const [k, paragraph] of rejected) {
       const r = running.get(k);
+      if (r?.pal) continue; // a pal builder got the paragraph as a message
       const file = r?.action.prompt_file;
       if (file && existsSync(file) && !readFileSync(file, 'utf8').includes(paragraph)) appendFileSync(file, `\n\n${paragraph}\n`);
     }
@@ -248,6 +493,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   async function loop(): Promise<void> {
     while (!stopped()) {
+      /** An already-written result file was reported this pass: the next stage is only known to `next`. */
+      let reported = false;
       let actions: Action[];
       try {
         actions = await engine.next(ctx, only);
@@ -263,7 +510,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (running.has(k) || givenUp.has(k)) continue;
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
-          if (a.agent!.model !== undefined) {
+          if (a.agent!.model !== undefined && !palBuild(a)) {
             const m = engine.modelCommand(
               ctx.config.run,
               a.agent!.model,
@@ -283,7 +530,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
             a.agent = { ...a.agent!, ...m };
           }
           if (existsSync(a.result_file!)) {
-            await finishAgent(a);
+            await finishAgent(a, palBuild(a) ? await palFindId(a) : null);
+            reported = true;
             continue;
           }
         }
@@ -295,6 +543,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         break;
       }
       if (running.size === 0) {
+        if (reported) continue;
         if (engine.status(ctx).some((j) => mine(j.issue) && j.waiting_on === 'checks')) {
           await sleep(checksInterval);
           continue;
