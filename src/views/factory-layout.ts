@@ -234,13 +234,14 @@ function reviewerBoxes(c: Ctx): Box[] {
       // Reported in this round: a valid report since the job entered review.
       const entered = c.input.entries.findLast((e) => e.issue === j.issue && e.kind === 'transition')?.at ?? '';
       const reported = c.input.entries.some((e) => e.issue === j.issue && e.kind === 'report' && e.valid && e.reviewer === r.name && e.at >= entered);
-      markers.push([{ text: `#${j.issue}`, role: 'bold' }, reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
+      const failed = (j.review.failed ?? []).includes(r.name);
+      markers.push([{ text: `#${j.issue}`, role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
     }
     const high = r.agent_high_risk ? [[{ text: `${c.narrow ? 'high: ' : 'high risk: '}${c.narrow ? profileWhat(config, r.agent_high_risk) : r.agent_high_risk}`, role: `p:${r.agent_high_risk}` as Role }]] : [];
     // A high-risk job runs the reviewer on its other profile: colour the box by the profile of the round.
     const profile = inReview.find((j) => (j.review.pending ?? []).includes(r.name));
     const border = `p:${profile ? reviewerProfile(r, profile.intake) : r.agent}` as Role;
-    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, border, [[profileSpan(config, r.agent, c.narrow)], ...high, [{ text: routing(r), role: 'muted' }], ...capped(markers)], c.bw, markers.length > 0);
+    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, border, [[profileSpan(config, r.agent, c.narrow)], ...high, [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
   });
 }
 

@@ -28,6 +28,7 @@ import {
   type TableRow,
   text,
 } from 'tui';
+import type { Config } from '../config.js';
 import { duration } from '../stats.js';
 import { drawTiles, TILE_ROWS } from './tiles.js';
 import { formatTokens } from '../usage.js';
@@ -164,8 +165,9 @@ function agentKey(a: RunningAgent): string {
   return `${a.issue}|${a.stage}|${a.reviewer ?? ''}`;
 }
 
-function agentName(a: RunningAgent): string {
-  return a.reviewer ? `review ${a.reviewer}` : a.stage;
+function agentName(a: RunningAgent, config: Config): string {
+  if (!a.reviewer) return a.stage;
+  return config.reviewers.find((r) => r.name === a.reviewer)?.mode === 'advisory' ? `review ${a.reviewer} (advisory)` : `review ${a.reviewer}`;
 }
 
 function statusWord(status: string): string {
@@ -465,7 +467,7 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
       label: 'Agents',
       columns: [
         { label: '#', width: 4 },
-        { label: 'Agent', width: 15 },
+        { label: 'Agent', width: Math.max(15, ...agents.map((a) => agentName(a, model.snap.config).length)) },
         { label: wide ? 'Profile' : 'Model' },
         { label: 'Running', width: 7, align: 'right' },
         // Only pal says how an agent is doing.
@@ -476,7 +478,7 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
         value: agentKey(a),
         cells: [
           `#${a.issue}`,
-          agentName(a),
+          agentName(a, model.snap.config),
           wide ? agentWho(a) : (a.model ?? a.command ?? ''),
           ui.tick === undefined || blocked(a) ? age(a.started, model.snap.now) : `${spin(ui.tick)} ${age(a.started, model.snap.now)}`,
           ...(withStatus ? [a.status ? (wide ? statusWord(palStatus(a.status)) : statusWord(palStatus(a.status)).slice(0, 1)) : ''] : []),

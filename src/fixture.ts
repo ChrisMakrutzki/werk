@@ -89,6 +89,7 @@ interface PrFile {
   state: PrState['state'];
   conflicting?: boolean;
   checks?: 'passing' | 'pending' | 'failing';
+  comments?: string[];
 }
 
 export class FixtureForge implements Forge {
@@ -116,6 +117,11 @@ export class FixtureForge implements Forge {
   async markReady(pr: number): Promise<void> {
     const p = readJson<PrFile>(this.prPath(pr));
     p.draft = false;
+    writeJson(this.prPath(pr), p);
+  }
+  async commentPr(pr: number, body: string): Promise<void> {
+    const p = readJson<PrFile>(this.prPath(pr));
+    p.comments = [...(p.comments ?? []), body];
     writeJson(this.prPath(pr), p);
   }
   async checks(pr: number) {

@@ -38,6 +38,8 @@ export interface Forge {
   createDraftPr(worktree: string, branch: string, title: string, body: string): Promise<{ number: number; url: string }>;
   updatePr(pr: number, title: string, body: string): Promise<void>;
   markReady(pr: number): Promise<void>;
+  /** One plain comment on the PR. */
+  commentPr(pr: number, body: string): Promise<void>;
   /** The PR's CI checks: all passed (or none configured), some still running, or one failed (named in detail). */
   checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }>;
   /** Squash-merges the PR and deletes its remote branch. */

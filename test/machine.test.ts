@@ -6,6 +6,14 @@ import { type Job, newJob, type Stage } from '../src/types.js';
 import { config } from './helpers.js';
 
 const cfg = config();
+const advCfg = config({
+  reviewers: [
+    { name: 'code', agent: 'fast' },
+    { name: 'ux', agent: 'balanced' },
+    { name: 'perf', agent: 'fast', mode: 'advisory' },
+  ],
+});
+const perfChanges: ReviewResult = { verdict: 'changes', findings: [{ file: 'src/engine.ts', line: 120, severity: 'must', summary: 'N+1 calls' }] };
 const accept: IntakeResult = { verdict: 'accept', type: 'fix', slug: 'fix-login', risk: 'low', flags: [] };
 const approve: ReviewResult = { verdict: 'approve', findings: [] };
 const changes: ReviewResult = { verdict: 'changes', findings: [{ file: 'a.ts', line: 3, severity: 'must', summary: 'bug' }] };
@@ -151,6 +159,66 @@ const rows: Row[] = [
     },
   },
   {
+    name: 'advisory changes with the blocking reviewer approving → ready-to-merge, comment before pr-ready',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: approve, perf: perfChanges } },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j, e) => {
+      assert.equal(j.counters.review_rounds, 0);
+      assert.deepEqual(j.review.verdicts, { code: 'approve' });
+      assert.equal(j.feedback, undefined);
+      assert.deepEqual(e[0], {
+        type: 'pr-comment',
+        reviewer: 'perf',
+        verdict: 'changes',
+        findings: 1,
+        body: '**werk** · advisory review `perf`: changes (does not block)\n\n- [must] src/engine.ts:120: N+1 calls',
+      });
+    },
+  },
+  {
+    name: 'blocking changes with advisory changes → build, feedback holds only the blocking findings',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: changes, perf: perfChanges } },
+    config: advCfg,
+    to: 'build',
+    effects: ['pr-comment'],
+    check: (j) => {
+      assert.equal(j.counters.review_rounds, 1);
+      if (j.feedback?.kind !== 'review') return assert.fail('review feedback');
+      assert.deepEqual(j.feedback.findings.map((f) => f.reviewer), ['code']);
+      assert.deepEqual(j.review.verdicts, { code: 'changes' });
+    },
+  },
+  {
+    name: 'after a fix, an advisory reviewer is not rerun, whatever its remembered verdict',
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: { code: 'changes', perf: 'changes' }, pending: null } }),
+    event: { type: 'gate', pass: true, log: '' },
+    config: advCfg,
+    to: 'review',
+    effects: ['push', 'update-pr'],
+    check: (j) => assert.deepEqual(j.review.pending, ['code']),
+  },
+  {
+    name: 'advisory reported failed with the blocking reviewer approving → ready-to-merge, no comment',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'], failed: ['perf'] } }),
+    event: { type: 'review', results: { code: approve }, failed: ['perf'] },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.equal(j.review.failed, undefined),
+  },
+  {
+    name: 'advisory approve without findings → no comment',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: approve, perf: approve } },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+  },
+  {
     name: 'review changes with rounds spent → needs-human',
     from: job('review', { worktree: '/w', counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code'] } }),
     event: { type: 'review', results: { code: changes } },
@@ -278,6 +346,12 @@ describe('transition', () => {
   it('rejects an event the stage does not take', () => {
     assert.throws(() => transition(job('build'), { type: 'merged' }, cfg), TransitionError);
     assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
+  });
+
+  it('rejects a review event missing an advisory reviewer that did not fail', () => {
+    const j = job('review', { review: { verdicts: {}, pending: ['code', 'perf'] } });
+    assert.throws(() => transition(j, { type: 'review', results: { code: approve } }, advCfg), /missing for: perf/);
+    assert.throws(() => transition(j, { type: 'review', results: { perf: approve }, failed: ['code'] }, advCfg), /missing for: code/, 'a blocking reviewer cannot fail');
   });
 
   it('rejects a review event missing a pending reviewer', () => {

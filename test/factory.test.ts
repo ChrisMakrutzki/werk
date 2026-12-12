@@ -37,6 +37,13 @@ const custom = (): Config =>
     ],
   });
 
+/** The custom config with the tests reviewer advisory. */
+const advisory = (): Config => {
+  const c = custom();
+  c.reviewers.find((r) => r.name === 'tests')!.mode = 'advisory';
+  return c;
+};
+
 const empty = (config: Config, width: number): Diagram => layout({ config, jobs: [], entries: [], width, now: NOW, runner: 'auto → pal in rex' });
 const text = (d: Diagram) => toText(rasterize(d));
 const boxText = (b: Box) => b.lines.map((l) => l.map((s) => s.text).join('')).join('\n');
@@ -55,7 +62,7 @@ function overlaps(a: Box, b: Box): boolean {
 }
 
 describe('factory layout', () => {
-  for (const [name, config] of [['sandbox', () => fixture('sandbox')], ['pal', () => fixture('pal')], ['custom', custom]] as const) {
+  for (const [name, config] of [['sandbox', () => fixture('sandbox')], ['pal', () => fixture('pal')], ['custom', custom], ['advisory', advisory]] as const) {
     for (const width of [120, 80]) {
       it(`draws the ${name} config at ${width} columns`, (t) => {
         const d = empty(config(), width);
@@ -67,6 +74,25 @@ describe('factory layout', () => {
       });
     }
   }
+
+  it('marks an advisory reviewer with its own line, in the wide and the narrow layout', () => {
+    for (const width of [120, 80]) {
+      const d = empty(advisory(), width);
+      const by = (id: string) => d.boxes.find((b) => b.id === id)!;
+      assert.match(boxText(by('review:tests')), /\nadvisory/);
+      assert.doesNotMatch(boxText(by('review:ux')), /advisory/);
+    }
+  });
+
+  it('shows an advisory reviewer reported failed as ✗ failed', () => {
+    const { snap, live, root } = fixtureProject();
+    roots.push(root);
+    const config = advisory();
+    config.reviewers.find((r) => r.name === 'security')!.mode = 'advisory';
+    const jobs = snap.jobs.map((j) => (j.stage === 'review' ? { ...j, review: { ...j.review, failed: ['security'] } } : j));
+    const d = layout({ config, jobs, entries: snap.entries.filter((e) => e.kind !== 'started'), width: 120, now: snap.now, runner: 'fixture', live });
+    assert.match(boxText(d.boxes.find((b) => b.id === 'review:security')!), /#15 ✗ failed/);
+  });
 
   it('follows the config: spec review, reviewers with routing, command profiles, merge policy', () => {
     const d = empty(custom(), 120);
