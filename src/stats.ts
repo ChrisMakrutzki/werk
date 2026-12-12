@@ -84,6 +84,7 @@ export function stats(entries: JournalEntry[]): Stats {
   };
 
   for (const e of entries) {
+    if (e.kind === 'waiting') continue;
     const j = job(e.issue);
     switch (e.kind) {
       case 'claimed':
