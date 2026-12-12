@@ -243,7 +243,7 @@ export interface Action {
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'carried' | 'round' | null;
+  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | null;
   runner: string;
 }
 
@@ -251,6 +251,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   gate: 'your work failed the check',
   review: 'reviewers asked for changes',
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
+  behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
   round: 'the builder changed the branch since your last review; review the current diff and write a new result file',
 };
@@ -316,6 +317,10 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   if (f.kind === 'conflict') {
     const base = await ctx.forge.diffBase();
     return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: write the result file as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
+  }
+  if (f.kind === 'behind') {
+    const base = await ctx.forge.diffBase();
+    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}`;
   }
   if (f.kind === 'carried') {
     const base = await ctx.forge.diffBase();
@@ -468,6 +473,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
+      if (!event && werkMerges(job, config) && !(await forge.containsBase(job.worktree ?? ''))) event = { type: 'behind' };
       if (!event && werkMerges(job, config)) {
         const checks = await forge.checks(job.pr.number);
         const seen = ctx.journal.last(job.issue, 'checks');
@@ -668,9 +674,10 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
         throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
       }
-      if (job.stage === 'build' && job.feedback?.kind === 'conflict' && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? ''))) {
+      const back = job.feedback?.kind === 'conflict' ? 'from a conflict' : job.feedback?.kind === 'behind' ? 'because the base moved' : null;
+      if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? ''))) {
         const base = await ctx.forge.diffBase();
-        const error = `branch is behind ${base}: the build came back from a conflict but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
+        const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
         ctx.journal.append(n, { ...entry, valid: false, error });
         throw new UsageError(error);
       }
@@ -853,7 +860,7 @@ export function waitingFor(job: Job, config: Config): string | null {
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
-      return werkMerges(job, config) ? 'the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
+      return werkMerges(job, config) ? 'the branch to contain the base and the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':

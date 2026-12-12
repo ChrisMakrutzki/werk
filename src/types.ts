@@ -94,6 +94,7 @@ export type Feedback =
   | { kind: 'gate'; log: string }
   | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] }
   | { kind: 'conflict' }
+  | { kind: 'behind' }
   /** The branch holds commits of other unfinished jobs' branches. */
   | { kind: 'carried'; jobs: { issue: number; branch: string }[] };
 

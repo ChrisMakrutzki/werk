@@ -604,7 +604,7 @@ describe('continuation brief', () => {
     assert.equal(continueBrief({ ...a, return: null }), freshBrief(a));
   });
   it('adds one sentence naming why', () => {
-    const why = { gate: 'your work failed the check', review: 'reviewers asked for changes', conflict: 'the pull request conflicts with the base branch and needs a rebase', round: 'the builder changed the branch since your last review; review the current diff and write a new result file' } as const;
+    const why = { gate: 'your work failed the check', review: 'reviewers asked for changes', conflict: 'the pull request conflicts with the base branch and needs a rebase', behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again', round: 'the builder changed the branch since your last review; review the current diff and write a new result file' } as const;
     for (const [k, w] of Object.entries(why)) assert.equal(continueBrief({ ...a, return: k as keyof typeof why }), `${freshBrief(a)} The prompt file changed since your last turn: ${w}.${tail}`);
   });
 });

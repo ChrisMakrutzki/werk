@@ -524,6 +524,72 @@ describe('waiting and limits', () => {
     }
   });
 
+  it('merge.auto: a branch behind the base goes back to build instead of merging, then merges once it contains the base', () => {
+    const state = join(root, '.werk', 'state');
+    mkdirSync(join(fixture(), 'worktrees', 'w#60'), { recursive: true });
+    write(join(state, '60.json'), {
+      issue: 60, stage: 'ready-to-merge', branch: 'fix/w-#60', worktree: join(fixture(), 'worktrees', 'w#60'),
+      intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+      pr: { number: 6000, url: 'fixture://pr/6000' }, counters: { gate_attempts: 0, review_rounds: 0 },
+      review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+    });
+    addIssue(60, 'ready_to_merge');
+    const prFile = join(fixture(), 'prs', '6000.json');
+    write(prFile, { number: 6000, branch: 'fix/w-#60', title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+    const behind = join(fixture(), 'behind', '60');
+    mkdirSync(dirname(behind), { recursive: true });
+    writeFileSync(behind, '');
+    writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
+    try {
+      const [b] = ok('next', '--only', '60');
+      assert.equal(b.stage, 'build');
+      assert.equal(b.return, 'behind');
+      assert.match(readFileSync(b.prompt_file, 'utf8'), /moved[\s\S]*rebase/);
+      assert.equal(JSON.parse(readFileSync(prFile, 'utf8')).state, 'open');
+      const log = ok('log', '60') as any[];
+      assert.ok(!log.some((e) => e.kind === 'checks'), 'checks are not consulted while behind');
+      assert.ok(!log.some((e) => e.kind === 'effect' && e.effect === 'merge'));
+      write(b.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+      const rejected = werk('report', '60');
+      assert.equal(rejected.code, 2);
+      assert.match(rejected.out.error, /behind main[\s\S]*rebase onto main/);
+      assert.doesNotMatch(rejected.out.error, /conflict\b.*does not contain/);
+      rmSync(behind);
+      ok('report', '60');
+      ok('gate', '60');
+      const actions = ok('next', '--only', '60');
+      assert.deepEqual(actions.map((a: any) => a.reviewer), ['code']);
+      write(actions[0].result_file, { verdict: 'approve', findings: [] });
+      assert.equal(ok('report', '60', '--reviewer', 'code').stage, 'ready-to-merge');
+      ok('next', '--only', '60');
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 60).stage, 'done');
+      assert.equal(JSON.parse(readFileSync(prFile, 'utf8')).state, 'merged');
+    } finally {
+      rmSync(join(root, '.werk', 'config.local.toml'));
+      ok('drop', '60');
+    }
+  });
+
+  it('merge.auto = never: no behind check, a person merges', () => {
+    const state = join(root, '.werk', 'state');
+    mkdirSync(join(fixture(), 'worktrees', 'w#61'), { recursive: true });
+    write(join(state, '61.json'), {
+      issue: 61, stage: 'ready-to-merge', branch: 'fix/w-#61', worktree: join(fixture(), 'worktrees', 'w#61'),
+      intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+      pr: { number: 6100, url: 'fixture://pr/6100' }, counters: { gate_attempts: 0, review_rounds: 0 },
+      review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+    });
+    addIssue(61, 'ready_to_merge');
+    write(join(fixture(), 'prs', '6100.json'), { number: 6100, branch: 'fix/w-#61', title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+    mkdirSync(join(fixture(), 'behind'), { recursive: true });
+    writeFileSync(join(fixture(), 'behind', '61'), '');
+    ok('next', '--only', '61');
+    const j = ok('status').find((x: any) => x.issue === 61);
+    assert.equal(j.stage, 'ready-to-merge');
+    assert.equal(j.waiting_on, 'person');
+    ok('drop', '61');
+  });
+
   it('drop --dry-run changes nothing; drop clears state', () => {
     const d = ok('drop', '9', '--dry-run');
     assert.equal(d.dry_run, true);
