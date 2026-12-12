@@ -151,11 +151,17 @@ export class GitHubForge implements Forge {
 
   async patchUnchanged(worktree: string, from: string): Promise<boolean> {
     try {
-      // Compare only the branch's own commits: `<from>...HEAD` would list the base commits the rebase pulled in as `>` pairs.
+      // Compare the branch's own added and removed lines: zero-context patches, so context the base changed does not count.
       const base = await this.base();
       const oldBase = (await git(worktree, 'merge-base', from, base)).trim();
-      const pairs = (await git(worktree, 'range-diff', '--no-color', `${oldBase}..${from}`, `${base}..HEAD`)).split('\n').filter((l) => /^\s*\S+:\s+\S+\s+[=!<>]\s/.test(l));
-      return pairs.length > 0 && pairs.every((l) => /^\s*\S+:\s+\S+\s+=\s/.test(l));
+      const patch = async (...range: string[]) =>
+        (await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--binary', ...range))
+          .split('\n')
+          .filter((l) => !l.startsWith('@@') && !l.startsWith('index '))
+          .join('\n');
+      const before = await patch(oldBase, from);
+      const after = await patch(base, 'HEAD');
+      return before !== '' && before === after;
     } catch {
       return false;
     }

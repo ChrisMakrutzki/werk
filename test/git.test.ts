@@ -1,4 +1,4 @@
-// GitHubForge's rebase and range-diff against a temp repo with a local bare origin; gh is never called.
+// GitHubForge's rebase and patch comparison against a temp repo with a local bare origin; gh is never called.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -76,10 +76,26 @@ describe('GitHubForge patchUnchanged', () => {
     assert.equal(await forge.patchUnchanged(wt, r!.from), true);
   });
 
-  it('is false after a rebase that changes the patch context', async () => {
+  it('is true after a rebase where the base changed a context line next to the branch hunk', async () => {
     const wt = scenario('context', (o) => commit(o, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\neight\n9\n10\n', 'changes the context'));
     const r = await forge.rebaseOntoBase(wt);
     assert.ok(r);
+    assert.equal(await forge.patchUnchanged(wt, r.from), true);
+  });
+
+  it('is true after a rebase where the base adds lines above the hunk', async () => {
+    const wt = scenario('shift', (o) => commit(o, 'feature.txt', '0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n', 'prepends a line'));
+    const r = await forge.rebaseOntoBase(wt);
+    assert.ok(r);
+    assert.equal(await forge.patchUnchanged(wt, r.from), true);
+  });
+
+  it('is false when the added lines differ after the rebase', async () => {
+    const wt = scenario('differs', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    const r = await forge.rebaseOntoBase(wt);
+    assert.ok(r);
+    writeFileSync(join(wt, 'feature.txt'), '1\n2\n3\n4\n5\n6\n7\n8\n9\nTEN!\n');
+    git(wt, 'commit', '-q', '--amend', '-a', '--no-edit');
     assert.equal(await forge.patchUnchanged(wt, r.from), false);
   });
 
