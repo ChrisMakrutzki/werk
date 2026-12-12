@@ -551,6 +551,9 @@ describe('waiting and limits', () => {
     const behind = join(fixture(), 'behind', '60');
     mkdirSync(dirname(behind), { recursive: true });
     writeFileSync(behind, '');
+    // The automatic rebase conflicts, so the builder gets the job.
+    mkdirSync(join(fixture(), 'rebase-conflict'), { recursive: true });
+    writeFileSync(join(fixture(), 'rebase-conflict', '60'), '');
     writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
     try {
       const [b] = ok('next', '--only', '60');
@@ -580,6 +583,93 @@ describe('waiting and limits', () => {
       rmSync(join(root, '.werk', 'config.local.toml'));
       ok('drop', '60');
     }
+  });
+
+  describe('automatic rebase when behind', () => {
+    const setup = (n: number, pr: number) => {
+      const state = join(root, '.werk', 'state');
+      const wt = join(fixture(), 'worktrees', `w#${n}`);
+      mkdirSync(wt, { recursive: true });
+      write(join(state, `${n}.json`), {
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt,
+        intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+        pr: { number: pr, url: `fixture://pr/${pr}` }, prText: { pr_title: 'T', pr_body: 'B.' }, counters: { gate_attempts: 0, review_rounds: 0 },
+        review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+      });
+      addIssue(n, 'ready_to_merge');
+      write(join(fixture(), 'prs', `${pr}.json`), { number: pr, branch: `fix/w-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+      mkdirSync(join(fixture(), 'behind'), { recursive: true });
+      writeFileSync(join(fixture(), 'behind', String(n)), '');
+      writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
+      return wt;
+    };
+    const pushes = () => (existsSync(join(fixture(), 'pushes.log')) ? readFileSync(join(fixture(), 'pushes.log'), 'utf8').split('\n').filter(Boolean) : []);
+    const started = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'started').map((e) => e.stage);
+
+    it('a clean rebase with an unchanged patch needs no agent: gate, push, merge', () => {
+      setup(62, 6200);
+      try {
+        const before = pushes().length;
+        const actions = ok('next', '--only', '62');
+        assert.equal(actions.length, 1);
+        assert.equal(actions[0].kind, 'exec');
+        assert.equal(actions[0].stage, 'gate');
+        assert.equal(actions[0].return, null);
+        assert.equal(pushes().length, before, 'nothing is pushed before the gate');
+        assert.deepEqual(ok('status').find((j: any) => j.issue === 62).stage, 'gate');
+        assert.equal(ok('gate', '62').stage, 'ready-to-merge');
+        assert.equal(pushes().length, before + 1);
+        assert.equal(pushes().at(-1), 'fix/w-#62');
+        assert.deepEqual(started(62).filter((s) => s !== 'gate'), [], 'no build or review agent started');
+        const log = ok('log', '62') as any[];
+        assert.ok(log.some((e) => e.kind === 'transition' && e.from === 'ready-to-merge' && e.to === 'gate' && e.event === 'behind'));
+        assert.ok(log.some((e) => e.kind === 'transition' && e.from === 'gate' && e.to === 'ready-to-merge' && e.event === 'gate'));
+        ok('next', '--only', '62');
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 62).stage, 'done');
+      } finally {
+        rmSync(join(root, '.werk', 'config.local.toml'));
+        ok('drop', '62');
+      }
+    });
+
+    it('a clean rebase that changed the patch goes to the code reviewer', () => {
+      setup(63, 6300);
+      mkdirSync(join(fixture(), 'range-diff-changed'), { recursive: true });
+      writeFileSync(join(fixture(), 'range-diff-changed', '63'), '');
+      try {
+        const [g] = ok('next', '--only', '63');
+        assert.equal(g.stage, 'gate');
+        assert.equal(ok('gate', '63').stage, 'review');
+        const actions = ok('next', '--only', '63');
+        assert.deepEqual(actions.map((a: any) => a.reviewer), ['code']);
+        assert.notEqual(actions[0].return, 'behind');
+        write(actions[0].result_file, { verdict: 'approve', findings: [] });
+        assert.equal(ok('report', '63', '--reviewer', 'code').stage, 'ready-to-merge');
+        assert.ok(!started(63).includes('build'));
+      } finally {
+        rmSync(join(root, '.werk', 'config.local.toml'));
+        ok('drop', '63');
+      }
+    });
+
+    it('a clean rebase followed by a failing gate goes to build with the gate log and pushes nothing', () => {
+      const wt = setup(64, 6400);
+      writeFileSync(join(wt, 'fail'), '');
+      try {
+        ok('next', '--only', '64');
+        const before = pushes().length;
+        const failed = werk('gate', '64');
+        assert.equal(failed.code, 1);
+        assert.equal(failed.out.stage, 'build');
+        assert.equal(pushes().length, before);
+        const [b] = ok('next', '--only', '64');
+        assert.equal(b.stage, 'build');
+        assert.equal(b.return, 'gate');
+      } finally {
+        rmSync(join(root, '.werk', 'config.local.toml'));
+        ok('drop', '64');
+      }
+    });
   });
 
   it('merge.auto = never: no behind check, a person merges', () => {
