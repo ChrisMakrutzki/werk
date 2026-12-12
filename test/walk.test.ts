@@ -424,10 +424,19 @@ describe('walk from ready to done', () => {
   it('log filters by issue and time; status says since when', () => {
     assert.deepEqual(ok('log', '7', '--since', '1h').length, ok('log', '7').length);
     assert.deepEqual(ok('log', '--since', '0s').length, 0);
-    assert.equal(ok('log', '7', '--since', '2000-01-01').length, ok('log', '7').length);
-    assert.equal(ok('log', '--since', '2999-01-01T00:00').length, 0);
-    assert.equal(werk('log', '--since', 'yesterday').code, 2);
-    assert.equal(werk('log', '--since', '2026-13-01').code, 2);
+    assert.equal(ok('log', '7', '--since', '2000-01-01T00:00:00Z').length, ok('log', '7').length);
+    assert.equal(ok('log', '--since', '2999-01-01T00:00:00Z').length, 0);
+    for (const bad of ['yesterday', '2026-12-12', '2026-12-12T09:30:00', '1', '']) {
+      assert.equal(werk('log', '--since', bad).code, 2, `log ${bad}`);
+      assert.equal(werk('status', '--since', bad).code, 2, `status ${bad}`);
+    }
+    assert.equal(werk('status', '--since', 'nonsense').code, 2);
+    assert.deepEqual(ok('status', '--all', '--since', '1h').map((j: any) => j.issue), [7]);
+    assert.deepEqual(ok('status', '--all', '--since', '0s'), []);
+    assert.deepEqual(ok('status', '--all', '--since', '2999-01-01T00:00:00Z'), []);
+    assert.deepEqual(ok('status', '--since', '1h'), []);
+    const lastAt = ok('log', '7').at(-1).at;
+    assert.deepEqual(ok('status', '--all', '--since', lastAt).map((j: any) => j.issue), [7]);
     const [s] = ok('status', '--all');
     assert.equal(s.since, ok('log', '7').at(-1).at);
     const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8' }).stdout;
