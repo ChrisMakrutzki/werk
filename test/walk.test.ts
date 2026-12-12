@@ -851,6 +851,8 @@ describe('advisory reviewers', () => {
     assert.deepEqual([effect.reviewer, effect.verdict, effect.findings], ['code', 'approve', 1]);
     const kept = [{ reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 4, summary: 'name it better' }];
     assert.deepEqual(ok('status')[0].findings, kept);
+    const live = spawnSync(process.execPath, [CLI, '-C', root, 'status'], { encoding: 'utf8' }).stdout;
+    assert.match(live, /^#7 \S+ \(gate \d+, review \d+, PR /m);
     const p = join(fixture(), 'prs', '1000.json');
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' });
     ok('next');
@@ -858,6 +860,9 @@ describe('advisory reviewers', () => {
     assert.equal(done.stage, 'done');
     assert.deepEqual(done.findings, kept);
     const text = spawnSync(process.execPath, [CLI, '-C', root, 'status', '--all'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /^#7 done \(PR fixture:\/\/pr\/1000\)$/m);
+    assert.doesNotMatch(text.split('\n')[0]!, /gate \d|review \d/);
+    assert.deepEqual(done.counters, { gate_attempts: 0, review_rounds: 0 });
     assert.match(text, /^#7 done .*\n  finding \[should\] src\/a\.ts:4 \(code\): name it better$/m);
   });
 });
