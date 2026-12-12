@@ -52,7 +52,7 @@ describe('log --stats', () => {
     const [one, two, three] = s.jobs;
     assert.deepEqual(
       { ...one, stage_ms: undefined },
-      { issue: 1, title: 'One', stage: 'done', stage_ms: undefined, builds: 2, gate_runs: 2, gate_failures: 1, review_rounds: 1, lead_ms: 32 * 60e3 },
+      { issue: 1, title: 'One', stage: 'done', stage_ms: undefined, builds: 2, gate_runs: 2, gate_failures: 1, review_rounds: 1, lead_ms: 32 * 60e3, tokens: 0 },
     );
     assert.deepEqual(one!.stage_ms, { intake: 2 * 60e3, spec: 3 * 60e3, build: 15 * 60e3, gate: 2 * 60e3, review: 4 * 60e3, 'ready-to-merge': 6 * 60e3 });
     assert.equal(two!.stage, 'spec');
@@ -73,5 +73,25 @@ describe('log --stats', () => {
     assert.match(text, /^ {2}#1 +done +2 +2 +1 +1 +32m00s +One$/m);
     assert.match(text, /^ {2}2026-12-12 +0 +1$/m);
     assert.match(describeStats(stats([])), /Time per stage \(finished stays\)\n {2}none yet/);
+  });
+
+  it('sums tokens per stage, per model and per job', () => {
+    const run = (min: number, issue: number, stage: string, tokens: number, extra: object = {}) =>
+      e(min, issue, { kind: 'report', stage, valid: true, usage: { tokens, output: tokens / 10, source: 'transcript', ...extra } } as JournalEvent);
+    const t = stats([
+      e(0, 1, { kind: 'started', stage: 'build', profile: 'strong', model: 'opus' }),
+      run(5, 1, 'build', 1000),
+      e(6, 1, { kind: 'started', stage: 'build', profile: 'strong', model: 'opus' }),
+      run(9, 1, 'build', 3000, { model: 'claude-opus-5-5', cost_usd: 0.5 }),
+      run(10, 2, 'review', 200, { model: 'claude-haiku-5-5' }),
+      e(11, 2, { kind: 'report', stage: 'review', valid: true }),
+    ]);
+    assert.deepEqual(t.tokens.stages, [
+      { key: 'build', runs: 2, tokens: 4000, output: 400, cost_usd: 0.5 },
+      { key: 'review', runs: 1, tokens: 200, output: 20, cost_usd: null },
+    ]);
+    assert.deepEqual(t.tokens.models.map((m) => [m.key, m.tokens]), [['claude-opus-5-5', 3000], ['opus', 1000], ['claude-haiku-5-5', 200]], 'the profile model when the usage names none');
+    assert.deepEqual(t.jobs.map((j) => j.tokens), [4000, 200]);
+    assert.match(describeStats(t), /Tokens per stage[\s\S]*build +2 +4k +2k +400 +\$0\.50/);
   });
 });

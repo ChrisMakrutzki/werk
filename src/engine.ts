@@ -2,7 +2,7 @@
 // builds actions. Every board, git and PR call goes through the ports.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
 import { firstWord, run, which } from './exec.js';
@@ -16,6 +16,7 @@ import { data, findTemplate, renderTemplate } from './prompts.js';
 import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
 import { reviewerProfile, routeReviewers } from './routing.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
+import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, statusFor } from './types.js';
 
 /** A problem with the request or the agent's result: exit 2, state unchanged. */
@@ -313,7 +314,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       );
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
-      const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree) };
+      const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree), usage_file: store.usageFile(n, 'review', name, job.worktree) };
       return {
         ...base,
         stage: job.stage,
@@ -354,7 +355,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       ...base,
       stage,
       kind: 'agent',
-      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree) }, session),
+      agent: agentSpec(profile, profileFor(config, profile), { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree), usage_file: store.usageFile(n, stage, undefined, job.worktree) }, session),
       prompt_file,
       result_file,
       session,
@@ -454,7 +455,38 @@ function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: stri
   return parseResult(stage, readFileSync(file, 'utf8'));
 }
 
-export async function report(ctx: Ctx, n: number, opts: { session?: string; reviewer?: string }): Promise<ReportOutcome> {
+/**
+ * The tokens an agent run used, for its report: what the driver says, else the usage file its command wrote
+ * (read once), else Claude Code's transcripts since the run started. None for a review round reported whole.
+ */
+function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions): Usage | undefined {
+  if (opts.tokens !== undefined) return { tokens: opts.tokens, source: 'driver' };
+  if (stage === 'review' && !opts.reviewer) return undefined;
+  const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree);
+  if (existsSync(file)) {
+    const u = parseUsageFile(readFileSync(file, 'utf8'));
+    rmSync(file, { force: true });
+    if (u) return u;
+  }
+  const started = ctx.journal
+    .read()
+    .filter((e) => e.issue === job.issue && e.kind === 'started' && e.stage === stage && e.reviewer === opts.reviewer)
+    .at(-1);
+  if (!started) return undefined;
+  const cwd = job.worktree ?? ctx.root;
+  const session = opts.session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
+  const paths = findTranscripts({ root: ctx.root, cwd, session, worktreeScan: stage === 'build' && job.worktree !== undefined });
+  return transcriptUsage(paths, Date.parse(started.at), Date.now()) ?? undefined;
+}
+
+export interface ReportOptions {
+  session?: string;
+  reviewer?: string;
+  /** The run's tokens, from a driver that knows them. */
+  tokens?: number;
+}
+
+export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     const { store } = ctx;
@@ -463,7 +495,8 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
       const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
-      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.session ? { session: opts.session } : {}) };
+      const usage = runUsage(ctx, job, job.stage, opts);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.session ? { session: opts.session } : {}), ...(usage ? { usage } : {}) };
       if (!r.ok) {
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
         throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
@@ -494,7 +527,8 @@ export async function report(ctx: Ctx, n: number, opts: { session?: string; revi
         if (r.ok) results[name] = r.value;
         else errors.push(`${name}: ${r.error}`);
       }
-      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(opts.session ? { session: opts.session } : {}) };
+      const usage = runUsage(ctx, job, job.stage, opts);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(opts.session ? { session: opts.session } : {}), ...(usage ? { usage } : {}) };
       if (errors.length) {
         ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
         throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);

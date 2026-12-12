@@ -39,6 +39,11 @@ export class StateStore {
     return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.result.json` : `${stage}.result.json`);
   }
 
+  /** Where a command agent may leave its token usage, read once with its report. */
+  usageFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.usage.json` : `${stage}.usage.json`);
+  }
+
   promptFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
     return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.prompt.md` : `${stage}.prompt.md`);
   }

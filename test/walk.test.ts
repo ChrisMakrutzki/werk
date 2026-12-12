@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../src/engine.js';
@@ -50,7 +50,8 @@ let root: string;
 const fixture = () => join(root, 'fixture');
 
 function werk(...args: string[]) {
-  const r = spawnSync(process.execPath, [CLI, '-C', root, '--json', ...args], { encoding: 'utf8' });
+  // An empty Claude Code folder: no transcript of this machine's sessions counts.
+  const r = spawnSync(process.execPath, [CLI, '-C', root, '--json', ...args], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } });
   let out: any;
   try {
     out = JSON.parse(r.stdout);
@@ -149,7 +150,13 @@ describe('walk from ready to done', () => {
     assert.match(prompt, /branch `feature\/dark-mode-#7`/);
     assert.doesNotMatch(prompt, /This is a return/);
     write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    // What `claude -p --output-format json > {usage_file}` leaves.
+    const usageFile = join(dirname(a.result_file), 'build.usage.json');
+    write(usageFile, { type: 'result', total_cost_usd: 0.42, usage: { input_tokens: 10, output_tokens: 200, cache_read_input_tokens: 5000, cache_creation_input_tokens: 790 } });
     assert.equal(ok('report', '7', '--session', 'sess-1').stage, 'gate');
+    const report = (ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1);
+    assert.deepEqual(report.usage, { tokens: 6000, input: 10, output: 200, cache_read: 5000, cache_write: 790, cost_usd: 0.42, source: 'file' });
+    assert.equal(existsSync(usageFile), false, 'read once');
   });
 
   it('a failing gate returns to build with the log, and the session continues', () => {
@@ -209,7 +216,8 @@ describe('walk from ready to done', () => {
     assert.equal(actions[0].reviewer, 'code');
     assert.equal(actions[0].session, 'rev-code');
     write(actions[0].result_file, { verdict: 'approve', findings: [] });
-    assert.equal(ok('report', '7').stage, 'ready-to-merge');
+    assert.equal(ok('report', '7', '--reviewer', 'code', '--tokens', '1234').stage, 'ready-to-merge');
+    assert.deepEqual((ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1).usage, { tokens: 1234, source: 'driver' });
     assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '1000.json'), 'utf8')).draft, false);
     assert.equal(issue(7).status, 'ready_to_merge');
     assert.deepEqual(ok('next'), []);
@@ -302,7 +310,7 @@ describe('walk from ready to done', () => {
       ...gatePass,
       'effect update-pr #1000',
       'gate > review on gate [code]',
-      'report review valid',
+      'report review/code valid',
       'effect pr-ready #1000',
       'review > ready-to-merge on review',
       'ready-to-merge > build on conflict',
@@ -341,6 +349,8 @@ describe('walk from ready to done', () => {
       { intake: 1, spec: 1, build: 4, gate: 4, review: 3, 'ready-to-merge': 2 },
     );
     assert.equal(s.merges.reduce((n: number, m: any) => n + m.by_person, 0), 1, 'a person merged it');
+    assert.equal(j.tokens, 6000 + 1234);
+    assert.deepEqual(s.tokens.stages.map((t: any) => [t.key, t.runs, t.tokens]), [['build', 1, 6000], ['review', 1, 1234]]);
   });
 
   it('log filters by issue and time; status says since when', () => {
@@ -469,6 +479,7 @@ describe('waiting and limits', () => {
 
   it('usage errors exit 2', () => {
     assert.equal(werk('report').code, 2);
+    assert.equal(werk('report', '8', '--tokens', 'lots').code, 2);
     assert.equal(werk('frobnicate').code, 2);
     assert.equal(werk('resume', '8').code, 2);
   });

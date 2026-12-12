@@ -7,13 +7,14 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Effect } from './machine.js';
 import type { Stage } from './types.js';
+import { formatTokens, type Usage } from './usage.js';
 
 export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string }
   | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; profile?: string; model?: string; command?: string }
-  | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; error?: string; waiting_for?: string[] }
+  | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'dropped' };
@@ -81,7 +82,7 @@ export function describe(e: JournalEntry): string {
       what = `started ${who(e.stage, e.reviewer)}: ${[e.profile ? `profile ${e.profile}` : null, e.model ? `model ${e.model}` : `command ${e.command}`, e.session ? `session ${e.session}` : null].filter(Boolean).join(', ')}`;
       break;
     case 'report':
-      what = `report ${who(e.stage, e.reviewer)}: ${e.valid ? 'valid' : `invalid: ${e.error}`}${e.waiting_for?.length ? `; waiting for ${e.waiting_for.join(', ')}` : ''}`;
+      what = `report ${who(e.stage, e.reviewer)}: ${e.valid ? 'valid' : `invalid: ${e.error}`}${e.waiting_for?.length ? `; waiting for ${e.waiting_for.join(', ')}` : ''}${e.usage ? `; ${formatTokens(e.usage.tokens)} tokens${e.usage.cost_usd !== undefined ? ` ($${e.usage.cost_usd.toFixed(2)})` : ''}` : ''}`;
       break;
     case 'gate':
       what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;

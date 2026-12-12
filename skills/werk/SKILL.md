@@ -35,7 +35,7 @@ Right after starting or continuing an agent action, run `werk started <issue>`, 
 ## Handling a finished action
 
 - **`exec`**: nothing to report; the command applied its own transition. Exit 1 with `"pass": false` is a failed gate, and the job is already back in `build`. Any output with an `error` field: tell the user.
-- **`agent`**: run `werk report <issue> --json`, adding `--reviewer <name>` for a review action, and `--session <handle>` when your harness can continue this agent later (the handle is whatever your harness continues it by).
+- **`agent`**: run `werk report <issue> --json`, adding `--reviewer <name>` for a review action, `--session <handle>` when your harness can continue this agent later (the handle is whatever your harness continues it by), and `--tokens <n>` when your harness told you the tokens the agent used (werk reads Claude Code's own transcripts, so a Claude Code driver can leave it out).
   - Exit 0: the job moved on, or for a review, waits for the other reviewers (`waiting_for`).
   - Exit 2: the result file is invalid, and the message says why. Send that message to the same agent once: "werk rejected your result: <message>. Fix the result file, then stop." Report again when it finishes. A second rejection goes to the user, and that action leaves the running set without a retry.
   - Exit 1: a step failed (GitHub, git); tell the user the message.
