@@ -67,6 +67,8 @@ flags = ["slow"]
 
 let root: string;
 const fixture = () => join(root, 'fixture');
+let specFetches = 0;
+const fetches = () => (existsSync(join(fixture(), 'fetches.log')) ? readFileSync(join(fixture(), 'fetches.log'), 'utf8').split('\n').length - 1 : 0);
 
 function werk(...args: string[]) {
   // An empty Claude Code folder: no transcript of this machine's sessions counts.
@@ -125,6 +127,9 @@ describe('walk from ready to done', () => {
     assert.match(prompt, /`a11y`: changes keyboard or screen-reader access/);
     assert.match(prompt, /`security`: it touches auth, secrets or untrusted input/);
     assert.doesNotMatch(prompt, /`ui`/);
+    assert.match(prompt, /may lag `main`/);
+    assert.match(prompt, /git show main:<path>/);
+    assert.equal(readFileSync(join(fixture(), 'fetches.log'), 'utf8'), 'main\n');
   });
 
   it('rejects an invalid result with exit 2 and leaves state unchanged', () => {
@@ -151,11 +156,17 @@ describe('walk from ready to done', () => {
   });
 
   it('spec → build, spec posted, worktree created', () => {
+    const before = fetches();
     const [a] = ok('next');
     assert.equal(a.stage, 'spec');
     assert.equal(a.return, null);
+    const prompt = readFileSync(a.prompt_file, 'utf8');
+    assert.match(prompt, /may lag `main`/);
+    assert.match(prompt, /git show main:<path>/);
+    assert.equal(fetches(), before + 1);
     write(a.result_file, { spec_markdown: '# Dark mode\n\nAdd a toggle.' });
     assert.equal(ok('report', '7').stage, 'build');
+    specFetches = fetches();
     assert.equal(issue(7).comments.at(-1).body, '# Dark mode\n\nAdd a toggle.');
     assert.ok(existsSync(join(root, '.werk', 'state', '7', 'spec.md')));
   });
@@ -163,6 +174,7 @@ describe('walk from ready to done', () => {
   it('build runs in the worktree on a command profile', () => {
     const [a] = ok('next');
     assert.equal(a.stage, 'build');
+    assert.equal(fetches(), specFetches, 'a build-only next does not fetch');
     assert.equal(a.worktree, join(fixture(), 'worktrees', 'feature-dark-mode-#7'));
     assert.equal(a.cwd, a.worktree);
     assert.equal(a.return, null);

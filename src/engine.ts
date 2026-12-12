@@ -409,6 +409,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     schema: JSON.stringify(resultJsonSchema(stage), null, 2),
   };
   vars.gate = config.gate.command;
+  if (stage !== 'build') vars.base = await ctx.forge.diffBase();
   if (stage === 'intake') vars.flags = intakeFlagsLine(config);
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
@@ -526,7 +527,9 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   }
 
   const actions: Action[] = [];
-  for (const job of store.all().filter((j) => mine(j.issue))) actions.push(...(await actionsFor(ctx, job)));
+  const jobs = store.all().filter((j) => mine(j.issue));
+  if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await forge.fetchBase();
+  for (const job of jobs) actions.push(...(await actionsFor(ctx, job)));
   return actions;
 }
 
