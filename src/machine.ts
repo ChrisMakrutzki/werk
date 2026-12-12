@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[] }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -152,7 +152,18 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'gate':
-      if (event.pass) {
+      if (event.pass && event.carried?.length) {
+        // The check passed, but the branch holds other unfinished jobs' commits: no push, back to build.
+        job.counters.gate_attempts += 1;
+        job.feedback = { kind: 'carried', jobs: event.carried };
+        if (job.counters.gate_attempts >= config.limits.gate_attempts) {
+          const names = event.carried.map((c) => `#${c.issue} (${c.branch})`).join(', ');
+          const ids = event.carried.map((c) => `#${c.issue}`).join(', ');
+          needsHuman(job, 'gate', `branch carries commits of ${names}; rebase onto the base branch without them, or wait until ${ids} is done`);
+        } else {
+          enterBuild(job, effects);
+        }
+      } else if (event.pass) {
         // After resolving a conflict, the code reviewer checks the resolution.
         const afterConflict = job.feedback?.kind === 'conflict';
         job.counters.gate_attempts = 0;

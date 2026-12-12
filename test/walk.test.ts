@@ -829,3 +829,80 @@ describe('dependencies', () => {
     assert.ok((await new FixtureSource(fixture()).ready()).some((i) => i.number === 80));
   });
 });
+
+describe('carried commits', () => {
+  let outer: string;
+  const carriedFile = (n: number) => join(fixture(), 'carried', `${n}.txt`);
+  const pushes = () => (existsSync(join(fixture(), 'pushes.log')) ? readFileSync(join(fixture(), 'pushes.log'), 'utf8') : '');
+  const stage = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).stage;
+
+  /** Takes an issue to build, returning its build action. */
+  function toBuild(n: number, slug: string) {
+    addIssue(n, 'ready');
+    const [intake] = ok('next', '--only', String(n));
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug, risk: 'low', flags: [] });
+    ok('report', String(n));
+    const [spec] = ok('next', '--only', String(n));
+    write(spec.result_file, { spec_markdown: '# Spec' });
+    ok('report', String(n));
+    const [build] = ok('next', '--only', String(n));
+    return build;
+  }
+  function built(a: any) {
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    ok('report', String(a.issue));
+  }
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-carried-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'carried'));
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('the build prompt names the base branch', () => {
+    const a = toBuild(80, 'first');
+    assert.match(readFileSync(a.prompt_file, 'utf8'), /starts from `main` and stays based on it only/);
+  });
+
+  it('a passing gate that carries an unfinished job goes back to build, with no push and no PR', () => {
+    const b = toBuild(81, 'second');
+    built(b);
+    const first = JSON.parse(readFileSync(join(root, '.werk', 'state', '80.json'), 'utf8'));
+    writeFileSync(carriedFile(81), `${first.branch}\n`);
+    const g = werk('gate', '81');
+    assert.equal(g.code, 1);
+    assert.equal(g.out.pass, false);
+    assert.deepEqual(g.out.carried, [{ issue: 80, branch: first.branch }]);
+    assert.equal(g.out.stage, 'build');
+    assert.equal(pushes().includes('second'), false);
+    assert.equal(existsSync(join(fixture(), 'prs')), false);
+    assert.equal(ok('status').find((j: any) => j.issue === 81).counters.gate_attempts, 1);
+    assert.deepEqual((ok('log', '81') as any[]).filter((e) => e.kind === 'gate').at(-1).carried, [80]);
+    const [a] = ok('next', '--only', '81');
+    const prompt = readFileSync(a.prompt_file, 'utf8');
+    assert.match(prompt, /#80/);
+    assert.ok(prompt.includes(first.branch));
+    assert.match(prompt, /rebase/);
+    rmSync(carriedFile(81));
+    built(a);
+    assert.equal(ok('gate', '81').stage, 'review');
+    assert.ok(existsSync(join(fixture(), 'prs', '1000.json')));
+  });
+
+  it('a job that is done is not counted', () => {
+    const p = join(root, '.werk', 'state', '80.json');
+    const state = JSON.parse(readFileSync(p, 'utf8'));
+    write(p, { ...state, stage: 'done' });
+    const c = toBuild(82, 'third');
+    built(c);
+    writeFileSync(carriedFile(82), `${state.branch}\n`);
+    assert.equal(ok('gate', '82').stage, 'review');
+  });
+});
