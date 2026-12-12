@@ -86,6 +86,8 @@ export interface Issue {
   comments: Comment[];
   /** Board status mapped back to a werk status; null when the option maps to none. */
   status: Status | null;
+  /** False once the issue is closed (completed or not planned). */
+  open: boolean;
 }
 
 export type Feedback =

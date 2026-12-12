@@ -755,3 +755,77 @@ describe('check reviewers', () => {
     assert.match(comments[0]!, /lint found 3 problems/);
   });
 });
+
+describe('dependencies', () => {
+  let outer: string;
+  const body = (n: number, text: string) => write(join(fixture(), 'issues', `${n}.json`), { ...issue(n), body: text });
+  const waiting = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'waiting');
+  const logText = (n: number) => spawnSync(process.execPath, [CLI, '-C', root, 'log', String(n)], { encoding: 'utf8' }).stdout;
+
+  before(() => {
+    // Its own project, so the slots the earlier walks hold do not count.
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-deps-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('holds an issue back while its dependency is open, without a job, a slot or a second log line', () => {
+    addIssue(51, 'in_progress');
+    addIssue(50, 'ready');
+    body(50, 'Depends on #51');
+    assert.deepEqual(ok('next', '--only', '50'), []);
+    assert.deepEqual(ok('status'), []);
+    assert.equal(issue(50).status, 'ready');
+    assert.deepEqual(issue(50).comments, []);
+    assert.deepEqual(waiting(50).map((e) => e.on), [[51]]);
+    assert.match(logText(50), /#50 {2}waiting on #51\n$/);
+    assert.deepEqual(ok('next', '--only', '50'), []);
+    assert.equal(waiting(50).length, 1);
+  });
+
+  it('claims it once the dependency is closed', () => {
+    write(join(fixture(), 'issues', '51.json'), { ...issue(51), open: false });
+    const [a] = ok('next', '--only', '50');
+    assert.deepEqual([a.issue, a.stage], [50, 'intake']);
+    assert.ok((ok('log', '50') as any[]).some((e) => e.kind === 'claimed'));
+  });
+
+  it('does not let a blocked issue use up a free slot', () => {
+    addIssue(60, 'in_progress');
+    addIssue(61, 'ready');
+    body(61, 'Depends on #60');
+    addIssue(62, 'ready');
+    // #50 holds one of the two slots; #61 comes first in board order but is blocked.
+    const actions = ok('next');
+    assert.deepEqual(actions.map((a: any) => a.issue).sort(), [50, 62]);
+    assert.equal(issue(61).status, 'ready');
+  });
+
+  it('holds an issue back on a dependency it cannot fetch, records the error and still claims others', () => {
+    ok('drop', '62');
+    addIssue(70, 'ready');
+    body(70, 'depends on #999 and #51');
+    addIssue(71, 'ready');
+    const actions = ok('next');
+    assert.deepEqual(actions.map((a: any) => a.issue), [50, 71]);
+    const [w] = waiting(70);
+    assert.deepEqual(w.on, [999]);
+    assert.match(w.error, /#999/);
+    assert.match(logText(70), /waiting on #999: .*#999/);
+  });
+
+  it('FixtureSource.ready() drops closed issues', async () => {
+    addIssue(80, 'ready');
+    addIssue(81, 'ready');
+    write(join(fixture(), 'issues', '81.json'), { ...issue(81), open: false });
+    const { FixtureSource } = await import('../src/fixture.js');
+    assert.ok(!(await new FixtureSource(fixture()).ready()).some((i) => i.number === 81));
+    assert.ok((await new FixtureSource(fixture()).ready()).some((i) => i.number === 80));
+  });
+});

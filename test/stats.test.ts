@@ -94,4 +94,9 @@ describe('log --stats', () => {
     assert.deepEqual(t.jobs.map((j) => j.tokens), [4000, 200]);
     assert.match(describeStats(t), /Tokens per stage[\s\S]*build +2 +4k +2k +400 +\$0\.50/);
   });
+
+  it('shows no job for an issue that was only ever held back', () => {
+    const t = stats([e(0, 5, { kind: 'waiting', on: [4] }), e(1, 5, { kind: 'waiting', on: [4], error: 'x' })]);
+    assert.deepEqual(t.jobs, []);
+  });
 });
