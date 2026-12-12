@@ -657,6 +657,12 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
         throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
       }
+      if (job.stage === 'build' && job.feedback?.kind === 'conflict' && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? ''))) {
+        const base = await ctx.forge.diffBase();
+        const error = `branch is behind ${base}: the build came back from a conflict but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
+        ctx.journal.append(n, { ...entry, valid: false, error });
+        throw new UsageError(error);
+      }
       ctx.journal.append(n, { ...entry, valid: true });
       if (session) job.sessions[job.stage] = session;
       const { session: _session, ...result } = r.value;

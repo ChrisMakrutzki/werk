@@ -53,6 +53,8 @@ export interface Forge {
   log(worktree: string): Promise<string>;
   /** The subset of `branches` sharing a commit with `<default>..HEAD` of the worktree; a branch without a local ref is left out. */
   carriedBranches(worktree: string, branches: string[]): Promise<string[]>;
+  /** Fetches the base from origin, then true when the branch in `worktree` contains `origin/<default>`. Git failing throws. */
+  containsBase(worktree: string): Promise<boolean>;
   /** What branches are compared against, e.g. `origin/main`. */
   diffBase(): Promise<string>;
 }

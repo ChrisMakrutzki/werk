@@ -155,6 +155,10 @@ export class FixtureForge implements Forge {
     const listed = p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
     return branches.filter((b) => listed.includes(b));
   }
+  async containsBase(worktree: string): Promise<boolean> {
+    const m = /#(\d+)$/.exec(worktree);
+    return !(m && existsSync(join(this.dir, 'behind', m[1]!)));
+  }
   async log(): Promise<string> {
     return '';
   }

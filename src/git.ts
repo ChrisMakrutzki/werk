@@ -122,6 +122,18 @@ export class GitHubForge implements Forge {
     return carried;
   }
 
+  async containsBase(worktree: string): Promise<boolean> {
+    const branch = await this.defaultBranch();
+    await git(worktree, 'fetch', '--quiet', 'origin', branch);
+    try {
+      await git(worktree, 'merge-base', '--is-ancestor', `origin/${branch}`, 'HEAD');
+      return true;
+    } catch (e) {
+      if ((e as ExecError).code === 1) return false;
+      throw e;
+    }
+  }
+
   async diffBase(): Promise<string> {
     return this.base();
   }
