@@ -50,5 +50,5 @@ export function reviewerFlags(config: Config): ReviewerFlag[] {
 export function intakeFlagsLine(config: Config): string {
   const flags = reviewerFlags(config);
   if (!flags.length) return '  - `flags`: always empty; no reviewer is routed by flags.';
-  return ['  - `flags`: each of these that applies; empty when none.', ...flags.map((f) => `    - \`${f.name}\`${f.when === undefined ? '' : `: ${f.when}.`}`)].join('\n');
+  return ['  - `flags`: each of these that applies; empty when none.', ...flags.map((f) => `    - \`${f.name}\`${f.when === undefined ? '' : `: ${f.when.replace(/\.$/, '')}.`}`)].join('\n');
 }
