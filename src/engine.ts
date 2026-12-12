@@ -243,7 +243,7 @@ export interface Action {
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | null;
+  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | null;
   runner: string;
 }
 
@@ -253,6 +253,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
   behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
+  rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
   round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
 
@@ -391,7 +392,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
         prompt_file,
         result_file,
         session,
-        return: job.review.verdicts[name] !== undefined ? 'round' : null,
+        return: job.review.verdicts[name] !== undefined ? (job.review.rebased ? 'rebased' : 'round') : null,
       };
     });
   }
