@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
-import { boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi, PULSE_MS, route } from '../src/views/factory.js';
+import { boxLines, boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi, PULSE_MS, route } from '../src/views/factory.js';
 import { emptyLive, MOUSE } from '../src/views/model.js';
 import type { MultiUi } from '../src/views/tabs.js';
 import { NEON } from '../src/views/theme.js';
@@ -121,6 +121,38 @@ describe('factory spinner', () => {
     assert.match(at(), /#15 2m ● running/);
     assert.match(at(0), /#15 2m ⠋ running/);
     assert.match(at(12), /#15 2m ⠹ running/);
+  });
+});
+
+describe('reviewer triggers', () => {
+  const triggers = () =>
+    parseConfig({
+      agents: { fast: { model: 'haiku' } },
+      source: { kind: 'fixture', dir: 'fixture' },
+      gate: { command: 'npm test' },
+      stages: { intake: { agent: 'fast' }, spec: { agent: 'fast' }, build: { agent: 'fast' } },
+      reviewers: [
+        { name: 'code', agent: 'fast' },
+        { name: 'perf', agent: 'fast', risk: 'high', labels: ['perf'], min_diff_lines: 200 },
+        { name: 'all', agent: 'fast', always: true },
+        { name: 'none', agent: 'fast' },
+      ],
+    });
+  it('shows the triggers in order in the box', () => {
+    const d = empty(triggers(), 120);
+    const by = (id: string) => d.boxes.find((b) => b.id === id)!;
+    assert.match(boxText(by('review:perf')), /risk high · labels perf · diff ≥ 200 lines/);
+    assert.match(boxText(by('review:all')), /always/);
+    assert.match(boxText(by('review:none')), /never \(no triggers\)/);
+  });
+  it('lists them in the box dialog', () => {
+    const { snap, root } = fixtureProject();
+    roots.push(root);
+    const d = empty(triggers(), 120);
+    const s = { ...snap, config: triggers() } as typeof snap;
+    assert.ok(boxLines(s, d, 'review:perf').includes('runs on risk high, on labels perf, on diffs of 200+ lines'));
+    assert.ok(boxLines(s, d, 'review:all').includes('runs always'));
+    assert.ok(boxLines(s, d, 'review:none').includes('runs never'));
   });
 });
 

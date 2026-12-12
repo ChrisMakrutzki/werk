@@ -188,7 +188,10 @@ export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   }
   if (next.stage !== job.stage) ctx.store.clearResults(next.issue, next.stage, next.worktree);
   if (next.stage === 'review' && next.review.pending === null) {
-    next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!));
+    const needs = (f: (r: (typeof ctx.config.reviewers)[number]) => boolean) => ctx.config.reviewers.some(f);
+    const labels = needs((r) => r.labels.length > 0) ? (await ctx.source.get(next.issue)).labels : [];
+    const lines = needs((r) => r.min_diff_lines !== undefined) ? await ctx.forge.changedLines(next.worktree!) : 0;
+    next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!), { labels, lines });
   }
   next.updated = new Date().toISOString();
   ctx.store.save(next);

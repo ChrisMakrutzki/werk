@@ -86,6 +86,16 @@ export class GitHubForge implements Forge {
     return out.split('\n').filter(Boolean);
   }
 
+  async changedLines(worktree: string): Promise<number> {
+    const out = await git(worktree, 'diff', '--numstat', `${await this.base()}...HEAD`);
+    let total = 0;
+    for (const line of out.split('\n').filter(Boolean)) {
+      const [added, deleted] = line.split('\t');
+      total += (Number(added) || 0) + (Number(deleted) || 0);
+    }
+    return total;
+  }
+
   async log(worktree: string): Promise<string> {
     return (await git(worktree, 'log', '--oneline', `${await this.base()}..HEAD`)).trim();
   }
