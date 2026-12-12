@@ -8,11 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
-import { drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi } from '../src/views/factory.js';
+import { boxOf, drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi, PULSE_MS, route } from '../src/views/factory.js';
 import { emptyLive, MOUSE } from '../src/views/model.js';
 import type { MultiUi } from '../src/views/tabs.js';
 import { NEON } from '../src/views/theme.js';
-import { type Box, type Diagram, layout, rasterize, toText } from '../src/views/factory-layout.js';
+import { type Box, type Diagram, layout, rasterize, textMeter, toText } from '../src/views/factory-layout.js';
 import { fixtureProject, NOW } from './views-fixture.js';
 
 snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, `file://${file}`)));
@@ -98,7 +98,8 @@ describe('factory layout', () => {
     assert.equal(by('review:security').lit, true);
     assert.equal(by('review:ux').lit, false, 'not in this round');
     assert.match(boxText(by('merge')), /#16/);
-    assert.match(boxText(by('needs-human')), /#18 gate failed 3 times/);
+    assert.match(boxText(by('needs-you')), /#17 answer, card to ready/);
+    assert.match(boxText(by('needs-you')), /#18 werk resume 18 · gate failed 3 times/);
     assert.match(boxText(by('done')), /done 1/);
     assert.match(text(d), /builders \[1\/2\]  reviewers \[1\]  gate \[0\]  waiting on checks \[1\]   needs you \[1\]/);
     assert.match(boxText(by('log')), /report review \(code\): valid; waiting for security/);
@@ -168,7 +169,7 @@ describe('factory across projects', () => {
     const screen = () => app.screen().join('\n');
     assert.match(app.screen()[0]!, /1 pal 0.*2 werk-sandbox 9 · needs you/);
     assert.match(app.screen()[1]!, /driver \/werk/, 'the view starts under the tab bar');
-    assert.match(app.screen().at(-1)!, /\[ \] project · q quit · ↑↓ scroll \(1–28 of \d+\)/);
+    assert.match(app.screen().at(-1)!, /\[ \] project · click job or box · q quit · ↑↓ scroll \(1–28 of \d+\)/);
     assert.doesNotMatch(screen(), /#13/);
     app.press(']');
     app.settle();
@@ -194,5 +195,106 @@ describe('factory across projects', () => {
     assert.equal(tabs[0]!.ui.top, 0, 'each tab keeps its own scroll');
     app.press('q');
     assert.equal(quit, 1);
+  });
+});
+
+describe('factory motion and detail', () => {
+  function view(rows = 34) {
+    const { snap, live, root } = fixtureProject();
+    roots.push(root);
+    const tabs: FactoryTab[] = [{ project: { snap, live, runner: 'fixture', stop: () => {} }, ui: { top: 0 } }];
+    const multi: MultiUi = { current: 0 };
+    let area = 0;
+    const app = createTestApp({ columns: 120, rows, theme: NEON, mouse: MOUSE, view: (f) => (area = drawFactories(f, tabs, multi)), keys: (k) => factoriesKeys(k, tabs, multi, area, () => {}) });
+    app.settle();
+    const redraw = () => {
+      app.press('home');
+      app.settle();
+    };
+    const at = (label: string) => app.find(label)!;
+    return { app, snap, ui: tabs[0]!.ui, tab: tabs[0]!, redraw, at, screen: () => app.screen().join('\n') };
+  }
+
+  it('links the flow box to box, through the reviewers', () => {
+    const { tab } = view();
+    const d = tab.diagram!;
+    const pairs = d.links.map((l) => `${l.from}>${l.to}`);
+    assert.ok(['board>intake', 'spec>build', 'gate>review:ux', 'review:ux>merge', 'merge>done'].every((p) => pairs.includes(p)), pairs.join(' '));
+    assert.equal(boxOf(d, 'ready-to-merge'), 'merge');
+    assert.equal(boxOf(d, 'review', tab.project.snap.jobs.find((j) => j.issue === 15)), 'review:code', 'with its first pending reviewer');
+    const cells = route(d, 'gate', 'merge')!;
+    const gate = d.boxes.find((b) => b.id === 'gate')!;
+    assert.deepEqual(cells[0], [gate.x + gate.w, gate.y + 1], 'leaves at the gate box');
+    assert.equal(route(d, 'merge', 'build'), null, 'the flow does not lead back');
+  });
+
+  it('moves a job that changes stage along the connectors, then stops', () => {
+    const v = view();
+    v.snap.jobs.find((j) => j.issue === 14)!.stage = 'review';
+    v.redraw();
+    v.app.advance(600);
+    // The dot's trail: • behind ● (a running agent shows a ● of its own).
+    assert.match(v.screen(), /•/, 'on its way');
+    v.app.advance(1000);
+    assert.doesNotMatch(v.screen(), /•/, 'arrived');
+    assert.equal(v.ui.moves!.length, 0);
+  });
+
+  it('pulses a box with an agent at work, not one that waits on you', () => {
+    const v = view();
+    const cornerFg = (title: string) => {
+      const t = v.at(`─ ${title} `);
+      return v.app.cell(t.x - 1, t.y).fg;
+    };
+    const before = [cornerFg('review security'), cornerFg('build')];
+    v.app.advance(PULSE_MS);
+    v.redraw();
+    assert.notEqual(cornerFg('review security'), before[0], 'the running reviewer swaps tone');
+    assert.equal(cornerFg('build'), before[1], 'the builder that needs you stays');
+  });
+
+  it('a click opens a box or a job; t traces the job, esc clears it', () => {
+    const v = view();
+    const gate = v.at('checks.sh');
+    v.app.click(gate.x + 2, gate.y);
+    v.app.settle();
+    assert.match(v.screen(), /command \.\/checks\.sh/);
+    assert.match(v.screen(), /#14 Issue 14 in gate/);
+    v.app.press('escape');
+    v.app.settle();
+    assert.equal(v.ui.box, null);
+    const job = v.at('#13 ◆');
+    v.app.click(job.x + 1, job.y);
+    v.app.settle();
+    assert.equal(v.ui.detail, 13);
+    assert.match(v.screen(), /── spec ──/);
+    v.app.press('t');
+    v.app.settle();
+    assert.equal(v.ui.trace, 13);
+    assert.match(v.app.screen().at(-1)!, /#13 {2}build 1h25m.*esc clear trace/);
+    assert.match(v.screen(), /─ 1h25m ─╯/, 'its time on the box');
+    v.app.press('escape');
+    v.app.settle();
+    assert.equal(v.ui.trace, null);
+  });
+
+  it('shows the gate runs and a builder against its usual time', () => {
+    const { snap, live, root } = fixtureProject();
+    roots.push(root);
+    live.pal.delete(13);
+    const gate = (min: number, pass: boolean) => ({ at: new Date(NOW - min * 60e3).toISOString(), issue: 14, kind: 'gate' as const, pass, duration_ms: 1, log: 'g' });
+    const d = layout({ config: snap.config, jobs: snap.jobs, entries: [...snap.entries, gate(30, false), gate(20, true)], width: 120, now: NOW, runner: 'fixture', live });
+    const text = toText(rasterize(d));
+    assert.match(text, /│ ✗✓ 1\/2 passed +│/);
+    assert.match(text, /#13 ● 12m ███▎░░/, '12m against a usual 11m');
+    assert.equal(textMeter(0.5, 4), '██░░');
+    assert.equal(textMeter(2, 3), '███');
+  });
+
+  it('puts the tiles on top from 40 rows', () => {
+    assert.doesNotMatch(view(34).screen(), /In progress jobs/);
+    const tall = view(46);
+    assert.match(tall.app.screen()[1]!, /In progress jobs/);
+    assert.match(tall.app.screen()[7]!, /╭─ driver/);
   });
 });
