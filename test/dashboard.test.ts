@@ -4,7 +4,7 @@ process.env.TZ = 'UTC';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { after, describe, it, snapshot } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTestApp } from 'tui';
 import type { JournalEntry } from '../src/journal.js';
 import { type DashActions, dashboardKeys, drawDashboard, drawProjects, FLASH_MS, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
@@ -13,7 +13,7 @@ import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
 
 // Snapshots live beside the TypeScript sources, not in dist.
-snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, `file://${file}`)));
+snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
 
 const roots: string[] = [];
 after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
