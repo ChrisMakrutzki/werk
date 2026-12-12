@@ -14,19 +14,23 @@ export function durationMs(s: string): number | null {
   return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'] : null;
 }
 
-const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
+const ISO_TIME = /^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)?)?$/;
 
-/** Cutoff (epoch ms) for `--since`: a duration back from `now`, or an ISO date-time with an explicit offset; null for anything else. */
+/**
+ * Cutoff (epoch ms) for `--since`: a duration back from `now`, a date (local midnight), or a date-time with `T` or a space
+ * (the format `werk log` prints), local time unless it has `Z` or an offset; null for anything else.
+ */
 export function sinceMs(s: string, now = Date.now()): number | null {
   const d = durationMs(s);
   if (d !== null) return now - d;
   if (!ISO_TIME.test(s)) return null;
-  const t = Date.parse(s);
+  const iso = s.replace(' ', 'T');
+  const t = Date.parse(iso.includes('T') ? iso : `${iso}T00:00`);
   return Number.isNaN(t) ? null : t;
 }
 
 /** The usage error for a bad `--since` value, shared by `log` and `status`. */
-export const SINCE_HELP = '--since needs a duration like "90s", "20m" or "1h", or a time like "2026-12-12T09:30:00Z"';
+export const SINCE_HELP = '--since needs a duration like "90s", "20m" or "1h", or a date or time like "2026-12-12", "2026-12-12 21:04" or "2026-12-12T09:30:00Z" (local time unless it has Z or an offset)';
 
 const Duration = z
   .string()
