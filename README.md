@@ -3,7 +3,7 @@
 werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and, unless a project lets werk merge, what leaves it.
 
 ```
-driver (an agent session running the werk skill)
+driver (the werk skill in an agent session, or werk run)
    │  werk next --json        → actions: one stage of one job, ready to run
    │  runs each agent action; the agent writes a result file
    │  werk report <issue>     → the CLI validates the result and transitions
@@ -57,17 +57,81 @@ They are then `/werk` and `/werk-setup`.
 
 Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills, reviewers suggested from the repo), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
 
+## Drivers
+
+Two drivers run the same loop: ask `werk next`, start each action, report each result. Both work against the same state, so a project can switch between them, and a job one started is picked up where it stands by the other.
+
+**`/werk`** is the `werk` skill in an agent session (Claude Code today). It runs `model` profiles as the session's own subagents, `command` profiles as shell commands, and pal builders in their spaces. A person is at hand, so a second rejected result, an error or a blocked job is shown to them in the session. Use it when you are at the keyboard or want to watch and steer.
+
+**`werk run`** is werk's own code (`src/run.ts`), with no session. It runs `command` profiles, and `model` profiles only through `[run] model_command` (otherwise it exits 2, naming the profile and the key; see [`[run]`](#run-model-profiles-under-werk-run) under Agent profiles). With a pal runner, a `build` on a `model` profile runs as an agent in the job's own space instead, like `/werk` does (`skills/werk/PAL.md`; `model_command` plays no part): `werk run` finds the job's builder by its label, else starts one with `[run] pal_agent` and the profile's model, waits for its turn, and continues the same agent for the job's next build. A rejected result goes to that agent as a message, and a builder stopped on a prompt is journaled as `needs-you` and waited for until answered; the agent stays in its space when `werk run` is interrupted, and the next run finds and awaits it. Elsewhere it reruns an agent once when its result is rejected; a second rejection leaves the action for a person (journaled as `abandoned`). Use it unattended: cron, a server, CI, a machine without an agent session. Agents that run unattended need a permission mode that lets them run shell commands (see the `bypassPermissions` note under `[run]`), so they belong in a sandbox, container or CI runner.
+
+Each child's output goes to `<stage>.run.log` in the job's state folder; progress lines go to stderr, the summary to stdout.
+
+### When `werk run` exits
+
+- Without `--once` it loops until `werk next` returns nothing, nothing it started still runs, and no job of its own waits on CI checks. While one does (`waiting_on = "checks"`), it asks `next` again every five minutes, since `next` is what merges. Jobs waiting on a person (spec approval, a merge, `needs-human`, `needs-info`) do not keep it running. It then prints one line per job it touched and exits.
+- With `--once` it makes one pass: one `next`, starts everything returned, waits for those to finish (including one rerun after a rejected result), prints the summary and exits. It does not wait for CI checks.
+
+Exit codes: 0 normal end; 1 an action was given up (second rejection) or a step failed; 2 usage or config error (a `model` profile without `[run] model_command`, say); 130 or 143 after SIGINT or SIGTERM, which stop its agents. A later run picks up from werk's state.
+
+`werk run` is not a daemon. To keep a project moving, schedule it.
+
+### One driver at a time
+
+Run one driver per project at a time. Each driver keeps its running set in its own process, so two overlapping `werk run`s, or `/werk` beside `werk run`, start the same agent action twice. Nothing in werk prevents it; the schedules below cannot overlap.
+
+### From cron
+
+```cron
+*/15 * * * * flock -n /tmp/myproject-werk.lock werk run -C /srv/myproject >> /var/log/myproject-werk.log 2>&1
+```
+
+`flock -n` skips the tick while the last run still holds the lock. `flock` is util-linux; on macOS it is a Homebrew package, or use launchd. Cron's environment is bare: `werk`, `node`, `gh`, `git` and the agent CLIs must be on cron's `PATH` (set `PATH=` at the top of the crontab), and `gh` needs auth available to that user, e.g. `GH_TOKEN`.
+
+### As a service
+
+A systemd `oneshot` service and a timer whose interval counts from the end of the last run, so runs never overlap:
+
+```ini
+# /etc/systemd/system/myproject-werk.service
+[Unit]
+Description=werk run for myproject
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/myproject
+EnvironmentFile=/etc/myproject-werk.env
+ExecStart=/usr/local/bin/werk run
+
+# /etc/systemd/system/myproject-werk.timer
+[Unit]
+Description=werk run for myproject, 15 minutes after the last run ended
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+The environment file sets `PATH=...` and `GH_TOKEN=...`. `systemctl stop` sends SIGTERM, which `werk run` handles: its agents stop, it exits 143, and the next run picks up. On macOS, a launchd agent with `StartInterval` does not start a second copy while one runs.
+
+### `--once`
+
+Use `--once` in a CI job or any scheduler with a time limit, and to try a config by hand. Without it, the run also waits for CI checks of PRs werk merges itself (`merge.auto`), which can take a while.
+
 ## Run
 
-Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next `/werk` picks up every job where it stands, also after the driver was killed.
+Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next run picks up every job where it stands, also after the driver was killed.
 
-Without a Claude session, `werk run` is the same loop as werk's own code, for configs whose agent profiles are `command` profiles, or `model` profiles with `[run] model_command` (see Agent profiles; without it a model profile is a usage error, exit 2, naming the profile and the key): it runs unattended (cron, a server, CI), starts each command, reports each result in process, and reruns an agent once when its result is rejected. A second rejection leaves the action for a person (journaled as `abandoned`). With a pal runner, a `build` on a `model` profile runs as an agent in the job's own space instead, like `/werk` does (`skills/werk/PAL.md`; `[run] model_command` plays no part): `werk run` finds the job's builder by its label, else starts one with `run.pal_agent` and the profile's model, waits for its turn, and continues the same agent for the job's next build; a rejected result goes to that agent as a message, and a builder stopped on a prompt is journaled as `needs-you` and waited for until answered. The agent stays in its space when `werk run` is interrupted; the next run finds and awaits it. `--once` makes one pass and exits. SIGINT/SIGTERM stop its agents and exit 130/143; a later run picks up from state. Each child's output goes to `<stage>.run.log` in the job's state folder.
+To run without a session, use `werk run` (`werk run --only 42` for one issue); see [Drivers](#drivers).
 
 | Command | Does |
 |---|---|
 | `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. Warns (`!`, exit code unchanged) about a reviewer flag with no meaning. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
-| `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, `model` profiles run through `[run] model_command`, except `build` with a pal runner, which runs in the job's space; without it a model profile is a usage error (exit 2) naming the profile and the key. Prints one line per job it touched. |
+| `werk run [--only <issue>] [--once]` | The second driver (see Drivers): the loop without a session; `model` profiles through `[run] model_command`. Prints one line per job it touched. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
 | `werk report <issue> [--reviewer <name> [--failed]] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. `--reviewer <name> --failed` records that an advisory reviewer could not deliver a result this round (crash, no result file, a second invalid one): the round no longer waits for it, nothing is posted for it; it exits 2 for a blocking reviewer, a reviewer not in the round, or outside `review`. A `session` in the result file (a command's handle for `resume`) is stored like `--session`, which wins. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
@@ -82,7 +146,7 @@ All take `--json` and `-C <dir>`. The journal is `.werk/state/journal.jsonl`, on
 
 ### Watching it work
 
-`werk dashboard` and `werk factory` show a run while the driver works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with a command-profile reviewer, during a run: one builder waits on a person, two reviewers run, a PR waits for its checks. `werk factory --print --width 100` gives the same as text:
+`werk dashboard` and `werk factory` show a run while `/werk` or `werk run` works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with a command-profile reviewer, during a run: one builder waits on a person, two reviewers run, a PR waits for its checks. `werk factory --print --width 100` gives the same as text:
 
 ```text
 ╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────────────────────────╮

@@ -514,3 +514,11 @@ describe('werk run, builders in pal spaces', () => {
     assert.match(describeEntry({ at: '2026-01-01T10:00:00Z', issue: 7, kind: 'needs-you', stage: 'build', session: 'ag1' }), /#7  build needs you in pal \(ag1\)$/);
   });
 });
+
+describe('werk --help', () => {
+  it('lists the run command with its description', () => {
+    const r = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^\s+run \[--only <issue>\] \[--once\]\s+\S/m);
+  });
+});
