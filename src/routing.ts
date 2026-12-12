@@ -2,15 +2,27 @@ import { matchesGlob } from 'node:path';
 import type { Config, Reviewer } from './config.js';
 import type { IntakeResult } from './results.js';
 
-/** The code reviewer always runs; others when a flag or a path glob matches. */
-export function routeReviewers(config: Config, intake: IntakeResult | undefined, changed: string[]): string[] {
+/** What routing knows besides intake and the changed files: the issue's labels and the diff's changed lines. */
+export interface RoutingFacts {
+  labels?: string[];
+  lines?: number;
+}
+
+/** The code reviewer always runs; others when any trigger matches: `always`, `risk` (intake rated high), a flag, a path glob on the diff, a label (case-insensitive) or `min_diff_lines`. Config order. */
+export function routeReviewers(config: Config, intake: IntakeResult | undefined, changed: string[], facts: RoutingFacts = {}): string[] {
   const flags = new Set(intake?.flags ?? []);
+  const labels = new Set((facts.labels ?? []).map((l) => l.toLowerCase()));
+  const lines = facts.lines ?? 0;
   return config.reviewers
     .filter(
       (r) =>
         r.name === 'code' ||
+        r.always ||
+        (r.risk === 'high' && intake?.risk === 'high') ||
         r.flags.some((f) => flags.has(f.name)) ||
-        r.paths.some((glob) => changed.some((file) => matchesGlob(file, glob))),
+        r.paths.some((glob) => changed.some((file) => matchesGlob(file, glob))) ||
+        r.labels.some((l) => labels.has(l.toLowerCase())) ||
+        (r.min_diff_lines !== undefined && lines >= r.min_diff_lines),
     )
     .map((r) => r.name);
 }

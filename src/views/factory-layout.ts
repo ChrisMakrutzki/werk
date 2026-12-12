@@ -102,9 +102,15 @@ export function legendProfiles(config: Config): string[] {
 }
 
 function routing(r: Reviewer): string {
-  if (r.name === 'code') return 'always';
-  const parts = [...(r.flags.length ? [`flags ${r.flags.map((f) => f.name).join(', ')}`] : []), ...(r.paths.length ? [`paths ${r.paths.join(', ')}`] : [])];
-  return parts.length ? parts.join(' · ') : 'never (no flags or paths)';
+  if (r.name === 'code' || r.always) return 'always';
+  const parts = [
+    ...(r.risk ? [`risk ${r.risk}`] : []),
+    ...(r.flags.length ? [`flags ${r.flags.map((f) => f.name).join(', ')}`] : []),
+    ...(r.paths.length ? [`paths ${r.paths.join(', ')}`] : []),
+    ...(r.labels.length ? [`labels ${r.labels.join(', ')}`] : []),
+    ...(r.min_diff_lines !== undefined ? [`diff ≥ ${r.min_diff_lines} lines`] : []),
+  ];
+  return parts.length ? parts.join(' · ') : 'never (no triggers)';
 }
 
 const MAX_MARKERS = 3;

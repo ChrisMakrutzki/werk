@@ -391,8 +391,14 @@ export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
     const r = c.reviewers.find((x) => `review:${x.name}` === id)!;
     out.push(profile(r.agent));
     if (r.agent_high_risk) out.push(`high risk: ${profile(r.agent_high_risk)}`);
-    const when = [...(r.flags.length ? [`on flags ${r.flags.map((f) => f.name).join(', ')}`] : []), ...(r.paths.length ? [`on paths ${r.paths.join(', ')}`] : [])].join(', ');
-    out.push(`runs ${r.name === 'code' ? 'always' : when || 'never'}`);
+    const when = [
+      ...(r.risk ? [`on risk ${r.risk}`] : []),
+      ...(r.flags.length ? [`on flags ${r.flags.map((f) => f.name).join(', ')}`] : []),
+      ...(r.paths.length ? [`on paths ${r.paths.join(', ')}`] : []),
+      ...(r.labels.length ? [`on labels ${r.labels.join(', ')}`] : []),
+      ...(r.min_diff_lines !== undefined ? [`on diffs of ${r.min_diff_lines}+ lines`] : []),
+    ].join(', ');
+    out.push(`runs ${r.name === 'code' || r.always ? 'always' : when || 'never'}`);
     if (r.skills?.length) out.push(`skills ${r.skills.join(', ')}`);
     timing('review');
   } else if (id === 'gate') {

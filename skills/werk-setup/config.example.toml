@@ -73,8 +73,10 @@ agent = "strong"
 agent = "strong"
 skills = []                          # project skills the stage must use
 
-# The code reviewer always runs; the others when a flag from intake
-# or a paths glob on the diff matches. A flag is a plain string or a table
+# The code reviewer always runs; the others when any trigger matches: `always = true`,
+# `risk = "high"` (intake rated the job high risk), a flag from intake, a paths glob on the
+# diff, `labels` (the issue has one of them, any case) or `min_diff_lines = N` (the diff
+# changes at least N lines). A flag is a plain string or a table
 # { name = "db", when = "touches the schema or migrations" }; `when` tells
 # intake what the flag means. "ui" and "security" have built-in meanings;
 # any other flag needs a `when` (werk doctor warns without one). A reviewer named X takes its focus
@@ -98,6 +100,13 @@ flags = ["ui"]
 name = "security"
 agent = "strong"
 flags = ["security"]
+# The other triggers, on a reviewer of their own:
+# [[reviewers]]
+# name = "perf"
+# agent = "balanced"
+# risk = "high"
+# labels = ["performance"]
+# min_diff_lines = 400
 # A reviewer for another flag (needs .werk/prompts/review-db.md):
 # [[reviewers]]
 # name = "db"

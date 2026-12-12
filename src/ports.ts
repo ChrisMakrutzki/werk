@@ -45,6 +45,8 @@ export interface Forge {
   prState(pr: number): Promise<PrState>;
   /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
   changedFiles(worktree: string): Promise<string[]>;
+  /** Lines changed on the branch, added plus deleted, as `git diff <default>...HEAD --numstat` counts them; binary files count 0. */
+  changedLines(worktree: string): Promise<number>;
   /** `git log <default>..HEAD --oneline`. */
   log(worktree: string): Promise<string>;
   /** What branches are compared against, e.g. `origin/main`. */
