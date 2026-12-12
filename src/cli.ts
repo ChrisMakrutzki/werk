@@ -8,6 +8,7 @@ import * as engine from './engine.js';
 import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { TransitionError } from './machine.js';
+import { run } from './run.js';
 import { describeStats, stats } from './stats.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
@@ -18,6 +19,7 @@ Usage: werk [-C <dir>] [--json] <command> [args]
 Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
+  run [--only <issue>] [--once]            drive the pipeline without a Claude session (command profiles only); --once: one pass
   report <issue> [--session <handle>] [--reviewer <name>] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]
@@ -57,6 +59,13 @@ function issueArg(positionals: string[], cmd: string): number {
   const raw = positionals[1];
   const n = Number(raw?.replace(/^#/, ''));
   if (!raw || !Number.isInteger(n) || n <= 0) throw new UsageError(`${cmd} needs an issue number`);
+  return n;
+}
+
+function onlyArg(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw.replace(/^#/, ''));
+  if (!Number.isInteger(n) || n <= 0) throw new UsageError('--only needs an issue number');
   return n;
 }
 
@@ -122,6 +131,7 @@ async function main(argv: string[]): Promise<number> {
         C: { type: 'string', short: 'C' },
         json: { type: 'boolean' },
         only: { type: 'string' },
+        once: { type: 'boolean' },
         session: { type: 'string' },
         reviewer: { type: 'string' },
         tokens: { type: 'string' },
@@ -175,11 +185,11 @@ async function main(argv: string[]): Promise<number> {
     let out: unknown;
     switch (cmd) {
       case 'next': {
-        const only = values.only === undefined ? undefined : Number(values.only.replace(/^#/, ''));
-        if (only !== undefined && (!Number.isInteger(only) || only <= 0)) throw new UsageError('--only needs an issue number');
-        out = await engine.next(ctx, only);
+        out = await engine.next(ctx, onlyArg(values.only));
         break;
       }
+      case 'run':
+        return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json });
       case 'report':
         out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, tokens: tokensArg(values.tokens) });
         break;

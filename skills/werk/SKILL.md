@@ -11,6 +11,8 @@ Harness specifics (how to start, await and continue a subagent; how to run a bac
 
 ## The loop
 
+`werk run` is this same loop without a session, for configs whose profiles are all `command` profiles.
+
 Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
 
 1. Run `werk next --json`, adding `--only <issue>` when the user gave an issue. Exit 2 or an `error` field: show the user the message and stop.
