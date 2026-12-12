@@ -161,7 +161,7 @@ async function main(argv: string[]): Promise<number> {
     if (cmd === 'doctor') {
       const checks = await doctor(root);
       if (json) console.log(JSON.stringify(checks, null, 2));
-      else for (const c of checks) console.log(`${c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}`);
+      else for (const c of checks) console.log(`${c.warn ? '!' : c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}`);
       return checks.every((c) => c.ok) ? 0 : 1;
     }
     if (cmd === 'dashboard') {

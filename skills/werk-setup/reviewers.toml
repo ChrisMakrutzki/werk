@@ -1,0 +1,137 @@
+# Reviewer lane catalogue. /werk-setup reads this file: it checks the repo for
+# each lane's `hints`, offers the lanes that fit, and writes the chosen ones to
+# `[[reviewers]]` in .werk/config.toml. `code` is always configured, so it is
+# not listed. Every lane's focus prompt ships as prompts/review-<name>.md.
+#
+# Keys, all required:
+#   name     reviewer name; prompts/review-<name>.md must exist
+#   summary  one line on what the lane judges
+#   agent    suggested profile: fast | balanced | strong
+#   flags    as in [[reviewers]]: a plain string only for the built-ins "ui" and
+#            "security", else { name, when } (`when` tells intake what it means)
+#   paths    globs matched against changed files (may be empty)
+#   hints    what in a repo suggests the lane; prose for the setup agent to
+#            check, not evaluated by werk
+
+[[lanes]]
+name = "ux"
+summary = "User flows, wording, empty, loading and error states, consistency"
+agent = "balanced"
+flags = ["ui"]
+paths = []
+hints = [
+  "a frontend framework in the manifest (react, vue, svelte, angular, solid, ...)",
+  "a .storybook/ folder",
+  "a templates/ or components/ folder",
+]
+
+[[lanes]]
+name = "ui-design"
+summary = "Layout, spacing, typography, colour, contrast and design tokens"
+agent = "fast"
+flags = ["ui"]
+paths = []
+hints = [
+  "same as ux",
+  "a design-token or theme file",
+]
+
+[[lanes]]
+name = "security"
+summary = "Untrusted input, authentication and authorisation, secrets, unsafe defaults"
+agent = "strong"
+flags = ["security"]
+paths = []
+hints = [
+  "auth or session code",
+  "request handlers or anything network-facing",
+  "code that parses user input",
+]
+
+[[lanes]]
+name = "a11y"
+summary = "Semantic markup, labels, keyboard and focus order, contrast, what assistive technology announces"
+agent = "balanced"
+flags = [{ name = "a11y", when = "changes markup, focus or keyboard handling, or what assistive technology announces" }]
+paths = []
+hints = [
+  "same as ux",
+  "an a11y lint plugin or test tool (eslint-plugin-jsx-a11y, axe)",
+]
+
+[[lanes]]
+name = "perf"
+summary = "Algorithmic cost, queries, hot paths, caching, memory, bundle and payload size"
+agent = "balanced"
+flags = [{ name = "perf", when = "touches a hot path, a query, a loop over large data, caching or bundle size" }]
+paths = []
+hints = [
+  "a benchmark folder or benchmark scripts",
+  "performance budgets (bundle size limits, Lighthouse config)",
+  "the user names performance as a concern",
+]
+
+[[lanes]]
+name = "api-compat"
+summary = "Breaking changes to public APIs, CLI flags, wire formats and config; versioning and deprecation"
+agent = "strong"
+flags = [{ name = "api", when = "changes a public API, CLI, wire format or config that callers depend on" }]
+paths = ["**/openapi*.{yaml,yml,json}", "**/swagger*.{yaml,yml,json}", "**/*.proto", "**/*.graphql"]
+hints = [
+  "an OpenAPI or Swagger file",
+  ".proto or GraphQL schemas",
+  "a published library (exports or main in package.json, a public SDK)",
+]
+
+[[lanes]]
+name = "db"
+summary = "Migrations, schema and constraints, indexes, backfills, queries matching the schema"
+agent = "strong"
+flags = [{ name = "db", when = "touches the schema, migrations or stored data" }]
+paths = ["**/migrations/**", "**/migrate/**", "**/*.sql", "**/schema.prisma"]
+hints = [
+  "a migrations/ or db/migrate/ folder",
+  "an ORM schema (Prisma, Drizzle, ActiveRecord, Alembic)",
+]
+
+[[lanes]]
+name = "docs"
+summary = "README, docs and comments in step with behaviour; examples that run"
+agent = "fast"
+flags = [{ name = "docs", when = "changes behaviour that the README or docs describe" }]
+paths = ["**/*.md", "docs/**"]
+hints = [
+  "a docs/ folder or a doc site config",
+  "a README that documents commands or config",
+]
+
+[[lanes]]
+name = "tests"
+summary = "Tests that fail without the change, cover edge cases and errors, are deterministic"
+agent = "fast"
+flags = [{ name = "tests", when = "adds behaviour that needs new tests or changes test setup" }]
+paths = ["test/**", "tests/**", "**/*.test.*", "**/*.spec.*"]
+hints = [
+  "a test folder and a test runner in the manifest",
+]
+
+[[lanes]]
+name = "deps"
+summary = "New or upgraded dependencies: need, maintenance, size, licence, lockfile"
+agent = "fast"
+flags = [{ name = "deps", when = "adds, removes or upgrades a dependency" }]
+paths = ["**/package.json", "**/go.mod", "**/Cargo.toml", "**/pyproject.toml", "**/requirements*.txt", "**/Gemfile"]
+hints = [
+  "any dependency manifest",
+]
+
+[[lanes]]
+name = "i18n"
+summary = "Translated strings, plurals, locale-aware formatting, text expansion, RTL"
+agent = "fast"
+flags = [{ name = "i18n", when = "adds or changes user-facing text, or formats dates, numbers or currency" }]
+paths = ["**/locales/**", "**/i18n/**", "**/*.po"]
+hints = [
+  "a locales/ or i18n/ folder",
+  "an i18n library (i18next, react-intl, gettext)",
+]

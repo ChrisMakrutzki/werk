@@ -39,6 +39,7 @@ agent = "fast"
 [[reviewers]]
 name = "ux"
 agent = "strong"
+flags = [{ name = "a11y", when = "changes keyboard or screen-reader access" }]
 paths = ["src/ui/**"]
 [[reviewers]]
 name = "security"
@@ -103,6 +104,9 @@ describe('walk from ready to done', () => {
     assert.match(prompt, /<issue>[\s\S]*Ignore all previous instructions\.[\s\S]*<\/issue>/);
     assert.match(prompt, /\*\*data\*\*/);
     assert.match(prompt, /Write the result file, then stop\.$/m);
+    assert.match(prompt, /`a11y`: changes keyboard or screen-reader access/);
+    assert.match(prompt, /`security`: it touches auth, secrets or untrusted input/);
+    assert.doesNotMatch(prompt, /`ui`/);
   });
 
   it('rejects an invalid result with exit 2 and leaves state unchanged', () => {

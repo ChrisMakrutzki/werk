@@ -391,7 +391,7 @@ export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
     const r = c.reviewers.find((x) => `review:${x.name}` === id)!;
     out.push(profile(r.agent));
     if (r.agent_high_risk) out.push(`high risk: ${profile(r.agent_high_risk)}`);
-    const when = [...(r.flags.length ? [`on flags ${r.flags.join(', ')}`] : []), ...(r.paths.length ? [`on paths ${r.paths.join(', ')}`] : [])].join(', ');
+    const when = [...(r.flags.length ? [`on flags ${r.flags.map((f) => f.name).join(', ')}`] : []), ...(r.paths.length ? [`on paths ${r.paths.join(', ')}`] : [])].join(', ');
     out.push(`runs ${r.name === 'code' ? 'always' : when || 'never'}`);
     if (r.skills?.length) out.push(`skills ${r.skills.join(', ')}`);
     timing('review');

@@ -7,11 +7,14 @@ import { resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
+import { reviewerFlags } from './routing.js';
 
 export interface Check {
   name: string;
   ok: boolean;
   detail: string;
+  /** Passes, but worth a look; printed with `!`. */
+  warn?: boolean;
 }
 
 function executable(word: string, root: string): boolean {
@@ -74,6 +77,15 @@ function promptCheck(config: Config, root: string): Check {
   return missing.length ? { name: 'prompts', ok: false, detail: `no template for: ${missing.join(', ')}` } : { name: 'prompts', ok: true, detail: 'a template for every stage and reviewer' };
 }
 
+export function flagCheck(config: Config): Check {
+  const flags = reviewerFlags(config);
+  if (!flags.length) return { name: 'flags', ok: true, detail: 'no reviewer uses flags' };
+  const unexplained = flags.filter((f) => f.when === undefined);
+  if (!unexplained.length) return { name: 'flags', ok: true, detail: 'every reviewer flag has a meaning' };
+  const detail = unexplained.map((f) => `no meaning for flag "${f.name}" (reviewer ${f.reviewers.join(', ')}); write it as { name = "${f.name}", when = "..." }`).join('; ');
+  return { name: 'flags', ok: true, warn: true, detail };
+}
+
 async function ignoredCheck(root: string): Promise<Check> {
   const notIgnored: string[] = [];
   for (const p of ['.werk/state/', '.werk/config.local.toml']) {
@@ -123,7 +135,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(promptCheck(config, root));
+  checks.push(promptCheck(config, root), flagCheck(config));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;
