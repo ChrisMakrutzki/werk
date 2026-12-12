@@ -74,6 +74,8 @@ skills = []                          # project skills the stage must use
 # intake what the flag means. "ui" and "security" have built-in meanings;
 # any other flag needs a `when` (werk doctor warns without one). A reviewer named X takes its focus
 # from prompts/review-X.md, or .werk/prompts/review-X.md in the project.
+# More lanes (a11y, perf, api-compat, db, docs, tests, deps, i18n) with suggested
+# triggers are in reviewers.toml next to this file.
 [[reviewers]]
 name = "code"
 agent = "fast"

@@ -55,7 +55,7 @@ They are then `/werk` and `/werk-setup`.
 
 ## Set up a project
 
-Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
+Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills, reviewers suggested from the repo), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
 
 ## Run
 
@@ -238,6 +238,29 @@ A review round reported without `--reviewer` carries none. `werk log` shows it o
 ### Prompts
 
 One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list.
+
+### Reviewer lanes
+
+The code reviewer always runs. The other lanes ship as focus prompts; `/werk-setup` suggests the ones that fit the repo from `skills/werk-setup/reviewers.toml`, which holds each lane's suggested profile, flag, `paths` and the repo hints that call for it.
+
+| Lane | Judges | Suggested trigger |
+|---|---|---|
+| `code` | correctness and fit, tests, conventions, scope | always |
+| `ux` | flows, wording, empty, loading and error states, consistency | flag `ui` |
+| `ui-design` | layout, spacing, typography, colour, design tokens | flag `ui` |
+| `security` | untrusted input, auth, secrets, unsafe defaults | flag `security` |
+| `a11y` | semantic markup, labels, keyboard and focus, contrast, what assistive technology announces | flag `a11y` |
+| `perf` | algorithmic cost, queries, hot paths, caching, memory, bundle size | flag `perf` |
+| `api-compat` | breaking changes to public APIs, CLI, wire formats, config; versioning | flag `api`; OpenAPI, `.proto` and GraphQL files |
+| `db` | migrations, schema, indexes, backfills, queries | flag `db`; migrations, `.sql`, `schema.prisma` |
+| `docs` | README, docs and comments in step with behaviour | flag `docs`; `*.md`, `docs/**` |
+| `tests` | tests that fail without the change, edge cases, determinism | flag `tests`; test files |
+| `deps` | new or upgraded dependencies: need, maintenance, size, licence, lockfile | flag `deps`; dependency manifests |
+| `i18n` | translated strings, plurals, locale-aware formatting, RTL | flag `i18n`; `locales/`, `i18n/`, `*.po` |
+
+A shipped lane needs only its `[[reviewers]]` entry; no prompt copy in the project. To change a lane's focus, copy `prompts/review-<name>.md` to `.werk/prompts/` and edit it; the project's file replaces the shipped one.
+
+To add your own lane, add a `[[reviewers]]` entry with a `name`, an `agent`, and `flags` (each with a `when`, `{ name = "db", when = "..." }`) and/or `paths`, and write `.werk/prompts/review-<name>.md`: two or three sentences naming what the lane judges.
 
 The check runs with `WERK_ISSUE` set to the issue number, so a project can apply rules only werk's gate runs.
 

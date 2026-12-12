@@ -1,0 +1,1 @@
+Compatibility: breaking changes to public APIs, CLI flags, wire formats, config keys or schemas that callers depend on, and whether versioning and deprecation give them a way to move. Judge from the side of an existing caller who upgrades without reading the change.

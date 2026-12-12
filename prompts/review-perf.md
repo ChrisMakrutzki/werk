@@ -1,0 +1,1 @@
+Performance: algorithmic cost on realistic data sizes, queries (N+1 patterns, missing indexes), work in hot paths and render loops, caching and its invalidation, memory growth, and bundle or payload size. Ask what happens with a hundred times today's data.

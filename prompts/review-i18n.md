@@ -1,0 +1,1 @@
+Internationalisation: user-facing strings going through the project's translation mechanism, plurals and word order that survive translation, locale-aware dates, numbers and currency, room for text expansion, and right-to-left layouts. Flag hard-coded text and string concatenation.

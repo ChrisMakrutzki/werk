@@ -1,0 +1,1 @@
+Dependencies: for each new or upgraded one, whether it is needed (versus existing code or the standard library), how well maintained it is, its size and transitive weight, licence compatibility with the project, and that the lockfile moves with the manifest.
