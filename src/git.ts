@@ -49,6 +49,10 @@ export class GitHubForge implements Forge {
     if (isDraft) await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
   }
 
+  async commentPr(pr: number, body: string): Promise<void> {
+    await run('gh', ['pr', 'comment', String(pr), '--body-file', '-'], { cwd: this.root, input: body });
+  }
+
   async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
     // gh pr checks exits non-zero while checks run or fail, and when the PR has none; the JSON says which.
     let out: string;

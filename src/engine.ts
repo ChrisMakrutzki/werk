@@ -10,7 +10,7 @@ import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { Journal, type JournalEvent } from './journal.js';
-import { type Effect, type Event, transition } from './machine.js';
+import { type Effect, type Event, isAdvisory, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
@@ -143,6 +143,8 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
       return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, prBody(job));
     case 'pr-ready':
       return ctx.forge.markReady(job.pr!.number);
+    case 'pr-comment':
+      return ctx.forge.commentPr(job.pr!.number, e.body);
     case 'merge':
       return ctx.forge.merge(job.pr!.number);
     case 'remove-worktree':
@@ -175,6 +177,8 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect): Extract<JournalEvent, { kin
     case 'pr-ready':
     case 'merge':
       return { kind: 'effect', effect: e.type, pr: job.pr! };
+    case 'pr-comment':
+      return { kind: 'effect', effect: e.type, pr: job.pr!, reviewer: e.reviewer, verdict: e.verdict, findings: e.findings };
     case 'comment':
       return { kind: 'effect', effect: e.type };
   }
@@ -222,6 +226,8 @@ export interface Action {
   stage: Stage;
   kind: 'agent' | 'exec';
   reviewer?: string;
+  /** A review action of an advisory reviewer: its findings comment on the PR and never block. */
+  advisory?: true;
   agent?: AgentSpec;
   command?: string;
   worktree: string | null;
@@ -304,7 +310,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
 
   if (job.stage === 'review') {
     const diffBase = await ctx.forge.diffBase();
-    return (job.review.pending ?? []).map((name) => {
+    return (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).map((name) => {
       const r = config.reviewers.find((x) => x.name === name);
       if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
       const prompt_file = store.promptFile(n, 'review', name, job.worktree);
@@ -333,6 +339,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
         stage: job.stage,
         kind: 'agent' as const,
         reviewer: name,
+        ...(r.mode === 'advisory' ? { advisory: true as const } : {}),
         agent: agentSpec(profile, profileFor(config, profile), vars, session),
         prompt_file,
         result_file,
@@ -496,6 +503,8 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session
 export interface ReportOptions {
   session?: string;
   reviewer?: string;
+  /** An advisory reviewer could not deliver a result this round. */
+  failed?: boolean;
   /** The run's tokens, from a driver that knows them. */
   tokens?: number;
 }
@@ -504,6 +513,14 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     const { store } = ctx;
+
+    if (opts.failed) {
+      if (job.stage !== 'review') throw new UsageError(`--failed only applies to the review stage; issue #${n} is in "${job.stage}"`);
+      if (!opts.reviewer) throw new UsageError('--failed needs --reviewer <name>');
+      const pending = job.review.pending ?? [];
+      if (!pending.includes(opts.reviewer)) throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
+      if (!isAdvisory(ctx.config, opts.reviewer)) throw new UsageError(`reviewer "${opts.reviewer}" is blocking; only an advisory reviewer can be reported failed`);
+    }
 
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
@@ -530,11 +547,13 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
       if (opts.reviewer && !pending.includes(opts.reviewer)) {
         throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
       }
+      const failed = [...new Set([...(job.review.failed ?? []), ...(opts.failed ? [opts.reviewer!] : [])])];
       const results: Record<string, ReviewResult> = {};
       const fileSessions: Record<string, string> = {};
       const missing: string[] = [];
       const errors: string[] = [];
       for (const name of pending) {
+        if (failed.includes(name)) continue;
         const file = store.resultFile(n, 'review', name, job.worktree);
         if (!existsSync(file)) {
           missing.push(name);
@@ -554,14 +573,15 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
         ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
         throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
       }
-      ctx.journal.append(n, { ...entry, valid: true, ...(missing.length ? { waiting_for: missing } : {}) });
+      ctx.journal.append(n, { ...entry, valid: true, ...(opts.failed ? { failed: true as const } : {}), ...(missing.length ? { waiting_for: missing } : {}) });
+      if (failed.length) job.review.failed = failed;
       for (const [name, h] of Object.entries(fileSessions)) job.sessions[`review:${name}`] = h;
       if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
       if (missing.length) {
         store.save(job);
         return { issue: n, stage: job.stage, waiting_for: missing };
       }
-      const after = await advance(ctx, job, { type: 'review', results });
+      const after = await advance(ctx, job, { type: 'review', results, failed });
       return { issue: n, stage: after.stage };
     }
 

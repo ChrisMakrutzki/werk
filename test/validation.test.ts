@@ -65,6 +65,26 @@ describe('config', () => {
     assert.throws(() => config({ reviewers: [{ name: 'ux', agent: 'fast' }] }), /reviewer named "code"/);
   });
 
+  describe('reviewer mode', () => {
+    const withMode = (mode?: unknown, name = 'ux') =>
+      config({ reviewers: [{ name: 'code', agent: 'fast' }, { name, agent: 'fast', ...(mode === undefined ? {} : { mode }) }] });
+    it('defaults to blocking', () => {
+      assert.equal(withMode().reviewers[1]!.mode, 'blocking');
+    });
+    it('accepts advisory on a reviewer other than code', () => {
+      assert.equal(withMode('advisory').reviewers[1]!.mode, 'advisory');
+    });
+    it('rejects an advisory code reviewer, naming it', () => {
+      assert.throws(
+        () => config({ reviewers: [{ name: 'code', agent: 'fast', mode: 'advisory' }] }),
+        (e: Error) => /reviewers\.0\.mode: the "code" reviewer must be blocking/.test(e.message),
+      );
+    });
+    it('rejects an unknown mode', () => {
+      assert.throws(() => withMode('loud'), /reviewers\.1\.mode/);
+    });
+  });
+
   it('rejects unknown keys', () => {
     assert.throws(() => config({ concurency: 2 }), /concurency|Unrecognized/);
   });
