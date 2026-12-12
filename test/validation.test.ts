@@ -58,6 +58,16 @@ describe('config', () => {
   });
 });
 
+describe('run config', () => {
+  it('defaults pal_agent and rejects a bad type', () => {
+    assert.equal(parseConfig({ ...BASE_CONFIG }).run.pal_agent, 'claude --permission-mode auto');
+    assert.equal(parseConfig({ ...BASE_CONFIG, run: {} }).run.pal_agent, 'claude --permission-mode auto');
+    assert.equal(parseConfig({ ...BASE_CONFIG, run: { pal_agent: 'x --y' } }).run.pal_agent, 'x --y');
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, run: { pal_agent: 3 } }), ConfigError);
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, run: { other: 1 } }), ConfigError);
+  });
+});
+
 describe('results', () => {
   it('requires a message for needs-info, reject and blocked', () => {
     assert.equal(parseResult('intake', '{"verdict":"needs-info"}').ok, false);
@@ -142,7 +152,7 @@ describe('agent profiles', () => {
 
 describe('[run] config', () => {
   it('is optional and strict', () => {
-    assert.deepEqual(config().run, {});
+    assert.deepEqual(config().run, { pal_agent: 'claude --permission-mode auto' });
     assert.equal(config({ run: { model_command: 'a {model}' } }).run.model_command, 'a {model}');
     assert.throws(() => config({ run: { model_resume: 'a {session}' } }), (e) => e instanceof ConfigError && /"model_resume" needs "model_command"/.test(e.message));
     assert.throws(() => config({ run: { model_command: 'a', other: 'x' } }), ConfigError);

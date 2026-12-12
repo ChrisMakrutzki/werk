@@ -60,6 +60,11 @@ auto = "never"                       # never: people merge; always: werk squash-
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
 
+[run]
+# The agent command `pal agent start` runs for `werk run` builders; pal adds the model. The mode must cover shell
+# commands (`auto` or `bypassPermissions`, not `acceptEdits`), or the builder stops on every command.
+pal_agent = "claude --permission-mode auto"
+
 [stages.intake]
 agent = "strong"
 [stages.spec]

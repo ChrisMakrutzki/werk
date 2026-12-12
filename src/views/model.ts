@@ -169,14 +169,20 @@ export interface PalAgent {
 }
 
 /** werk's builders among pal's agents, by issue: labelled "werk #N build" (pal puts "<space> / " before it), in the job's worktree. */
+/** The issue a pal agent label names as its build ("<space> / werk #N build"), else null. */
+export function builderIssue(label: string): number | null {
+  const m = /(?:^|\/ )werk #(\d+) build$/.exec(label);
+  return m ? Number(m[1]) : null;
+}
+
 export function palBuilders(agents: PalAgent[], jobs: Job[]): Map<number, { id: string; status: string }> {
   const out = new Map<number, { id: string; status: string }>();
   for (const a of agents) {
-    const m = /(?:^|\/ )werk #(\d+) build$/.exec(a.label);
-    if (!m) continue;
-    const job = jobs.find((j) => j.issue === Number(m[1]));
+    const issue = builderIssue(a.label);
+    if (issue === null) continue;
+    const job = jobs.find((j) => j.issue === issue);
     if (job?.worktree && a.dir && a.dir !== job.worktree) continue;
-    out.set(Number(m[1]), { id: a.id, status: a.needs_you ? 'needs you' : a.status });
+    out.set(issue, { id: a.id, status: a.needs_you ? 'needs you' : a.status });
   }
   return out;
 }
