@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
-import { nodeCheck } from '../src/doctor.js';
-import { agentSpec } from '../src/engine.js';
+import { doctor, nodeCheck } from '../src/doctor.js';
+import { agentSpec, modelCommand } from '../src/engine.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { reviewerProfile, routeReviewers } from '../src/routing.js';
 import { BASE_CONFIG, config } from './helpers.js';
@@ -134,6 +137,41 @@ describe('agent profiles', () => {
     assert.deepEqual(s, { profile: 'o', command: "a --p '/x y/p.md' /w" });
     const r = agentSpec('o', { command: 'a', resume: 'a r {session} {prompt_file}' }, { prompt_file: '/p.md' }, 'abc');
     assert.equal(r.resume, 'a r abc /p.md');
+  });
+});
+
+describe('[run] config', () => {
+  it('is optional and strict', () => {
+    assert.deepEqual(config().run, {});
+    assert.equal(config({ run: { model_command: 'a {model}' } }).run.model_command, 'a {model}');
+    assert.throws(() => config({ run: { model_resume: 'a {session}' } }), (e) => e instanceof ConfigError && /"model_resume" needs "model_command"/.test(e.message));
+    assert.throws(() => config({ run: { model_command: 'a', other: 'x' } }), ConfigError);
+    assert.throws(() => config({ run: { model_command: '' } }), ConfigError);
+  });
+  it('fills a model command, quoted, and resumes only with a session', () => {
+    const run = { model_command: 'a --m {model} {prompt_file}', model_resume: 'a r {session} --m {model}' };
+    assert.deepEqual(modelCommand(run, 'x y', { prompt_file: '/p.md' }, null), { command: "a --m 'x y' /p.md" });
+    assert.deepEqual(modelCommand(run, 'x', { prompt_file: '/p.md' }, 's1'), { command: 'a --m x /p.md', resume: 'a r s1 --m x' });
+    assert.equal(modelCommand({ model_command: 'a' }, 'x', {}, 's1')!.resume, undefined);
+    assert.equal(modelCommand({}, 'x', {}, null), null);
+  });
+  it('is checked by doctor only when model_command is set', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+    try {
+      mkdirSync(join(dir, '.werk'));
+      const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+      const check = async (extra: string) => {
+        writeFileSync(join(dir, '.werk', 'config.toml'), base + extra);
+        return (await doctor(dir)).find((c) => c.name === 'run model_command');
+      };
+      const bad = await check('[run]\nmodel_command = "no-such-cmd-xyz {prompt_file}"\n');
+      assert.equal(bad?.ok, false);
+      assert.match(bad!.detail, /no-such-cmd-xyz/);
+      assert.equal((await check('[run]\nmodel_command = "sh -c true"\n'))?.ok, true);
+      assert.equal(await check(''), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

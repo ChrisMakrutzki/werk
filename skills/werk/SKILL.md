@@ -11,7 +11,7 @@ Harness specifics (how to start, await and continue a subagent; how to run a bac
 
 ## The loop
 
-`werk run` is this same loop without a session, for configs whose profiles are all `command` profiles.
+`werk run` is this same loop without a session; model profiles need `[run] model_command`.
 
 Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
 

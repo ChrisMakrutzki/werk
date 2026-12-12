@@ -19,7 +19,7 @@ Usage: werk [-C <dir>] [--json] <command> [args]
 Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
-  run [--only <issue>] [--once]            drive the pipeline without a Claude session (command profiles only); --once: one pass
+  run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
   report <issue> [--session <handle>] [--reviewer <name>] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]

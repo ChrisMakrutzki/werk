@@ -61,13 +61,13 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 
 Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next `/werk` picks up every job where it stands, also after the driver was killed.
 
-Without a Claude session, `werk run` is the same loop as werk's own code, for configs whose agent profiles are all `command` profiles: it runs unattended (cron, a server, CI), starts each command, reports each result in process, and reruns an agent once when its result is rejected. A second rejection leaves the action for a person (journaled as `abandoned`). `--once` makes one pass and exits. SIGINT/SIGTERM stop its agents and exit 130/143; a later run picks up from state. Each child's output goes to `<stage>.run.log` in the job's state folder.
+Without a Claude session, `werk run` is the same loop as werk's own code, for configs whose agent profiles are `command` profiles, or `model` profiles with `[run] model_command` (see Agent profiles; without it a model profile is a usage error, exit 2, naming the profile and the key): it runs unattended (cron, a server, CI), starts each command, reports each result in process, and reruns an agent once when its result is rejected. A second rejection leaves the action for a person (journaled as `abandoned`). `--once` makes one pass and exits. SIGINT/SIGTERM stop its agents and exit 130/143; a later run picks up from state. Each child's output goes to `<stage>.run.log` in the job's state folder.
 
 | Command | Does |
 |---|---|
 | `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
-| `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, for `command` profiles only (a `model` profile is a usage error, exit 2). Prints one line per job it touched. |
+| `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, `model` profiles run through `[run] model_command`; without it a model profile is a usage error (exit 2) naming the profile and the key. Prints one line per job it touched. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
 | `werk report <issue> [--reviewer <name>] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. A `session` in the result file (a command's handle for `resume`) is stored like `--session`, which wins. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
@@ -185,7 +185,7 @@ Other harnesses as commands. The Claude Code line is tested; check the others ag
 
 ```toml
 [agents.claude-cli]                  # Claude Code, headless
-command = "claude -p --model sonnet --permission-mode acceptEdits < {prompt_file}"
+command = "claude -p --model sonnet --permission-mode bypassPermissions < {prompt_file}"
 
 [agents.codex]                       # OpenAI Codex CLI (untested here)
 command = "codex exec --model gpt-5-codex --cd {worktree} - < {prompt_file}"
@@ -195,6 +195,31 @@ command = "gemini --model gemini-2.5-pro --yolo < {prompt_file}"
 ```
 
 Any script that reads the prompt and writes a valid result file is a profile too; that is also how to plug in a harness not listed here.
+
+#### `[run]`: model profiles under `werk run`
+
+`werk run` has no subagents, so it cannot start a `model` profile by itself. An optional `[run]` table gives it a command line for them, so one config serves both a Claude driver and `werk run`:
+
+- `model_command`: run for every `model` profile. Placeholders are those of a `command` profile plus `{model}`, the profile's `model` value; all are shell-quoted. Without it, `werk run` stops at a model profile with a usage error.
+- `model_resume`: used instead when a session is recorded for the stage; the same placeholders plus `{session}`. It needs `model_command`.
+
+Both can be overridden in `config.local.toml`. The key changes nothing for a Claude driver or for `werk next`. `werk run` passes no session itself, so one is only set when something recorded it (`werk report --session`). A session recorded by a Claude driver's subagent is not a `claude -p` session, so use `model_resume` only where the recorded session is one the command can resume. `werk doctor` checks that the first word of each is on `PATH`.
+
+Claude Code:
+
+```toml
+[run]
+model_command = "claude -p --model {model} --permission-mode bypassPermissions --output-format json < {prompt_file} > {usage_file}"
+```
+
+`bypassPermissions` is what lets a builder run shell commands such as the check unattended; `acceptEdits` only allows file edits. Run it only where that is acceptable, e.g. a sandbox or CI. `--output-format json > {usage_file}` also hands werk the run's token usage.
+
+Codex (untested here):
+
+```toml
+[run]
+model_command = "codex exec --model {model} --full-auto --cd {worktree} - < {prompt_file}"
+```
 
 ### Token usage
 
@@ -218,7 +243,7 @@ The check runs with `WERK_ISSUE` set to the issue number, so a project can apply
 
 ## Not yet
 
-Outside this version: `model` profiles under `werk run` (#2), sources other than GitHub Projects, and run metrics.
+Outside this version: sources other than GitHub Projects, and run metrics.
 
 ## Development
 

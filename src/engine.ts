@@ -246,6 +246,15 @@ export function agentSpec(name: string, p: Profile, vars: Record<string, string>
   return spec;
 }
 
+/** The command line `werk run` runs a model profile with: `[run] model_command`, and its resume form for a session. */
+export function modelCommand(run: Config['run'], model: string, vars: Record<string, string>, session: string | null): { command: string; resume?: string } | null {
+  if (run.model_command === undefined) return null;
+  const all = { ...vars, model };
+  const spec: { command: string; resume?: string } = { command: fill(run.model_command, all) };
+  if (run.model_resume && session) spec.resume = fill(run.model_resume, { ...all, session });
+  return spec;
+}
+
 function issueData(issue: Issue): string {
   const head = `#${issue.number} ${issue.title}\nauthor: ${issue.author}\nlabels: ${issue.labels.join(', ') || '(none)'}`;
   const comments = issue.comments.map((c) => data('comment', `author: ${c.author}\n\n${c.body}`)).join('\n\n');
