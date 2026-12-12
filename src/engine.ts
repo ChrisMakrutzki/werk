@@ -872,10 +872,13 @@ export function waitingFor(job: Job, config: Config): string | null {
   }
 }
 
-/** Every job, finished ones (done, rejected) only with all. */
-export function status(ctx: Ctx, all = false) {
-  const jobs = ctx.store.all().filter((j) => all || STAGE_KIND[j.stage] !== 'end');
+/** Every job, finished ones (done, rejected) only with all; with since (epoch ms), only jobs with a journal entry at or after it. */
+export function status(ctx: Ctx, all = false, since?: number) {
   const entries = ctx.journal.read();
+  const jobs = ctx.store
+    .all()
+    .filter((j) => all || STAGE_KIND[j.stage] !== 'end')
+    .filter((j) => since === undefined || entries.some((e) => e.issue === j.issue && Date.parse(e.at) >= since));
   return jobs.map((j) => ({
     issue: j.issue,
     stage: j.stage,

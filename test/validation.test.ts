@@ -473,17 +473,15 @@ describe('sinceMs', () => {
     assert.equal(sinceMs('1h', now), now - 3600e3);
     assert.equal(sinceMs('0s', now), now);
   });
-  it('reads a date and an offset-less time as local time', () => {
-    assert.equal(sinceMs('2026-12-12', now), new Date(2026, 11, 12).getTime());
-    assert.equal(sinceMs('2026-12-12T21:04', now), new Date(2026, 11, 12, 21, 4).getTime());
-    assert.equal(sinceMs('2026-12-12T21:04:05', now), new Date(2026, 11, 12, 21, 4, 5).getTime());
-    assert.equal(sinceMs('2026-12-12T21:04:05.250', now), new Date(2026, 11, 12, 21, 4, 5, 250).getTime());
-  });
-  it('honours Z and an offset', () => {
+  it('honours Z and an offset, with optional seconds and fractions', () => {
+    assert.equal(sinceMs('2026-12-12T09:30:00Z', now), Date.UTC(2026, 11, 12, 9, 30));
+    assert.equal(sinceMs('2026-12-12T09:30:00.123Z', now), Date.UTC(2026, 11, 12, 9, 30, 0, 123));
+    assert.equal(sinceMs('2026-12-12T10:30:00+01:00', now), Date.UTC(2026, 11, 12, 9, 30));
     assert.equal(sinceMs('2026-12-12T21:04Z', now), Date.UTC(2026, 11, 12, 21, 4));
-    assert.equal(sinceMs('2026-12-12T21:04+02:00', now), Date.UTC(2026, 11, 12, 19, 4));
   });
   it('rejects anything else', () => {
-    for (const s of ['yesterday', 'Dec 12 2026', '12/12/2026', '2026-13-01', '2026-12-12T25:00', '']) assert.equal(sinceMs(s, now), null, s);
+    for (const s of ['yesterday', '12:00', '1', 'Dec 12', '2026-12-12', '2026-12-12T09:30:00', '2026-13-40T00:00:00Z', '2026-12-12T25:00:00Z', '']) {
+      assert.equal(sinceMs(s, now), null, s);
+    }
   });
 });
