@@ -36,7 +36,7 @@ Gather each answer from the project first and ask the user to confirm or correct
 
 1. `.werk/config.toml` from `config.example.toml` (next to this file) with the answers filled in; keep its comments. Each chosen lane becomes a `[[reviewers]]` entry with `name`, `agent`, `flags` and `paths` from `reviewers.toml` (as adjusted). Per-person answers go in `.werk/config.local.toml` instead.
 2. Every shipped lane works without a prompt copy. Ask whether the user wants to edit a lane's focus; only then copy `prompts/review-<name>.md` from the werk repo (two levels above this file's real path) to `.werk/prompts/review-<name>.md`. A reviewer that is not in `reviewers.toml` needs its own `.werk/prompts/review-<name>.md` (two or three sentences naming what it judges), and its flags get a `when`.
-3. `[run]`: when the user wants `werk run`, fill it (uncommented) with the answers from the Driver topic, in the file they chose; when not, leave the example's block as it is.
+3. `[run]`: when the user wants `werk run`, put the keys into the one existing `[run]` table (uncomment `model_command`/`model_resume` there), with the answers from the Driver topic, in the file they chose; never add a second `[run]` table (`config.local.toml` likewise has a single `[run]` table). When not, leave the example's table as it is.
 4. `.gitignore` gets `.werk/state/` and `.werk/config.local.toml`.
 
 ## 4. Doctor

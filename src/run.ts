@@ -179,11 +179,15 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   let hardStop = (): void => {};
   const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
 
+  /** Controls of in-flight `pal agent list` lookups for already-written results, so a signal can stop them. */
+  const lookups = new Set<PalControl>();
+
   const stopped = () => stopSignal !== null || fatal !== null || hard;
 
   const onSignal = (sig: NodeJS.Signals) => {
     if (stopSignal === null) {
       stopSignal = sig;
+      for (const l of lookups) l.stop();
       for (const r of running.values()) {
         if (r.action.kind === 'agent') {
           r.killed = true;
@@ -195,6 +199,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       wake();
     } else {
       hard = true;
+      for (const l of lookups) l.stop();
       for (const r of running.values()) {
         if (r.pal) r.pal.stop();
         else killGroup(r.child, 'SIGKILL');
@@ -365,7 +370,13 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The id of the builder pal finds for an action, for reporting a result file that was already there. */
   async function palFindId(a: Action): Promise<string | null> {
     const ctl = palControl();
-    const list = await palList(a, ctl);
+    lookups.add(ctl);
+    let list: Awaited<ReturnType<typeof palList>>;
+    try {
+      list = await palList(a, ctl);
+    } finally {
+      lookups.delete(ctl);
+    }
     if (typeof list === 'string') return null;
     return (list.find((x) => x.id === a.session) ?? list[0])?.id ?? null;
   }
@@ -543,7 +554,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
             a.agent = { ...a.agent!, ...m };
           }
           if (existsSync(a.result_file!)) {
-            await finishAgent(a, palBuild(a) ? await palFindId(a) : null);
+            const found = palBuild(a) ? await palFindId(a) : null;
+            // A signal interrupted the lookup: leave the result for the next run to report.
+            if (stopped()) break;
+            await finishAgent(a, found);
             reported = true;
             continue;
           }
