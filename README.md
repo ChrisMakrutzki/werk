@@ -69,7 +69,7 @@ Without a Claude session, `werk run` is the same loop as werk's own code, for co
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
 | `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, for `command` profiles only (a `model` profile is a usage error, exit 2). Prints one line per job it touched. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
-| `werk report <issue> [--reviewer <name>] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. Journals the run's token usage (see Token usage). |
+| `werk report <issue> [--reviewer <name>] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. A `session` in the result file (a command's handle for `resume`) is stored like `--session`, which wins. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
 | `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, since when (`since`), counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
@@ -153,6 +153,22 @@ Stages and reviewers name a profile; a profile says how to run an agent. Which a
 
 - `model`: the driver starts one of its own subagents with this model. The value is passed untouched: it means whatever the driver's harness makes of it.
 - `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files), `{usage_file}` (where the command may leave its token usage). Once a job has a worktree, its prompt and result files live inside it, in `.werk-job/` (kept out of git through the repo's `info/exclude`), so an agent working there needs no access outside it. An optional `resume` line with `{session}` continues an earlier run.
+
+A command hands its session back as `"session": "<handle>"` in its result file (any stage, any driver); `werk report` stores it as it does `--session`, so the next run of that stage or reviewer gets the `resume` line, with `{session}` filled in. `--session`, when given, wins over the file. The prompt's result schema does not mention `session`: it is for the command, usually a wrapper that merges it into the result after the model exits. With Claude Code, `claude -p --output-format json` prints a JSON object with `session_id` (and the usage werk reads from `{usage_file}`). Commands run through a shell, so a wrapper is a chain of commands:
+
+```toml
+[agents.claude-cli]
+command = '''claude -p --output-format json --permission-mode acceptEdits < {prompt_file} > {usage_file}; jq --arg s "$(jq -r .session_id {usage_file})" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+resume = '''claude -p --resume {session} --output-format json --permission-mode acceptEdits < {prompt_file} > {usage_file}; jq --arg s "$(jq -r .session_id {usage_file})" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+```
+
+The Codex counterpart (untested here): `codex exec --json` prints JSON lines, the first a `thread.started` event with `thread_id`, and `codex exec resume <id>` continues it. Keep the events in a file of your own and merge the id the same way:
+
+```toml
+[agents.codex]
+command = '''codex exec --json --cd {worktree} - < {prompt_file} > {job_dir}/codex.jsonl; jq --arg s "$(jq -r "select(.type==\"thread.started\") | .thread_id" {job_dir}/codex.jsonl | head -n1)" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+resume = '''codex exec resume {session} --json - < {prompt_file} > {job_dir}/codex.jsonl; jq --arg s "{session}" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+```
 
 The driver's own subagents, here with Claude Code model aliases:
 
