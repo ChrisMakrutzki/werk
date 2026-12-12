@@ -149,11 +149,11 @@ describe('walk from ready to done', () => {
     assert.match(prompt, /Use these skills: `house-style`/);
     assert.match(prompt, /branch `feature\/dark-mode-#7`/);
     assert.doesNotMatch(prompt, /This is a return/);
-    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.', session: 'sess-1' });
     // What `claude -p --output-format json > {usage_file}` leaves.
     const usageFile = join(dirname(a.result_file), 'build.usage.json');
     write(usageFile, { type: 'result', total_cost_usd: 0.42, usage: { input_tokens: 10, output_tokens: 200, cache_read_input_tokens: 5000, cache_creation_input_tokens: 790 } });
-    assert.equal(ok('report', '7', '--session', 'sess-1').stage, 'gate');
+    assert.equal(ok('report', '7').stage, 'gate');
     const report = (ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1);
     assert.deepEqual(report.usage, { tokens: 6000, input: 10, output: 200, cache_read: 5000, cache_write: 790, cost_usd: 0.42, source: 'file' });
     assert.equal(existsSync(usageFile), false, 'read once');
@@ -171,10 +171,13 @@ describe('walk from ready to done', () => {
     assert.equal(b.session, 'sess-1');
     assert.equal(b.agent.resume, `stub-agent --resume sess-1 --prompt ${shellQuote(b.prompt_file)}`);
     assert.match(readFileSync(b.prompt_file, 'utf8'), /This is a return[\s\S]*<gate-log>/);
+    assert.doesNotMatch(readFileSync(b.prompt_file, 'utf8'), /"session"/, 'the prompt does not advertise session');
     assert.equal(ok('status')[0].counters.gate_attempts, 1);
     rmSync(join(a.worktree, 'fail'));
-    write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
-    ok('report', '7');
+    // The flag wins over the result file's session.
+    write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.', session: 'from-file' });
+    ok('report', '7', '--session', 'from-flag');
+    assert.equal((ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1).session, 'from-flag');
   });
 
   it('a passing gate pushes, opens a draft PR and routes reviewers', () => {
@@ -197,8 +200,8 @@ describe('walk from ready to done', () => {
     ok('started', '7', '--reviewer', 'code');
     ok('started', '7', '--reviewer', 'ux');
     assert.equal(werk('started', '7').code, 2, 'a review start names its reviewer');
-    write(code.result_file, { verdict: 'changes', findings: [{ file: 'src/ui/button.tsx', line: 4, severity: 'must', summary: 'contrast too low' }] });
-    const r = ok('report', '7', '--reviewer', 'code', '--session', 'rev-code');
+    write(code.result_file, { verdict: 'changes', session: 'rev-code', findings: [{ file: 'src/ui/button.tsx', line: 4, severity: 'must', summary: 'contrast too low' }] });
+    const r = ok('report', '7', '--reviewer', 'code');
     assert.deepEqual(r.waiting_for, ['ux']);
     write(ux.result_file, { verdict: 'approve', findings: [] });
     assert.equal(ok('report', '7', '--reviewer', 'ux').stage, 'build');
