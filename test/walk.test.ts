@@ -275,6 +275,9 @@ describe('walk from ready to done', () => {
     assert.equal(actions[0].reviewer, 'code');
     assert.equal(actions[0].session, 'rev-code');
     assert.equal(actions[0].return, 'round');
+    const roundPrompt = readFileSync(actions[0].prompt_file, 'utf8');
+    assert.match(roundPrompt, /werk removed that result file: write it again/);
+    assert.ok(roundPrompt.trimEnd().endsWith('Write the result file, then stop.'));
     write(actions[0].result_file, { verdict: 'approve', findings: [] });
     assert.equal(ok('report', '7', '--reviewer', 'code', '--tokens', '1234').stage, 'ready-to-merge');
     assert.deepEqual((ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1).usage, { tokens: 1234, source: 'driver' });

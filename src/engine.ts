@@ -253,7 +253,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
   behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
-  round: 'the builder changed the branch since your last review; review the current diff and write a new result file',
+  round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
 
 /** The brief for a fresh agent. */
