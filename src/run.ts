@@ -376,7 +376,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   function checkOwn(a: Action): string | null {
     const file = a.result_file!;
     if (!existsSync(file)) return `result file ${file} does not exist`;
-    const r = parseResult((a.stage === 'review' ? 'review' : a.stage) as ResultStage, readFileSync(file, 'utf8'));
+    const r = parseResult(a.stage as ResultStage, readFileSync(file, 'utf8'));
     return r.ok ? null : r.error;
   }
 
