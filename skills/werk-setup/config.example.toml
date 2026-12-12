@@ -18,6 +18,14 @@ model = ""
 [agents.strong]
 model = ""
 
+# Optional: how `werk run` (no driver, so no subagents) runs `model` profiles. One command for all of them.
+# Placeholders as for a command profile, plus {model} (the profile's model); model_resume also has {session}
+# and is used instead when a session was recorded for the stage. bypassPermissions lets a builder run shell
+# commands (the check) unattended; use it only where that is acceptable, e.g. a sandbox or CI.
+# [run]
+# model_command = "claude -p --model {model} --permission-mode bypassPermissions --output-format json < {prompt_file} > {usage_file}"
+# model_resume  = "claude -p --resume {session} --model {model} --permission-mode bypassPermissions --output-format json < {prompt_file} > {usage_file}"
+
 [source]
 kind = "github-project"
 owner = ""                           # user or organisation owning the board
