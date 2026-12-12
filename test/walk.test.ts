@@ -710,6 +710,25 @@ describe('advisory reviewers', () => {
     assert.match(text, /pr-comment #1000 fixture:\/\/pr\/1000 \(perf, changes, 1 findings\)/);
     assert.match(text, /report review \(perf\): failed/);
   });
+
+  it('a blocking approve with a should finding posts it and reaches ready-to-merge', () => {
+    const state = join(root, '.werk', 'state', '7.json');
+    const job = JSON.parse(readFileSync(state, 'utf8'));
+    job.stage = 'gate';
+    job.review = { verdicts: {}, pending: null };
+    writeFileSync(state, JSON.stringify(job));
+    assert.equal(ok('gate', '7').stage, 'review');
+    const [code, ux, perf] = ok('next');
+    write(code.result_file, { verdict: 'approve', findings: [{ file: 'src/a.ts', line: 4, severity: 'should', summary: 'name it better' }] });
+    ok('report', '7', '--reviewer', 'code');
+    write(ux.result_file, { verdict: 'approve', findings: [] });
+    ok('report', '7', '--reviewer', 'ux');
+    write(perf.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '7', '--reviewer', 'perf').stage, 'ready-to-merge');
+    assert.ok(pr().comments.includes('**werk** · review `code`: approve\n\n- [should] src/a.ts:4: name it better'));
+    const effect = (ok('log', '7') as any[]).findLast((e) => e.kind === 'effect' && e.effect === 'pr-comment');
+    assert.deepEqual([effect.reviewer, effect.verdict, effect.findings], ['code', 'approve', 1]);
+  });
 });
 
 /** Takes a fixture issue through intake, spec, build and the gate into review. Returns the job's worktree. */

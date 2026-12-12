@@ -170,8 +170,9 @@ const rows: Row[] = [
       results: { code: changes, ux: { verdict: 'approve', findings: [{ file: 'b.ts', line: 1, severity: 'should', summary: 'nit' }] } },
     },
     to: 'build',
-    effects: [],
-    check: (j) => {
+    effects: ['pr-comment'],
+    check: (j, e) => {
+      assert.equal((e[0] as { reviewer?: string }).reviewer, 'ux');
       assert.equal(j.counters.review_rounds, 1);
       assert.equal(j.feedback?.kind, 'review');
       if (j.feedback?.kind !== 'review') return;
@@ -181,6 +182,31 @@ const rows: Row[] = [
       );
       assert.deepEqual(j.review.verdicts, { code: 'changes', ux: 'approve' });
     },
+  },
+  {
+    name: 'blocking approve with a finding → ready-to-merge, comment before pr-ready',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [{ file: 'a.ts', line: 3, severity: 'should', summary: 'rename' }] }, ux: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (_j, e) => {
+      assert.deepEqual(e[0], {
+        type: 'pr-comment',
+        reviewer: 'code',
+        verdict: 'approve',
+        findings: 1,
+        body: '**werk** · review `code`: approve\n\n- [should] a.ts:3: rename',
+      });
+    },
+  },
+  {
+    name: 'blocking approve with findings plus advisory findings → both comments in reviewer order, then pr-ready',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [{ file: 'a.ts', line: 3, severity: 'should', summary: 'rename' }] }, perf: perfChanges } },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-comment', 'pr-ready'],
+    check: (_j, e) => assert.deepEqual(e.slice(0, 2).map((x) => (x as { reviewer?: string }).reviewer), ['code', 'perf']),
   },
   {
     name: 'advisory changes with the blocking reviewer approving → ready-to-merge, comment before pr-ready',
