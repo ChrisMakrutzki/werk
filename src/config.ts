@@ -38,12 +38,16 @@ export type Profile = z.infer<typeof Profile>;
 
 const Stage = z.object({ agent: z.string(), skills: z.array(z.string()).default([]) }).strict();
 
-const Flag = z
-  .union([
-    z.string().transform((name) => ({ name }) as { name: string; when?: string }),
-    z.object({ name: z.string().min(1), when: z.string().min(1) }).strict(),
-  ])
-  .transform((f): { name: string; when?: string } => f);
+const FlagTable = z.object({ name: z.string().min(1), when: z.string().min(1) }).strict();
+
+/** A plain string or a { name, when } table; a bad table reports the issue at its own key, not "Invalid input" on the entry. */
+const Flag = z.unknown().transform((v, ctx): { name: string; when?: string } => {
+  if (typeof v === 'string') return { name: v };
+  const t = FlagTable.safeParse(v);
+  if (t.success) return t.data;
+  for (const i of t.error.issues) ctx.addIssue({ code: 'custom', path: i.path, message: i.message });
+  return z.NEVER;
+});
 
 const Reviewer = z
   .object({
