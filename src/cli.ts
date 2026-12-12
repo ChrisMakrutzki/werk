@@ -18,7 +18,7 @@ Usage: werk [-C <dir>] [--json] <command> [args]
 Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
-  report <issue> [--session <handle>] [--reviewer <name>]
+  report <issue> [--session <handle>] [--reviewer <name>] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]
                                            the driver started an agent action; journals it, changes nothing
@@ -57,6 +57,13 @@ function issueArg(positionals: string[], cmd: string): number {
   const raw = positionals[1];
   const n = Number(raw?.replace(/^#/, ''));
   if (!raw || !Number.isInteger(n) || n <= 0) throw new UsageError(`${cmd} needs an issue number`);
+  return n;
+}
+
+function tokensArg(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0) throw new UsageError(`--tokens needs a whole number, got "${raw}"`);
   return n;
 }
 
@@ -117,6 +124,7 @@ async function main(argv: string[]): Promise<number> {
         only: { type: 'string' },
         session: { type: 'string' },
         reviewer: { type: 'string' },
+        tokens: { type: 'string' },
         'dry-run': { type: 'boolean' },
         all: { type: 'boolean' },
         since: { type: 'string' },
@@ -173,7 +181,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       }
       case 'report':
-        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
+        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, tokens: tokensArg(values.tokens) });
         break;
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));

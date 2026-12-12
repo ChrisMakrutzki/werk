@@ -59,12 +59,12 @@ Move issues to the board's ready column, then run `/werk` in the project (`/werk
 | `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
-| `werk report <issue> [--reviewer <name>] [--session <handle>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. |
+| `werk report <issue> [--reviewer <name>] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing. Journals the run's token usage (see Token usage). |
 | `werk gate <issue>` | Runs the check in the job's worktree and transitions. |
 | `werk status [--all]` | Jobs in progress (`--all`: finished ones too): stage, since when (`since`), counters, worktree, PR, and what each waits for, as text (`waiting_for`) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`). |
 | `werk resume <issue>` | Takes a job out of `needs-human`, counters reset. |
 | `werk drop <issue> [--dry-run]` | Removes the worktree and state; leaves the issue, PR and branch alone. |
-| `werk log [<issue>] [--since <duration>] [--stats]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. `--stats`: time per stage, builds, gate runs and review rounds per job, merges per day. |
+| `werk log [<issue>] [--since <duration>] [--stats]` | The journal, oldest first: claims, transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, CI checks seen while waiting to merge. `--stats`: time per stage, builds, gate runs, review rounds and tokens per job, tokens per stage and per model, merges per day. |
 | `werk dashboard [<dir>...]` | Live in the terminal: jobs (row colour says who acts next: an agent, werk or a person), the board's stages, running agents with their model and run time (and pal's status, `needs you`), and the journal. Enter shows a job's detail, `o` opens its PR, `g` jumps to its pal space, `l` its gate log, `f` finished jobs, `?` the keys. With folders (`werk dashboard ~/projects/*`), a tab for each that has `.werk/config.toml`, switched with `[` `]` or `1`–`9`. Read-only. |
 | `werk factory [<dir>...] [--print [--width <cols>]]` | The pipeline drawn from the config: board → intake → spec (→ spec review) → build → gate → a box per reviewer with its routing → merge, with needs-info and needs-human as side lanes, each agent box showing its profile and model or command, in one colour per profile. On top, live: jobs in their stage's box, running agents with time and pal status, this round's reviewers lit, gate pass and fail counts, a status line and the latest journal lines. `--print` writes it once as plain text. With folders, like the dashboard, a tab for each that has `.werk/config.toml` (with `--print`, a section each). Read-only. |
 
@@ -141,7 +141,7 @@ werk keeps its own statuses and maps each to an option of the board's single-sel
 Stages and reviewers name a profile; a profile says how to run an agent. Which agent and model a project uses lives only in its config. A profile has exactly one of:
 
 - `model`: the driver starts one of its own subagents with this model. The value is passed untouched: it means whatever the driver's harness makes of it.
-- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files). Once a job has a worktree, its prompt and result files live inside it, in `.werk-job/` (kept out of git through the repo's `info/exclude`), so an agent working there needs no access outside it. An optional `resume` line with `{session}` continues an earlier run.
+- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files), `{usage_file}` (where the command may leave its token usage). Once a job has a worktree, its prompt and result files live inside it, in `.werk-job/` (kept out of git through the repo's `info/exclude`), so an agent working there needs no access outside it. An optional `resume` line with `{session}` continues an earlier run.
 
 The driver's own subagents, here with Claude Code model aliases:
 
@@ -168,6 +168,16 @@ command = "gemini --model gemini-2.5-pro --yolo < {prompt_file}"
 ```
 
 Any script that reads the prompt and writes a valid result file is a profile too; that is also how to plug in a harness not listed here.
+
+### Token usage
+
+Each agent report carries the tokens its run used, when werk can tell, from the first of:
+
+1. `werk report --tokens <n>`, from a driver that knows them.
+2. The usage file a command profile wrote to `{usage_file}`: either `{"tokens": 1234, "output": 56, "cost_usd": 0.12}`, or what `claude -p --output-format json` prints, so `claude -p ... --output-format json > {usage_file}` is enough.
+3. Claude Code's session transcripts since the run started: a driver's subagent by its session handle, and a build's sessions in its worktree (which covers pal builders and `claude -p` builds). `CLAUDE_CONFIG_DIR` moves them, as it does for Claude Code.
+
+A review round reported without `--reviewer` carries none. `werk log` shows it on the report line, `werk log --stats` sums it per job, stage and model, and the dashboard's stats view (`s`) and job detail show it. Cost only appears where the source reports it.
 
 ### Runners
 

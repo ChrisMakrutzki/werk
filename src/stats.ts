@@ -3,6 +3,7 @@
 
 import type { JournalEntry } from './journal.js';
 import { STAGE_KIND, type Stage } from './types.js';
+import { formatTokens } from './usage.js';
 
 export interface StageStat {
   stage: Stage;
@@ -27,6 +28,19 @@ export interface JobStat {
   review_rounds: number;
   /** From the claim to done, for jobs that got there. */
   lead_ms: number | null;
+  /** Tokens of the agent runs whose reports carried usage. */
+  tokens: number;
+}
+
+/** Tokens of agent runs, grouped by stage or by model. */
+export interface TokenStat {
+  key: string;
+  /** Reports with usage. */
+  runs: number;
+  tokens: number;
+  output: number;
+  /** Summed over the runs that reported a cost; null when none did. */
+  cost_usd: number | null;
 }
 
 export interface Stats {
@@ -34,6 +48,8 @@ export interface Stats {
   jobs: JobStat[];
   /** Jobs that reached done per local day, by how: merged by a person or by werk. */
   merges: { day: string; by_person: number; by_werk: number }[];
+  /** Tokens per stage, in the stages' order, and per model (or command), most first. */
+  tokens: { stages: TokenStat[]; models: TokenStat[] };
 }
 
 function day(iso: string): string {
@@ -47,13 +63,25 @@ export function stats(entries: JournalEntry[]): Stats {
   const job = (issue: number) => {
     let j = jobs.get(issue);
     if (!j) {
-      j = { issue, title: '', stage: null, stage_ms: {}, builds: 0, gate_runs: 0, gate_failures: 0, review_rounds: 0, lead_ms: null, entered: null, claimed: null };
+      j = { issue, title: '', stage: null, stage_ms: {}, builds: 0, gate_runs: 0, gate_failures: 0, review_rounds: 0, lead_ms: null, tokens: 0, entered: null, claimed: null };
       jobs.set(issue, j);
     }
     return j;
   };
   const stays = new Map<Stage, number[]>();
   const merges = new Map<string, { by_person: number; by_werk: number }>();
+  const byStage = new Map<string, TokenStat>();
+  const byModel = new Map<string, TokenStat>();
+  /** What each running agent was started with, for reports whose usage names no model. */
+  const startedWith = new Map<string, string>();
+  const add = (into: Map<string, TokenStat>, key: string, u: { tokens: number; output?: number; cost_usd?: number }) => {
+    const t = into.get(key) ?? { key, runs: 0, tokens: 0, output: 0, cost_usd: null };
+    t.runs++;
+    t.tokens += u.tokens;
+    t.output += u.output ?? 0;
+    if (u.cost_usd !== undefined) t.cost_usd = (t.cost_usd ?? 0) + u.cost_usd;
+    into.set(key, t);
+  };
 
   for (const e of entries) {
     const j = job(e.issue);
@@ -61,6 +89,16 @@ export function stats(entries: JournalEntry[]): Stats {
       case 'claimed':
         j.title = e.title;
         j.claimed = e.at;
+        break;
+      case 'started':
+        startedWith.set(`${e.issue}|${e.stage}|${e.reviewer ?? ''}`, e.model ?? e.command ?? 'unknown');
+        break;
+      case 'report':
+        if (e.usage) {
+          j.tokens += e.usage.tokens;
+          add(byStage, e.stage, e.usage);
+          add(byModel, e.usage.model ?? startedWith.get(`${e.issue}|${e.stage}|${e.reviewer ?? ''}`) ?? 'unknown', e.usage);
+        }
         break;
       case 'gate':
         j.gate_runs++;
@@ -106,6 +144,10 @@ export function stats(entries: JournalEntry[]): Stats {
       }),
     jobs: [...jobs.values()].sort((a, b) => a.issue - b.issue).map(({ entered: _e, claimed: _c, ...j }) => j),
     merges: [...merges].sort(([a], [b]) => a.localeCompare(b)).map(([d, m]) => ({ day: d, ...m })),
+    tokens: {
+      stages: order.filter((st) => byStage.has(st)).map((st) => byStage.get(st)!),
+      models: [...byModel.values()].sort((a, b) => b.tokens - a.tokens),
+    },
   };
 }
 
@@ -137,12 +179,21 @@ export function describeStats(s: Stats): string {
   out.push(
     ...(s.jobs.length
       ? table(
-          ['issue', 'now', 'builds', 'gate runs', 'gate failed', 'review rounds', 'claim to done', 'title'],
-          s.jobs.map((j) => [`#${j.issue}`, j.stage ?? '', String(j.builds), String(j.gate_runs), String(j.gate_failures), String(j.review_rounds), duration(j.lead_ms), j.title]),
-          [2, 3, 4, 5, 6],
+          ['issue', 'now', 'builds', 'gate runs', 'gate failed', 'review rounds', 'claim to done', 'tokens', 'title'],
+          s.jobs.map((j) => [`#${j.issue}`, j.stage ?? '', String(j.builds), String(j.gate_runs), String(j.gate_failures), String(j.review_rounds), duration(j.lead_ms), j.tokens ? formatTokens(j.tokens) : '', j.title]),
+          [2, 3, 4, 5, 6, 7],
         ).map((l) => `  ${l}`)
       : ['  none yet']),
   );
+  const tokenRows = (ts: TokenStat[]) =>
+    ts.map((t) => [t.key, String(t.runs), formatTokens(t.tokens), formatTokens(Math.round(t.tokens / t.runs)), formatTokens(t.output), t.cost_usd === null ? '' : `$${t.cost_usd.toFixed(2)}`]);
+  const head = ['runs', 'tokens', 'per run', 'output', 'cost'];
+  out.push('', 'Tokens per stage (agent runs that reported usage)');
+  out.push(...(s.tokens.stages.length ? table(['stage', ...head], tokenRows(s.tokens.stages), [1, 2, 3, 4, 5]).map((l) => `  ${l}`) : ['  none yet']));
+  if (s.tokens.models.length) {
+    out.push('', 'Tokens per model');
+    out.push(...table(['model', ...head], tokenRows(s.tokens.models), [1, 2, 3, 4, 5]).map((l) => `  ${l}`));
+  }
   out.push('', 'Merges per day');
   out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));
   return out.join('\n');
