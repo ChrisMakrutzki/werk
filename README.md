@@ -44,7 +44,14 @@ cd ~/projects/werk && npm install && npm install -g .   # werk on PATH (builds o
 
 Needs Node 26 or later, `git`, and `gh` logged in with the `project` scope (`gh auth refresh -s project`).
 
-The skills ship as an Agent Skills plugin (`skills/`, with `.claude-plugin/plugin.json` for Claude Code). In Claude Code, load it for a session with `claude --plugin-dir ~/projects/werk`, or add it through a plugin marketplace you use. Its skills are then `/werk:werk` and `/werk:werk-setup`.
+The skills are plain Agent Skills in `skills/`. Link them into your agent's skills folder, for Claude Code:
+
+```sh
+ln -s ~/projects/werk/skills/werk ~/.claude/skills/werk
+ln -s ~/projects/werk/skills/werk-setup ~/.claude/skills/werk-setup
+```
+
+They are then `/werk` and `/werk-setup`.
 
 ## Set up a project
 

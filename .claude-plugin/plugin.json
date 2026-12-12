@@ -1,7 +1,0 @@
-{
-  "name": "werk",
-  "description": "Turns board issues into reviewed pull requests: the werk CLI owns the state machine, coding agents do the judgement stages. /werk drives a run, /werk-setup sets a project up.",
-  "version": "0.1.0",
-  "license": "MIT",
-  "keywords": ["agents", "github-projects", "pull-requests"]
-}

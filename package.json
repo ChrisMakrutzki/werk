@@ -18,7 +18,6 @@
     "dist/src",
     "prompts",
     "skills",
-    ".claude-plugin",
     "README.md",
     "LICENSE"
   ],
