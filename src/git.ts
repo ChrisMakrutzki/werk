@@ -134,6 +134,29 @@ export class GitHubForge implements Forge {
     }
   }
 
+  async rebaseOntoBase(worktree: string): Promise<{ from: string } | null> {
+    const from = (await git(worktree, 'rev-parse', 'HEAD')).trim();
+    try {
+      await git(worktree, 'rebase', await this.base());
+      return { from };
+    } catch {
+      await git(worktree, 'rebase', '--abort').catch(() => undefined);
+      return null;
+    }
+  }
+
+  async patchUnchanged(worktree: string, from: string): Promise<boolean> {
+    try {
+      // Compare only the branch's own commits: `<from>...HEAD` would list the base commits the rebase pulled in as `>` pairs.
+      const base = await this.base();
+      const oldBase = (await git(worktree, 'merge-base', from, base)).trim();
+      const pairs = (await git(worktree, 'range-diff', '--no-color', `${oldBase}..${from}`, `${base}..HEAD`)).split('\n').filter((l) => /^\s*\S+:\s+\S+\s+[=!<>]\s/.test(l));
+      return pairs.length > 0 && pairs.every((l) => /^\s*\S+:\s+\S+\s+=\s/.test(l));
+    } catch {
+      return false;
+    }
+  }
+
   async diffBase(): Promise<string> {
     return this.base();
   }

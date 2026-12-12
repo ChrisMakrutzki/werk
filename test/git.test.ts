@@ -1,0 +1,95 @@
+// GitHubForge's rebase and range-diff against a temp repo with a local bare origin; gh is never called.
+
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { GitHubForge } from '../src/git.js';
+
+let dir: string;
+let work: string;
+let forge: GitHubForge;
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
+
+function commit(cwd: string, file: string, content: string, msg: string) {
+  writeFileSync(join(cwd, file), content);
+  git(cwd, 'add', file);
+  git(cwd, 'commit', '-q', '-m', msg);
+}
+
+/** A fresh clone on a feature branch with one commit changing feature.txt; origin/main then moves via `other`. */
+function scenario(name: string, baseMove: (other: string) => void): string {
+  const origin = join(dir, `${name}-origin.git`);
+  const seed = join(dir, `${name}-seed`);
+  const wt = join(dir, `${name}-wt`);
+  mkdirSync(seed);
+  git(seed, 'init', '-q', '-b', 'main');
+  commit(seed, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n', 'init');
+  git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
+  git(seed, 'push', '-q', origin, 'main');
+  git(dir, 'clone', '-q', origin, wt);
+  git(wt, 'checkout', '-q', '-b', 'feature');
+  writeFileSync(join(wt, 'feature.txt'), '1\n2\n3\n4\n5\n6\n7\n8\n9\nten\n');
+  git(wt, 'commit', '-q', '-am', 'feature change');
+  baseMove(seed);
+  git(seed, 'push', '-q', origin, 'main');
+  git(wt, 'fetch', '-q', 'origin', 'main');
+  return wt;
+}
+
+before(() => {
+  dir = mkdtempSync(join(tmpdir(), 'werk-git-'));
+  forge = new GitHubForge(dir);
+  (forge as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
+});
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+describe('GitHubForge rebase', () => {
+  it('a clean rebase returns the old head, and the branch contains the base', async () => {
+    const wt = scenario('clean', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    const head = git(wt, 'rev-parse', 'HEAD');
+    assert.equal(await forge.containsBase(wt), false);
+    assert.deepEqual(await forge.rebaseOntoBase(wt), { from: head });
+    assert.equal(await forge.containsBase(wt), true);
+    assert.notEqual(git(wt, 'rev-parse', 'HEAD'), head);
+  });
+
+  it('a conflicting rebase returns null and leaves the worktree as it was', async () => {
+    const wt = scenario('conflict', (o) => commit(o, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\n8\n9\nTEN\n', 'conflicting'));
+    const head = git(wt, 'rev-parse', 'HEAD');
+    assert.equal(await forge.rebaseOntoBase(wt), null);
+    assert.equal(git(wt, 'rev-parse', 'HEAD'), head);
+    assert.ok(!existsSync(join(wt, '.git', 'rebase-merge')) && !existsSync(join(wt, '.git', 'rebase-apply')));
+    assert.equal(git(wt, 'status', '--porcelain'), '');
+    assert.equal(git(wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feature');
+  });
+});
+
+describe('GitHubForge patchUnchanged', () => {
+  it('is true after a rebase over unrelated base commits', async () => {
+    const wt = scenario('same', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    const r = await forge.rebaseOntoBase(wt);
+    assert.equal(await forge.patchUnchanged(wt, r!.from), true);
+  });
+
+  it('is false after a rebase that changes the patch context', async () => {
+    const wt = scenario('context', (o) => commit(o, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\neight\n9\n10\n', 'changes the context'));
+    const r = await forge.rebaseOntoBase(wt);
+    assert.ok(r);
+    assert.equal(await forge.patchUnchanged(wt, r.from), false);
+  });
+
+  it('is false when there are no commits to compare (empty output)', async () => {
+    const wt = scenario('empty', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    assert.equal(await forge.patchUnchanged(wt, git(wt, 'rev-parse', 'origin/main')), false);
+  });
+
+  it('is false when git fails', async () => {
+    const wt = scenario('bad', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    assert.equal(await forge.patchUnchanged(wt, 'deadbeefdeadbeef'), false);
+  });
+});

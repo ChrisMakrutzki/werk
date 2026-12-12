@@ -328,6 +328,8 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const first = f.jobs[0]!;
     return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: write the result file as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
   }
+  // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
+  if (f.kind === 'rebased') return '';
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
 }
@@ -427,7 +429,8 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       prompt_file,
       result_file,
       session,
-      return: stage === 'build' ? (job.feedback?.kind ?? null) : null,
+      // `rebased` feedback never reaches build: a gate failure replaces it with `gate`.
+      return: stage === 'build' && job.feedback?.kind !== 'rebased' ? (job.feedback?.kind ?? null) : null,
     },
   ];
 }
@@ -490,7 +493,17 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
       }
       if (event) {
         const e = event;
-        await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, e));
+        await store.withLock(job.issue, async () => {
+          const current = store.get(job.issue)!;
+          let ev = e;
+          if (e.type === 'behind') {
+            // werk rebases itself; the builder is only needed when that fails.
+            if (current.stage !== 'ready-to-merge' || !current.worktree) return;
+            const rebased = await forge.rebaseOntoBase(current.worktree);
+            if (rebased) ev = { type: 'behind', rebased };
+          }
+          await advance(ctx, current, ev);
+        });
       }
     }
   }
@@ -743,6 +756,9 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     const hits = new Set(await ctx.forge.carriedBranches(job.worktree, others.map((o) => o.branch)));
     carried = others.filter((o) => hits.has(o.branch));
   }
+  // After werk's own rebase, a gate pass that left the patch as it was needs no new review.
+  const rebasedFrom = job.feedback?.kind === 'rebased' ? job.feedback.from : undefined;
+  const unchanged = pass && !carried.length && rebasedFrom !== undefined ? await ctx.forge.patchUnchanged(job.worktree, rebasedFrom) : undefined;
   ctx.journal.append(n, {
     kind: 'gate',
     pass,
@@ -756,7 +772,7 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}) });
   });
   return { issue: n, pass: pass && !carried.length, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}) };
 }

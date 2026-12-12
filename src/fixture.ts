@@ -5,6 +5,9 @@
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
+//   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it
+//   rebase-conflict/<issue>  marker: the automatic rebase fails
+//   range-diff-changed/<issue>  marker: the patch differs after the rebase
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 
@@ -158,6 +161,16 @@ export class FixtureForge implements Forge {
   async containsBase(worktree: string): Promise<boolean> {
     const m = /#(\d+)$/.exec(worktree);
     return !(m && existsSync(join(this.dir, 'behind', m[1]!)));
+  }
+  async rebaseOntoBase(worktree: string): Promise<{ from: string } | null> {
+    const m = /#(\d+)$/.exec(worktree);
+    if (m && existsSync(join(this.dir, 'rebase-conflict', m[1]!))) return null;
+    if (m) rmSync(join(this.dir, 'behind', m[1]!), { force: true });
+    return { from: 'fixture-pre-rebase' };
+  }
+  async patchUnchanged(worktree: string): Promise<boolean> {
+    const m = /#(\d+)$/.exec(worktree);
+    return !(m && existsSync(join(this.dir, 'range-diff-changed', m[1]!)));
   }
   async log(): Promise<string> {
     return '';
