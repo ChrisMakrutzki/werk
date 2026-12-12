@@ -51,6 +51,8 @@ export interface Forge {
   changedLines(worktree: string): Promise<number>;
   /** `git log <default>..HEAD --oneline`. */
   log(worktree: string): Promise<string>;
+  /** The subset of `branches` sharing a commit with `<default>..HEAD` of the worktree; a branch without a local ref is left out. */
+  carriedBranches(worktree: string, branches: string[]): Promise<string[]>;
   /** What branches are compared against, e.g. `origin/main`. */
   diffBase(): Promise<string>;
 }

@@ -116,8 +116,9 @@ function printHuman(cmd: string, out: unknown): void {
     for (const s of d.steps) console.log(`${d.dry_run ? 'would ' : ''}${s}`);
     return;
   }
-  const r = out as { issue: number; stage: string; reviewer?: string; waiting_for?: string[]; pass?: boolean; log?: string };
-  const gate = r.pass === undefined ? '' : `${cmd === 'check' ? `check ${r.reviewer}` : 'gate'} ${r.pass ? 'passed' : 'failed'} (log ${r.log}); `;
+  const r = out as { issue: number; stage: string; reviewer?: string; waiting_for?: string[]; pass?: boolean; log?: string; carried?: { issue: number; branch: string }[] };
+  const carried = r.carried?.length ? `, branch carries ${r.carried.map((c) => `#${c.issue}`).join(', ')}` : '';
+  const gate = r.pass === undefined && !carried ? '' : `${cmd === 'check' ? `check ${r.reviewer}` : 'gate'} ${r.pass || carried ? 'passed' : 'failed'}${carried} (log ${r.log}); `;
   const waiting = r.waiting_for ? `; waiting for ${r.waiting_for.join(', ')}` : '';
   console.log(`#${r.issue}: ${gate}now ${r.stage}${waiting}`);
 }

@@ -4,6 +4,7 @@
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
+//   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 
@@ -147,6 +148,12 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     const p = m ? join(this.dir, 'changed', `${m[1]}.lines`) : '';
     return p && existsSync(p) ? Number(readFileSync(p, 'utf8').trim()) || 0 : 0;
+  }
+  async carriedBranches(worktree: string, branches: string[]): Promise<string[]> {
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'carried', `${m[1]}.txt`) : '';
+    const listed = p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
+    return branches.filter((b) => listed.includes(b));
   }
   async log(): Promise<string> {
     return '';

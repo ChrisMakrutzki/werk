@@ -15,7 +15,7 @@ export type JournalEvent =
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number }
   | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; profile?: string; model?: string; command?: string }
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; error?: string; waiting_for?: string[]; usage?: Usage }
-  | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean }
+  | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
@@ -89,7 +89,7 @@ export function describe(e: JournalEntry): string {
       what = `report ${who(e.stage, e.reviewer)}: ${e.failed ? 'failed' : e.valid ? 'valid' : `invalid: ${e.error}`}${e.waiting_for?.length ? `; waiting for ${e.waiting_for.join(', ')}` : ''}${e.usage ? `; ${formatTokens(e.usage.tokens)} tokens${e.usage.cost_usd !== undefined ? ` ($${e.usage.cost_usd.toFixed(2)})` : ''}` : ''}`;
       break;
     case 'gate':
-      what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
+      what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})${e.carried?.length ? `, branch carries ${e.carried.map((n) => `#${n}`).join(', ')}` : ''}`;
       break;
     case 'check':
       what = `check (${e.reviewer}) ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
