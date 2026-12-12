@@ -122,6 +122,10 @@ export class GitHubForge implements Forge {
     return carried;
   }
 
+  async fetchBase(): Promise<void> {
+    await git(this.root, 'fetch', '--quiet', 'origin', await this.defaultBranch());
+  }
+
   async containsBase(worktree: string): Promise<boolean> {
     const branch = await this.defaultBranch();
     await git(worktree, 'fetch', '--quiet', 'origin', branch);
