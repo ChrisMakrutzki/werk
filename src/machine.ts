@@ -95,6 +95,17 @@ function advisoryComment(name: string, r: ReviewResult): Effect {
   };
 }
 
+function approvalComment(name: string, r: ReviewResult): Effect {
+  const list = r.findings.map((f) => `- [${f.severity}] ${f.file}:${f.line}: ${f.summary}`).join('\n');
+  return {
+    type: 'pr-comment',
+    reviewer: name,
+    verdict: r.verdict,
+    findings: r.findings.length,
+    body: `**werk** · review \`${name}\`: approve\n\n${list}`,
+  };
+}
+
 /** Reviewers to rerun: blocking ones whose last verdict was "changes"; null means route afresh. */
 function rerunReviewers(job: Job, config: Config): string[] | null {
   const changes = Object.entries(job.review.verdicts)
@@ -198,10 +209,12 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.review.verdicts[name] = r.verdict;
         findings.push(...r.findings.map((f) => ({ ...f, reviewer: name })));
       }
-      // Advisory findings go to the PR, never to the builder.
+      // Advisory findings go to the PR, never to the builder; so do the findings of a blocking approve, which would otherwise die with the worktree.
       for (const { name } of config.reviewers) {
         const r = event.results[name];
-        if (pending.includes(name) && isAdvisory(config, name) && r && r.findings.length) effects.push(advisoryComment(name, r));
+        if (!pending.includes(name) || !r || !r.findings.length) continue;
+        if (isAdvisory(config, name)) effects.push(advisoryComment(name, r));
+        else if (r.verdict === 'approve') effects.push(approvalComment(name, r));
       }
       job.review.pending = null;
       delete job.review.failed;
