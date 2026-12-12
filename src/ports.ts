@@ -57,7 +57,7 @@ export interface Forge {
   containsBase(worktree: string): Promise<boolean>;
   /** Rebases the branch in `worktree` onto `origin/<default>`. Returns the head from before; null when the rebase failed, after aborting it so the worktree is as it was. */
   rebaseOntoBase(worktree: string): Promise<{ from: string } | null>;
-  /** True when `git range-diff <from>...HEAD` shows every commit pair as `=`; empty output, any other pair or a git error is false. */
+  /** True when `git range-diff <merge-base of from and the base>..<from> <base>..HEAD` (the branch's own commits before and after the rebase) shows every commit pair as `=`; empty output, any other pair or a git error is false. */
   patchUnchanged(worktree: string, from: string): Promise<boolean>;
   /** What branches are compared against, e.g. `origin/main`. */
   diffBase(): Promise<string>;
