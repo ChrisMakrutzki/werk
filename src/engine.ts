@@ -572,7 +572,8 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     if (failed.includes(name)) continue;
     const file = store.resultFile(n, 'review', name, job.worktree);
     if (!existsSync(file)) {
-      missing.push(name);
+      if (name === opts.reviewer) errors.push(`${name}: result file ${file} does not exist`);
+      else missing.push(name);
       continue;
     }
     const r = readResult(file, 'review');

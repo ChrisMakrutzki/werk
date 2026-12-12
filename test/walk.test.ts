@@ -217,6 +217,21 @@ describe('walk from ready to done', () => {
     assert.doesNotMatch(readFileSync(actions[0].prompt_file, 'utf8'), /Adds a toggle/, 'reviewers see nothing the builder said');
   });
 
+  it('report --reviewer exits 2 when that reviewer has no result file, and changes nothing', () => {
+    const stateFile = join(root, '.werk', 'state', '7.json');
+    const before = readFileSync(stateFile, 'utf8');
+    const r = werk('report', '7', '--reviewer', 'code');
+    assert.equal(r.code, 2);
+    assert.match(r.out.error, /result file .* does not exist/);
+    const last = (ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1);
+    assert.deepEqual([last.reviewer, last.valid, last.waiting_for], ['code', false, undefined]);
+    assert.equal(readFileSync(stateFile, 'utf8'), before);
+    const [code] = ok('next');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    assert.deepEqual(ok('report', '7', '--reviewer', 'code').waiting_for, ['ux']);
+    rmSync(code.result_file);
+  });
+
   it('report waits until every reviewer is in, then sends changes back to build', () => {
     const [code, ux] = ok('next');
     ok('started', '7', '--reviewer', 'code');
@@ -325,6 +340,8 @@ describe('walk from ready to done', () => {
       ...gatePass,
       'effect create-pr #1000',
       'gate > review on gate [code,ux]',
+      'report review/code invalid',
+      'report review/code valid waiting ux',
       'started review/code fast',
       'started review/ux strong',
       'report review/code valid waiting ux',
@@ -543,7 +560,10 @@ describe('advisory reviewers', () => {
     assert.equal(ok('gate', '7').stage, 'review');
     const actions = ok('next');
     assert.deepEqual(actions.map((x: any) => [x.reviewer, x.advisory]), [['code', undefined], ['ux', undefined], ['perf', true]]);
-    assert.deepEqual(ok('report', '7', '--reviewer', 'perf').waiting_for, ['code', 'ux', 'perf'], 'no result file yet');
+    const r = werk('report', '7', '--reviewer', 'perf');
+    assert.equal(r.code, 2);
+    assert.match(r.out.error, /perf: result file .* does not exist/);
+    assert.deepEqual(ok('status')[0].reviewers, ['code', 'ux', 'perf']);
   });
 
   it('--failed is refused for a blocking reviewer, a stranger and without --reviewer', () => {
