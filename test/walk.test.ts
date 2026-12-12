@@ -560,6 +560,7 @@ describe('waiting and limits', () => {
       assert.equal(b.stage, 'build');
       assert.equal(b.return, 'behind');
       assert.match(readFileSync(b.prompt_file, 'utf8'), /moved[\s\S]*rebase/);
+      assert.match(readFileSync(b.prompt_file, 'utf8'), /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*unless the change itself changed[^]*then stop\./i);
       assert.equal(JSON.parse(readFileSync(prFile, 'utf8')).state, 'open');
       const log = ok('log', '60') as any[];
       assert.ok(!log.some((e) => e.kind === 'checks'), 'checks are not consulted while behind');
