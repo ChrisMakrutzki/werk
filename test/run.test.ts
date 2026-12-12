@@ -68,6 +68,7 @@ if (cmd === 'list') {
   for (const a of mine) {
     if (a.needs_you) { a.polls = (a.polls || 0) + 1; const report = { ...a }; if (a.polls > 2) a.needs_you = false; save(a); Object.assign(a, report); }
   }
+  while (marker('pal-block-list')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
   ok(mine.map(({ id, label, dir, status, needs_you }) => ({ id, label, dir, status, needs_you: !!needs_you })));
 }
 if (cmd === 'start') {
@@ -286,6 +287,18 @@ describe('werk run', () => {
     assert.equal(stubCalls('intake'), 0);
     assert.equal(stage(7), 'spec');
     assert.ok(journal().some((e) => e.kind === 'report' && e.valid && e.stage === 'intake'));
+  });
+
+  it('without --once, reports an existing result on a command profile and goes on to the next stage', () => {
+    addIssue(7);
+    assert.equal(werk('next').code, 0);
+    writeFileSync(join(root, '.werk', 'state', '7', 'intake.result.json'), '{"verdict":"accept","type":"fix","slug":"x","risk":"low"}');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stubCalls('intake'), 0);
+    assert.ok(stubCalls('spec') > 0, 'the spec stub ran');
+    assert.ok(journal().some((e) => e.kind === 'report' && e.valid && e.stage === 'intake'));
+    assert.equal(stage(7), 'ready-to-merge');
   });
 
   it('stops with a usage error at a model profile', () => {
@@ -537,6 +550,34 @@ describe('werk run, builders in pal spaces', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(palCmd('start').length, 1);
     assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag1'));
+    assert.equal(stage(7), 'ready-to-merge');
+  });
+
+  it('on SIGTERM while looking up the builder for an existing result, stops the pal call and reports nothing', async () => {
+    addIssue(7);
+    for (let i = 0; i < 5 && stage(7) !== 'build'; i++) assert.equal(werk('run', '--once').code, 0);
+    assert.equal(stage(7), 'build');
+    const wt = worktree(7);
+    mkdirSync(join(fixture, 'pal', 'agents'), { recursive: true });
+    writeFileSync(join(fixture, 'pal', 'agents', 'ag9.json'), JSON.stringify({ id: 'ag9', label: 'space / werk #7 build', dir: wt, status: 'idle', needs_you: false }));
+    mkdirSync(join(wt, '.werk-job'), { recursive: true });
+    writeFileSync(join(wt, '.werk-job', 'build.result.json'), JSON.stringify({ verdict: 'done', pr_title: 'Add thing', pr_body: 'It adds the thing.' }));
+    mark('pal-block-list');
+    const listsBefore = palCmd('list').length;
+    const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(child);
+    const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
+    for (let i = 0; i < 100 && palCmd('list').length === listsBefore; i++) await new Promise((r) => setTimeout(r, 100));
+    assert.ok(palCmd('list').length > listsBefore, 'looking up the builder');
+    child.kill('SIGTERM');
+    const code = await Promise.race([exited, new Promise<string>((r) => setTimeout(() => r('hung'), 10_000))]);
+    assert.equal(code, 143);
+    assert.equal(stage(7), 'build');
+    assert.ok(!journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid));
+    rmSync(join(fixture, 'pal-block-list'));
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid));
     assert.equal(stage(7), 'ready-to-merge');
   });
 

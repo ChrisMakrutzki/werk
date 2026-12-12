@@ -171,13 +171,13 @@ export interface PalAgent {
   dir?: string;
 }
 
-/** werk's builders among pal's agents, by issue: labelled "werk #N build" (pal puts "<space> / " before it), in the job's worktree. */
 /** The issue a pal agent label names as its build ("<space> / werk #N build"), else null. */
 export function builderIssue(label: string): number | null {
   const m = /(?:^|\/ )werk #(\d+) build$/.exec(label);
   return m ? Number(m[1]) : null;
 }
 
+/** werk's builders among pal's agents, by issue: labelled "werk #N build" (pal puts "<space> / " before it), in the job's worktree. */
 export function palBuilders(agents: PalAgent[], jobs: Job[]): Map<number, { id: string; status: string }> {
   const out = new Map<number, { id: string; status: string }>();
   for (const a of agents) {
