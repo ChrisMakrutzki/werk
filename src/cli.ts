@@ -100,12 +100,12 @@ function printHuman(cmd: string, out: unknown): void {
     if (!jobs.length) return console.log('no jobs in progress');
     for (const j of jobs) {
       const extra = [
-        `gate ${j.counters.gate_attempts}`,
-        `review ${j.counters.review_rounds}`,
+        j.stage === 'done' ? null : `gate ${j.counters.gate_attempts}`,
+        j.stage === 'done' ? null : `review ${j.counters.review_rounds}`,
         j.pr ? `PR ${j.pr.url}` : null,
         j.worktree,
       ].filter(Boolean);
-      console.log(`#${j.issue} ${j.stage} (${extra.join(', ')})${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
+      console.log(`#${j.issue} ${j.stage}${extra.length ? ` (${extra.join(', ')})` : ''}${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
       for (const l of engine.findingLines(j.findings)) console.log(l);
     }
     return;
