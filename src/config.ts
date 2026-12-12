@@ -14,6 +14,17 @@ export function durationMs(s: string): number | null {
   return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'] : null;
 }
 
+const ISO_TIME = /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)?)?$/;
+
+/** Start instant for `log --since`: a duration back from `now`, or an ISO date or date-time (local time without an offset); null for anything else. */
+export function sinceMs(s: string, now: number): number | null {
+  const d = durationMs(s);
+  if (d !== null) return now - d;
+  if (!ISO_TIME.test(s)) return null;
+  const t = Date.parse(s.includes('T') ? s : `${s}T00:00`);
+  return Number.isNaN(t) ? null : t;
+}
+
 const Duration = z
   .string()
   .regex(DURATION, 'duration like "90s", "20m" or "1h"')

@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ConfigError, durationMs, loadConfig } from './config.js';
+import { ConfigError, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
@@ -29,8 +29,9 @@ Commands:
   status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
-  log [<issue>] [--since <duration>] [--stats]
+  log [<issue>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
+                                           --since: a duration ("1h") or an ISO date or time ("2026-12-12", "2026-12-12T21:04"; local unless it has an offset);
                                            --stats: time per stage, gate runs and review rounds per job, merges per day
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
@@ -215,9 +216,11 @@ async function main(argv: string[]): Promise<number> {
         const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);
         let from = 0;
         if (values.since !== undefined) {
-          const ms = durationMs(values.since);
-          if (ms === null) throw new UsageError('--since needs a duration like "90s", "20m" or "1h"');
-          from = Date.now() - ms;
+          const t = sinceMs(values.since, Date.now());
+          if (t === null) {
+            throw new UsageError('--since needs a duration like "90s", "20m" or "1h", or a date or time like "2026-12-12" or "2026-12-12T21:04"');
+          }
+          from = t;
         }
         const entries = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
         if (values.stats) {
