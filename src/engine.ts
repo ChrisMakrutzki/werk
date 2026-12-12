@@ -459,7 +459,7 @@ function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: stri
  * The tokens an agent run used, for its report: what the driver says, else the usage file its command wrote
  * (read once), else Claude Code's transcripts since the run started. None for a review round reported whole.
  */
-function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions): Usage | undefined {
+function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session: string | undefined): Usage | undefined {
   if (opts.tokens !== undefined) return { tokens: opts.tokens, source: 'driver' };
   if (stage === 'review' && !opts.reviewer) return undefined;
   const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree);
@@ -474,8 +474,8 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions): Usage 
     .at(-1);
   if (!started) return undefined;
   const cwd = job.worktree ?? ctx.root;
-  const session = opts.session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
-  const paths = findTranscripts({ root: ctx.root, cwd, session, worktreeScan: stage === 'build' && job.worktree !== undefined });
+  const sess = session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
+  const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined });
   return transcriptUsage(paths, Date.parse(started.at), Date.now()) ?? undefined;
 }
 
@@ -495,15 +495,17 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
       const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
-      const usage = runUsage(ctx, job, job.stage, opts);
-      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.session ? { session: opts.session } : {}), ...(usage ? { usage } : {}) };
+      const session = opts.session ?? (r.ok ? r.value.session : undefined);
+      const usage = runUsage(ctx, job, job.stage, opts, session);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(session ? { session } : {}), ...(usage ? { usage } : {}) };
       if (!r.ok) {
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
         throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
       }
       ctx.journal.append(n, { ...entry, valid: true });
-      if (opts.session) job.sessions[job.stage] = opts.session;
-      const event = { type: job.stage, result: r.value } as Event;
+      if (session) job.sessions[job.stage] = session;
+      const { session: _session, ...result } = r.value;
+      const event = { type: job.stage, result } as Event;
       const after = await advance(ctx, job, event);
       return { issue: n, stage: after.stage };
     }
@@ -515,6 +517,7 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
         throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
       }
       const results: Record<string, ReviewResult> = {};
+      const fileSessions: Record<string, string> = {};
       const missing: string[] = [];
       const errors: string[] = [];
       for (const name of pending) {
@@ -524,16 +527,21 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
           continue;
         }
         const r = readResult(file, 'review');
-        if (r.ok) results[name] = r.value;
-        else errors.push(`${name}: ${r.error}`);
+        if (r.ok) {
+          const { session, ...result } = r.value;
+          results[name] = result;
+          if (session) fileSessions[name] = session;
+        } else errors.push(`${name}: ${r.error}`);
       }
-      const usage = runUsage(ctx, job, job.stage, opts);
-      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(opts.session ? { session: opts.session } : {}), ...(usage ? { usage } : {}) };
+      const reviewerSession = opts.reviewer ? (opts.session ?? fileSessions[opts.reviewer]) : undefined;
+      const usage = runUsage(ctx, job, job.stage, opts, reviewerSession);
+      const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(reviewerSession ? { session: reviewerSession } : {}), ...(usage ? { usage } : {}) };
       if (errors.length) {
         ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
         throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
       }
       ctx.journal.append(n, { ...entry, valid: true, ...(missing.length ? { waiting_for: missing } : {}) });
+      for (const [name, h] of Object.entries(fileSessions)) job.sessions[`review:${name}`] = h;
       if (opts.reviewer && opts.session) job.sessions[`review:${opts.reviewer}`] = opts.session;
       if (missing.length) {
         store.save(job);

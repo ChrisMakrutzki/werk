@@ -6,8 +6,11 @@ const needsMessage = (verdicts: string[]) => (r: { verdict: string; message?: st
   }
 };
 
+const session = z.string().trim().min(1).optional();
+
 export const IntakeResult = z
   .object({
+    session,
     verdict: z.enum(['accept', 'needs-info', 'reject']),
     message: z.string().optional(),
     type: z.enum(['feature', 'fix', 'tech']).optional(),
@@ -28,11 +31,12 @@ export const IntakeResult = z
   });
 export type IntakeResult = z.infer<typeof IntakeResult>;
 
-export const SpecResult = z.object({ spec_markdown: z.string().trim().min(1) });
+export const SpecResult = z.object({ session, spec_markdown: z.string().trim().min(1) });
 export type SpecResult = z.infer<typeof SpecResult>;
 
 export const BuildResult = z
   .object({
+    session,
     verdict: z.enum(['done', 'blocked']),
     message: z.string().optional(),
     pr_title: z.string().optional(),
@@ -57,6 +61,7 @@ export type ReviewFinding = z.infer<typeof ReviewFinding>;
 
 export const ReviewResult = z
   .object({
+    session,
     verdict: z.enum(['approve', 'changes']),
     findings: z.array(ReviewFinding),
   })
@@ -95,5 +100,8 @@ export function parseResult<S extends ResultStage>(stage: S, text: string): Pars
 
 /** JSON Schema of a stage's result, for prompts. */
 export function resultJsonSchema(stage: ResultStage): unknown {
-  return z.toJSONSchema(RESULT_SCHEMAS[stage]);
+  // `session` is for the command, not the model: leave it out of what prompts show.
+  const schema = z.toJSONSchema(RESULT_SCHEMAS[stage]) as { properties?: Record<string, unknown>; required?: string[] };
+  delete schema.properties?.session;
+  return schema;
 }

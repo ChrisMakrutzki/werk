@@ -9,7 +9,8 @@ branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 #   model   = passed untouched to the driver, which starts its own subagent with it
 #   command = a command line the driver runs in the worktree (or main checkout);
 #             placeholders {prompt_file} {result_file} {worktree} {job_dir}; optional
-#             resume = "..." with {session} continues an earlier run
+#             resume = "..." with {session} continues an earlier run;
+#             the command writes "session": "<handle>" into its result for it
 [agents.fast]
 model = ""
 [agents.balanced]

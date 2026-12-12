@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
 import { nodeCheck } from '../src/doctor.js';
 import { agentSpec } from '../src/engine.js';
-import { type IntakeResult, parseResult } from '../src/results.js';
+import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { reviewerProfile, routeReviewers } from '../src/routing.js';
 import { BASE_CONFIG, config } from './helpers.js';
 
@@ -76,6 +76,26 @@ describe('results', () => {
     assert.equal(parseResult('review', `{"verdict":"changes","findings":${should}}`).ok, false);
     assert.equal(parseResult('review', `{"verdict":"approve","findings":${must}}`).ok, false);
     assert.equal(parseResult('review', `{"verdict":"changes","findings":${must}}`).ok, true);
+  });
+
+  it('accepts an optional session on every stage, but never advertises it', () => {
+    const valid = {
+      intake: { verdict: 'accept', type: 'fix', slug: 's', risk: 'low' },
+      spec: { spec_markdown: 'x' },
+      build: { verdict: 'done', pr_title: 't', pr_body: 'b' },
+      review: { verdict: 'approve', findings: [] },
+    } as const;
+    for (const stage of ['intake', 'spec', 'build', 'review'] as const) {
+      assert.equal(parseResult(stage, JSON.stringify(valid[stage])).ok, true, stage);
+      const withSession = parseResult(stage, JSON.stringify({ ...valid[stage], session: ' h1 ' }));
+      assert.equal(withSession.ok && (withSession.value as { session?: string }).session, 'h1', stage);
+      for (const bad of ['', '  ', 3]) {
+        const r = parseResult(stage, JSON.stringify({ ...valid[stage], session: bad }));
+        assert.equal(r.ok, false, stage);
+        assert.match(!r.ok ? r.error : '', /session/);
+      }
+      assert.equal('session' in ((resultJsonSchema(stage) as { properties: object }).properties), false, stage);
+    }
   });
 
   it('reports invalid JSON', () => {
