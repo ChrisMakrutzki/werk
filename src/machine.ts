@@ -183,6 +183,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         // After resolving a conflict or rebasing onto a moved base, the code reviewer checks the result.
         const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind' || job.feedback?.kind === 'rebased';
         job.counters.gate_attempts = 0;
+        if (job.feedback?.kind === 'rebased') job.review.rebased = true;
+        else delete job.review.rebased;
         delete job.feedback;
         effects.push({ type: 'push' });
         effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
@@ -230,6 +232,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       }
       job.review.pending = null;
       delete job.review.failed;
+      delete job.review.rebased;
       if (blocking.every((name) => job.review.verdicts[name] === 'approve')) {
         effects.push({ type: 'pr-ready' });
         job.stage = 'ready-to-merge';

@@ -664,7 +664,7 @@ describe('waiting and limits', () => {
         assert.equal(ok('gate', '63').stage, 'review');
         const actions = ok('next', '--only', '63');
         assert.deepEqual(actions.map((a: any) => a.reviewer), ['code']);
-        assert.notEqual(actions[0].return, 'behind');
+        assert.equal(actions[0].return, 'rebased');
         write(actions[0].result_file, { verdict: 'approve', findings: [] });
         assert.equal(ok('report', '63', '--reviewer', 'code').stage, 'ready-to-merge');
         assert.ok(!started(63).includes('build'));
