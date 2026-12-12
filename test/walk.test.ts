@@ -424,7 +424,10 @@ describe('walk from ready to done', () => {
   it('log filters by issue and time; status says since when', () => {
     assert.deepEqual(ok('log', '7', '--since', '1h').length, ok('log', '7').length);
     assert.deepEqual(ok('log', '--since', '0s').length, 0);
+    assert.equal(ok('log', '7', '--since', '2000-01-01').length, ok('log', '7').length);
+    assert.equal(ok('log', '--since', '2999-01-01T00:00').length, 0);
     assert.equal(werk('log', '--since', 'yesterday').code, 2);
+    assert.equal(werk('log', '--since', '2026-13-01').code, 2);
     const [s] = ok('status', '--all');
     assert.equal(s.since, ok('log', '7').at(-1).at);
     const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8' }).stdout;

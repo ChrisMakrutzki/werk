@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
+import { ConfigError, deepMerge, parseConfig, sinceMs } from '../src/config.js';
 import { doctor, flagCheck, nodeCheck } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
@@ -464,5 +464,26 @@ describe('dependsOn', () => {
 
   it('drops the issue itself and duplicates, and sorts', () => {
     assert.deepEqual(deps('Depends on #1 and #9 and #3\nDepends on #3', 1), [3, 9]);
+  });
+});
+
+describe('sinceMs', () => {
+  const now = Date.UTC(2026, 11, 12, 22, 0);
+  it('takes a duration back from now', () => {
+    assert.equal(sinceMs('1h', now), now - 3600e3);
+    assert.equal(sinceMs('0s', now), now);
+  });
+  it('reads a date and an offset-less time as local time', () => {
+    assert.equal(sinceMs('2026-12-12', now), new Date(2026, 11, 12).getTime());
+    assert.equal(sinceMs('2026-12-12T21:04', now), new Date(2026, 11, 12, 21, 4).getTime());
+    assert.equal(sinceMs('2026-12-12T21:04:05', now), new Date(2026, 11, 12, 21, 4, 5).getTime());
+    assert.equal(sinceMs('2026-12-12T21:04:05.250', now), new Date(2026, 11, 12, 21, 4, 5, 250).getTime());
+  });
+  it('honours Z and an offset', () => {
+    assert.equal(sinceMs('2026-12-12T21:04Z', now), Date.UTC(2026, 11, 12, 21, 4));
+    assert.equal(sinceMs('2026-12-12T21:04+02:00', now), Date.UTC(2026, 11, 12, 19, 4));
+  });
+  it('rejects anything else', () => {
+    for (const s of ['yesterday', 'Dec 12 2026', '12/12/2026', '2026-13-01', '2026-12-12T25:00', '']) assert.equal(sinceMs(s, now), null, s);
   });
 });
