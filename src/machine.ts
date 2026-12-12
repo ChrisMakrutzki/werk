@@ -84,26 +84,23 @@ export function isAdvisory(config: Config, name: string): boolean {
   return config.reviewers.find((r) => r.name === name)?.mode === 'advisory';
 }
 
-function advisoryComment(name: string, r: ReviewResult): Effect {
+function reviewComment(name: string, r: ReviewResult, header: string): Effect {
   const list = r.findings.map((f) => `- [${f.severity}] ${f.file}:${f.line}: ${f.summary}`).join('\n');
   return {
     type: 'pr-comment',
     reviewer: name,
     verdict: r.verdict,
     findings: r.findings.length,
-    body: `**werk** · advisory review \`${name}\`: ${r.verdict} (does not block)\n\n${list}`,
+    body: `${header}\n\n${list}`,
   };
 }
 
+function advisoryComment(name: string, r: ReviewResult): Effect {
+  return reviewComment(name, r, `**werk** · advisory review \`${name}\`: ${r.verdict} (does not block)`);
+}
+
 function approvalComment(name: string, r: ReviewResult): Effect {
-  const list = r.findings.map((f) => `- [${f.severity}] ${f.file}:${f.line}: ${f.summary}`).join('\n');
-  return {
-    type: 'pr-comment',
-    reviewer: name,
-    verdict: r.verdict,
-    findings: r.findings.length,
-    body: `**werk** · review \`${name}\`: approve\n\n${list}`,
-  };
+  return reviewComment(name, r, `**werk** · review \`${name}\`: approve`);
 }
 
 /** Reviewers to rerun: blocking ones whose last verdict was "changes"; null means route afresh. */
