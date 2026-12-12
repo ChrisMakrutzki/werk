@@ -280,6 +280,21 @@ describe('walk from ready to done', () => {
     assert.match(readFileSync(b.prompt_file, 'utf8'), /conflicts with `main`[\s\S]*rebase/);
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
     write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
+    const behind = join(fixture(), 'behind', '7');
+    const pushesFile = join(fixture(), 'pushes.log');
+    const pushed = () => (existsSync(pushesFile) ? readFileSync(pushesFile, 'utf8') : '');
+    const before = pushed();
+    mkdirSync(dirname(behind), { recursive: true });
+    writeFileSync(behind, '');
+    const rejected = werk('report', '7');
+    assert.equal(rejected.code, 2);
+    assert.match(rejected.out.error, /behind main[\s\S]*rebase onto main/);
+    assert.equal(ok('status').find((j: any) => j.issue === 7).stage, 'build');
+    const last = (ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1);
+    assert.equal(last.valid, false);
+    assert.match(last.error, /rebase onto main/);
+    assert.equal(pushed(), before);
+    rmSync(behind);
     ok('report', '7');
     ok('gate', '7');
     const actions = ok('next');
@@ -365,6 +380,7 @@ describe('walk from ready to done', () => {
       'effect pr-ready #1000',
       'review > ready-to-merge on review',
       'ready-to-merge > build on conflict',
+      'report build invalid',
       'report build valid',
       'build > gate on build',
       ...gatePass,
@@ -856,6 +872,54 @@ describe('dependencies', () => {
     const { FixtureSource } = await import('../src/fixture.js');
     assert.ok(!(await new FixtureSource(fixture()).ready()).some((i) => i.number === 81));
     assert.ok((await new FixtureSource(fixture()).ready()).some((i) => i.number === 80));
+  });
+});
+
+describe('behind check', () => {
+  let outer: string;
+  const stage = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).stage;
+  function toBuild(n: number, slug: string) {
+    addIssue(n, 'ready');
+    const [intake] = ok('next', '--only', String(n));
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug, risk: 'low', flags: [] });
+    ok('report', String(n));
+    const [spec] = ok('next', '--only', String(n));
+    write(spec.result_file, { spec_markdown: '# Spec' });
+    ok('report', String(n));
+    return ok('next', '--only', String(n))[0];
+  }
+  function built(a: any) {
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    ok('report', String(a.issue));
+  }
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-behind-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'behind'));
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('the behind check only applies to a build that came back from a conflict', () => {
+    const behind = join(fixture(), 'behind');
+    const b = toBuild(90, 'ordinary');
+    writeFileSync(join(behind, '90'), '');
+    built(b);
+    assert.equal(stage(90), 'gate');
+
+    const c = toBuild(91, 'conflicted');
+    writeFileSync(join(behind, '91'), '');
+    const stateFile = join(root, '.werk', 'state', '91.json');
+    write(stateFile, { ...JSON.parse(readFileSync(stateFile, 'utf8')), feedback: { kind: 'conflict' } });
+    write(c.result_file, { verdict: 'blocked', message: 'cannot resolve' });
+    ok('report', '91');
+    assert.equal(stage(91), 'needs-human');
   });
 });
 
