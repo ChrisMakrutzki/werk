@@ -239,7 +239,7 @@ export interface Action {
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'round' | null;
+  return: 'gate' | 'review' | 'conflict' | 'carried' | 'round' | null;
   runner: string;
 }
 
@@ -247,6 +247,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   gate: 'your work failed the check',
   review: 'reviewers asked for changes',
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
+  carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
   round: 'the builder changed the branch since your last review; review the current diff and write a new result file',
 };
 
