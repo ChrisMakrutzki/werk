@@ -238,7 +238,7 @@ function reviewerBoxes(c: Ctx): Box[] {
       const failed = (j.review.failed ?? []).includes(r.name);
       markers.push([{ text: `#${j.issue}`, role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
     }
-    if (r.check !== undefined) return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, 'werk', [[{ text: shortCommand(r.check), role: 'werk' }], [{ text: routing(r), role: 'muted' }], ...capped(markers)], c.bw, markers.length > 0);
+    if (r.check !== undefined) return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, 'werk', [[{ text: shortCommand(r.check), role: 'werk' }], [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
     const high = r.agent_high_risk ? [[{ text: `${c.narrow ? 'high: ' : 'high risk: '}${c.narrow ? profileWhat(config, r.agent_high_risk) : r.agent_high_risk}`, role: `p:${r.agent_high_risk}` as Role }]] : [];
     // A high-risk job runs the reviewer on its other profile: colour the box by the profile of the round.
     const profile = inReview.find((j) => (j.review.pending ?? []).includes(r.name));

@@ -197,6 +197,25 @@ describe('check reviewers', () => {
     });
   const by = (d: Diagram, id: string) => d.boxes.find((b) => b.id === id)!;
 
+  it('marks an advisory check reviewer with its own line', () => {
+    const config = parseConfig({
+      agents: { fast: { model: 'haiku' } },
+      source: { kind: 'fixture', dir: 'fixture' },
+      gate: { command: 'npm test', timeout: '20m' },
+      stages: { intake: { agent: 'fast' }, spec: { agent: 'fast' }, build: { agent: 'fast' } },
+      reviewers: [
+        { name: 'code', agent: 'fast' },
+        { name: 'lint', check: 'npm run lint', mode: 'advisory' },
+        { name: 'size', check: 'size-check' },
+      ],
+    });
+    for (const width of [120, 80]) {
+      const d = empty(config, width);
+      assert.match(boxText(by(d, 'review:lint')), /\nadvisory/);
+      assert.doesNotMatch(boxText(by(d, 'review:size')), /advisory/);
+    }
+  });
+
   it('draws the command in werk\'s role, adds no legend entry, and routes like any reviewer', () => {
     for (const width of [120, 80]) {
       const b = by(empty(withCheck(), width), 'review:a11y');
