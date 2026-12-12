@@ -209,6 +209,25 @@ describe('werk run', () => {
     assert.match(r.err, /#7 gate: started/);
   });
 
+  it('runs a check reviewer from the CLI beside the agent reviewer, and the round completes', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(config('stub', '[[reviewers]]\nname = "size"\ncheck = "echo size ok {pr_url}"\nalways = true\n'));
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const j = journal();
+    const check = j.find((e) => e.kind === 'check');
+    assert.ok(check && check.kind === 'check' && check.pass && check.reviewer === 'size' && check.exit_code === 0);
+    assert.equal(j.filter((e) => e.kind === 'check').length, 1, 'the check runs once, not again while the round waits');
+    assert.ok(j.some((e) => e.kind === 'started' && e.stage === 'review' && e.reviewer === 'size' && e.command === 'echo size ok {pr_url}'));
+    assert.ok(j.some((e) => e.kind === 'report' && e.valid && e.reviewer === 'size' && e.usage === undefined));
+    assert.ok(j.some((e) => e.kind === 'report' && e.valid && e.reviewer === 'code'));
+    assert.equal(stubCalls('review.size'), 0, 'no agent ran for the check');
+    assert.equal(stubCalls('review.code'), 1);
+    assert.match(r.err, /#7 review: done/);
+  });
+
   it('with --json prints the touched jobs as an array', () => {
     addIssue(7);
     const r = werk('--json', 'run');

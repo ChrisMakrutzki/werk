@@ -52,8 +52,11 @@ const Flag = z.unknown().transform((v, ctx): { name: string; when?: string } => 
 const Reviewer = z
   .object({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'reviewer name must be lowercase letters, digits and dashes'),
-    agent: z.string(),
+    agent: z.string().optional(),
     agent_high_risk: z.string().optional(),
+    /** A deterministic command instead of an agent: exit 0 approves, anything else asks for changes. */
+    check: z.string().min(1).optional(),
+    timeout: Duration.optional(),
     flags: z.array(Flag).default([]),
     paths: z.array(z.string()).default([]),
     always: z.boolean().default(false),
@@ -64,7 +67,17 @@ const Reviewer = z
     /** An advisory reviewer comments on the PR; it never sends the job back to build. */
     mode: z.enum(['blocking', 'advisory']).default('blocking'),
   })
-  .strict();
+  .strict()
+  .superRefine((r, ctx) => {
+    if ((r.agent === undefined) === (r.check === undefined)) {
+      ctx.addIssue({ code: 'custom', message: 'a reviewer has exactly one of "agent" and "check"' });
+    }
+    if (r.agent === undefined && r.check !== undefined) {
+      if (r.agent_high_risk !== undefined) ctx.addIssue({ code: 'custom', path: ['agent_high_risk'], message: '"agent_high_risk" needs "agent"' });
+      if (r.skills.length) ctx.addIssue({ code: 'custom', path: ['skills'], message: '"skills" needs "agent"' });
+    }
+    if (r.timeout !== undefined && r.check === undefined) ctx.addIssue({ code: 'custom', path: ['timeout'], message: '"timeout" needs "check"' });
+  });
 export type Reviewer = z.infer<typeof Reviewer>;
 
 const Source = z.discriminatedUnion('kind', [
@@ -132,6 +145,9 @@ export const Config = z
       if (names.has(r.name)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, 'name'], message: `duplicate reviewer "${r.name}"` });
       names.add(r.name);
       if (r.name === 'code' && r.mode === 'advisory') ctx.addIssue({ code: 'custom', path: ['reviewers', i, 'mode'], message: 'the "code" reviewer must be blocking' });
+      if (r.name === 'code' && r.agent === undefined && r.check !== undefined) {
+        ctx.addIssue({ code: 'custom', path: ['reviewers', i], message: 'the "code" reviewer needs "agent"; it cannot be a check' });
+      }
       for (const key of ['agent', 'agent_high_risk'] as const) {
         const p = r[key];
         if (p !== undefined && !has(p)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, key], message: `no agent profile named "${p}"` });
