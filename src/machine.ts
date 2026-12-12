@@ -15,6 +15,7 @@ export type Event =
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[] }
   | { type: 'merged' }
   | { type: 'conflict' }
+  | { type: 'behind' }
   | { type: 'closed' }
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
@@ -50,6 +51,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   review: ['review'],
   merged: ['ready-to-merge'],
   conflict: ['ready-to-merge'],
+  behind: ['ready-to-merge'],
   closed: ['ready-to-merge'],
   'auto-merge': ['ready-to-merge'],
   'checks-failed': ['ready-to-merge'],
@@ -164,8 +166,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
           enterBuild(job, effects);
         }
       } else if (event.pass) {
-        // After resolving a conflict, the code reviewer checks the resolution.
-        const afterConflict = job.feedback?.kind === 'conflict';
+        // After resolving a conflict or rebasing onto a moved base, the code reviewer checks the result.
+        const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind';
         job.counters.gate_attempts = 0;
         delete job.feedback;
         effects.push({ type: 'push' });
@@ -222,6 +224,11 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
 
     case 'conflict':
       job.feedback = { kind: 'conflict' };
+      enterBuild(job, effects);
+      break;
+
+    case 'behind':
+      job.feedback = { kind: 'behind' };
       enterBuild(job, effects);
       break;
 
