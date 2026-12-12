@@ -32,7 +32,7 @@ Commands:
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   log [<issue>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
-                                           --since: a duration ("1h") or an ISO time with an offset ("2026-12-12T09:30:00Z");
+                                           --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
                                            --stats: time per stage, gate runs and review rounds per job, merges per day
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
