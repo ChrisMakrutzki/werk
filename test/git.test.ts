@@ -93,3 +93,24 @@ describe('GitHubForge patchUnchanged', () => {
     assert.equal(await forge.patchUnchanged(wt, 'deadbeefdeadbeef'), false);
   });
 });
+
+describe('GitHubForge fetchBase', () => {
+  it('updates origin/main only; the local branch and working tree stay', async () => {
+    const wt = scenario('fetch', () => {});
+    git(wt, 'checkout', '-q', 'main');
+    const local = git(wt, 'rev-parse', 'main');
+    const peer = join(dir, 'fetch-peer');
+    git(dir, 'clone', '-q', join(dir, 'fetch-origin.git'), peer);
+    commit(peer, 'new.txt', 'n\n', 'new on origin');
+    git(peer, 'push', '-q', 'origin', 'main');
+    const tip = git(peer, 'rev-parse', 'HEAD');
+    const f = new GitHubForge(wt);
+    (f as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
+    await f.fetchBase();
+    assert.equal(git(wt, 'rev-parse', 'origin/main'), tip);
+    assert.equal(git(wt, 'rev-parse', 'main'), local);
+    assert.equal(git(wt, 'rev-parse', 'HEAD'), local);
+    assert.equal(existsSync(join(wt, 'new.txt')), false);
+    assert.equal(git(wt, 'status', '--porcelain'), '');
+  });
+});

@@ -10,6 +10,7 @@
 //   range-diff-changed/<issue>  marker: the patch differs after the rebase
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
+//   fetches.log  one line per fetchBase call: the default branch
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -106,6 +107,9 @@ export class FixtureForge implements Forge {
   }
   async defaultBranch(): Promise<string> {
     return 'main';
+  }
+  async fetchBase(): Promise<void> {
+    appendFileSync(join(this.dir, 'fetches.log'), `${await this.defaultBranch()}\n`);
   }
   async push(_worktree: string, branch: string): Promise<void> {
     appendFileSync(join(this.dir, 'pushes.log'), `${branch}\n`);
