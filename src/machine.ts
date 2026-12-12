@@ -11,11 +11,11 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[] }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[] }
   | { type: 'merged' }
   | { type: 'conflict' }
-  | { type: 'behind' }
+  | { type: 'behind'; /** werk rebased the branch cleanly itself; `from` is the head before. */ rebased?: { from: string } }
   | { type: 'closed' }
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
@@ -173,9 +173,15 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         } else {
           enterBuild(job, effects);
         }
+      } else if (event.pass && event.unchanged && job.feedback?.kind === 'rebased') {
+        // werk's own rebase left the patch as it was: the approval stands, so push and wait to merge.
+        job.counters.gate_attempts = 0;
+        delete job.feedback;
+        effects.push({ type: 'push' });
+        job.stage = 'ready-to-merge';
       } else if (event.pass) {
         // After resolving a conflict or rebasing onto a moved base, the code reviewer checks the result.
-        const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind';
+        const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind' || job.feedback?.kind === 'rebased';
         job.counters.gate_attempts = 0;
         delete job.feedback;
         effects.push({ type: 'push' });
@@ -238,8 +244,13 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'behind':
-      job.feedback = { kind: 'behind' };
-      enterBuild(job, effects);
+      if (event.rebased) {
+        job.feedback = { kind: 'rebased', from: event.rebased.from };
+        job.stage = 'gate';
+      } else {
+        job.feedback = { kind: 'behind' };
+        enterBuild(job, effects);
+      }
       break;
 
     case 'closed':

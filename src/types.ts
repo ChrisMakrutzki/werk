@@ -95,6 +95,8 @@ export type Feedback =
   | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] }
   | { kind: 'conflict' }
   | { kind: 'behind' }
+  /** werk rebased the branch onto the moved base itself; `from` is the head before the rebase. */
+  | { kind: 'rebased'; from: string }
   /** The branch holds commits of other unfinished jobs' branches. */
   | { kind: 'carried'; jobs: { issue: number; branch: string }[] };
 
