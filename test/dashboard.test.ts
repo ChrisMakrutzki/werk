@@ -7,8 +7,8 @@ import { after, describe, it, snapshot } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createTestApp } from 'tui';
 import type { JournalEntry } from '../src/journal.js';
-import { type DashActions, dashboardKeys, drawDashboard, drawProjects, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
-import { emptyLive, palBuilders, runningAgents } from '../src/views/model.js';
+import { type DashActions, dashboardKeys, drawDashboard, drawProjects, FLASH_MS, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
+import { emptyLive, kpis, MOUSE, palBuilders, runningAgents } from '../src/views/model.js';
 import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
 
@@ -29,13 +29,19 @@ function dashboard(columns = 120, rows = 34) {
     openUrl: (u) => calls.push(`open ${u}`),
     goSpace: (t) => calls.push(`go ${t}`),
   };
-  const app = createTestApp({ columns, rows, view: (f) => drawDashboard(f, model, ui, actions), keys: (k) => dashboardKeys(k, model, ui, actions) });
+  const app = createTestApp({ columns, rows, mouse: MOUSE, view: (f) => drawDashboard(f, model, ui, actions), keys: (k) => dashboardKeys(k, model, ui, actions) });
   app.settle();
   const press = (...keys: string[]) => {
     for (const k of keys) app.press(k);
     app.settle();
   };
-  return { app, ui, calls, press, screen: () => app.screen().join('\n') };
+  return { app, ui, calls, press, model, screen: () => app.screen().join('\n') };
+}
+
+/** The cell where `label` starts. */
+function cellAt(app: ReturnType<typeof createTestApp>, label: string, dx = 0) {
+  const at = app.find(label)!;
+  return app.cell(at.x + dx, at.y);
 }
 
 describe('dashboard', () => {
@@ -62,7 +68,7 @@ describe('dashboard', () => {
     assert.equal(person.bold, true);
   });
 
-  it('underlines the current row of a table without the focus', () => {
+  it('marks the current row of a table without the focus in its margin', () => {
     const d = dashboard();
     const cell = (label: string) => {
       const at = d.app.find(label)!;
@@ -70,8 +76,10 @@ describe('dashboard', () => {
     };
     d.press('tab');
     assert.equal(d.app.focused(), 'agents/content');
-    assert.equal(cell('#10 ').underline, true, 'the jobs table remembers #10');
-    assert.equal(cell('#11 ').underline, false);
+    const row = (label: string) => d.app.find(label)!;
+    assert.equal(d.app.cell(row('#10 ').x - 1, row('#10 ').y).text, '▸', 'the jobs table remembers #10');
+    assert.equal(d.app.cell(row('#11 ').x - 1, row('#11 ').y).text, ' ');
+    assert.equal(cell('#10 ').underline, false);
     assert.equal(cell('#10 ').fg, 12, 'in its actor colour');
   });
 
@@ -134,6 +142,27 @@ describe('dashboard', () => {
     assert.equal(d.app.focused(), 'jobs/content');
   });
 
+  it('a click opens a row; the wheel scrolls the pane under the pointer', () => {
+    const d = dashboard(120, 34);
+    const at = d.app.find('Issue 13 in build')!;
+    d.app.click(at.x, at.y);
+    d.app.settle();
+    assert.equal(d.ui.detail, 13);
+    d.press('escape');
+    const agent = d.app.find('review security')!;
+    d.app.click(agent.x, agent.y);
+    d.app.settle();
+    assert.equal(d.ui.detail, 15, 'an agent row opens its job');
+    d.press('escape');
+    assert.equal(d.app.focused(), 'agents/content', 'the click moved the focus');
+    const log = d.app.find('Log')!;
+    const before = d.screen();
+    d.app.wheel(log.x + 2, log.y + 2, 'up');
+    d.app.settle();
+    assert.notEqual(d.screen(), before, 'the log scrolled back');
+    assert.equal(d.app.focused(), 'agents/content', 'the wheel leaves the focus');
+  });
+
   it('Enter on an agent opens its job', () => {
     const d = dashboard();
     d.press('tab', 'down', 'enter');
@@ -161,6 +190,128 @@ describe('dashboard', () => {
     assert.match(d.screen(), /Jobs \(with finished\)/);
     d.press('?');
     assert.match(d.screen(), /Row colours: who acts next/);
+  });
+});
+
+describe('dashboard extras', () => {
+  it('renders the spec in the detail as Markdown', () => {
+    const d = dashboard();
+    d.press('down', 'down', 'down', 'enter');
+    const s = d.screen();
+    assert.match(s, /── spec ──[^\n]*\n[^\n]*│ Dark mode {2}/, 'the heading without its #');
+    assert.match(s, /• Where: the settings page/);
+    assert.doesNotMatch(s, /\*\*|# Dark/, 'no Markdown syntax left');
+    assert.equal(cellAt(d.app, 'Where:').bold, true);
+  });
+
+  it("measures each agent's run against the stage's usual time", () => {
+    const d = dashboard();
+    assert.match(d.screen(), /Running Status +vs usual/);
+    // The bar's first cell, after the agent's columns in the Agents pane.
+    const bar = (label: string) => {
+      const at = d.app.find(label)!;
+      return d.app.cell(d.app.screen()[at.y]!.search(/[█▉▊▋▌▍▎▏░]/), at.y);
+    };
+    // Build: 12m against a usual 11m, past it; review: 2m against 4m, within it.
+    assert.equal(bar('build           strong').fg, 3, 'past the usual time: gold');
+    assert.equal(bar('review security').fg, 12, 'within it: blue');
+  });
+
+  it('draws the last day of moves in the header, where it fits', () => {
+    assert.match(dashboard().app.screen()[0]!, /needs you +24h [ ▁▂▃▄▅▆▇█]{12} +● agent/);
+    assert.doesNotMatch(dashboard(80, 30).app.screen()[0]!, /24h/);
+  });
+
+  it('lights a row for a moment when its job moves', () => {
+    const d = dashboard();
+    let now = 1000;
+    d.ui.clock = () => now;
+    d.press('f', 'f'); // seen once
+    const job = d.model.snap.jobs.find((j) => j.issue === 14)!;
+    job.stage = 'review';
+    d.press('f', 'f');
+    assert.equal(cellAt(d.app, '#14 ').inverse, true, 'lit');
+    assert.equal(cellAt(d.app, '#13 ').inverse, false);
+    now += FLASH_MS;
+    d.press('f', 'f');
+    assert.equal(cellAt(d.app, '#14 ').inverse, false, 'out again');
+    assert.equal(d.ui.flash.size, 0);
+  });
+
+  it('s shows the stats: time per stage, activity, merges', () => {
+    const d = dashboard();
+    d.press('s');
+    const s = d.screen();
+    assert.match(s, /Time per stage/);
+    assert.match(s, /build +[█▉▊▋▌▍▎▏░]+ +11m00s · 7 +[█▉▊▋▌▍▎▏░]+ +1\.3M · 7/, 'time and tokens per run');
+    assert.match(s, /Tokens +10\.9M · claude-sonnet-5-5 9\.6M · claude-opus-5-5 1\.1M/);
+    assert.match(s, /Activity +transitions per 4 hours, last 7 days/);
+    assert.match(s, /Merges +14 days .* 7 merged, 3 by werk/);
+    assert.match(s, /Jobs +7 done/);
+    d.press('escape');
+    assert.equal(d.ui.stats, false);
+  });
+
+  it('/ filters jobs and log; Enter keeps the filter, Esc clears it', () => {
+    const d = dashboard();
+    d.press('/');
+    d.app.type('review');
+    d.app.settle();
+    let s = d.screen();
+    assert.match(s, /Jobs 2 of 9 · \/review/);
+    assert.match(s, /#12 +Issue 12 in spec-review/);
+    assert.doesNotMatch(s, /Issue 13 in build/);
+    assert.match(s, /Log \d+ of \d+/);
+    assert.equal(cellAt(d.app, 'Issue 15 in review', 12).bg, 3, 'matches marked');
+    d.press('enter');
+    assert.equal(d.ui.filtering, false);
+    assert.match(d.screen(), /esc clear \/review/);
+    assert.equal(d.app.focused(), 'jobs/content');
+    d.press('q');
+    assert.equal(d.calls.at(-1), 'quit', 'keys work again');
+    d.press('escape');
+    assert.equal(d.ui.filter, '');
+    assert.match(d.screen(), /Jobs 9/);
+  });
+
+  it('builds the footer and the help from one keymap, dropping minor keys when narrow', () => {
+    const wide = dashboard();
+    assert.match(wide.app.screen().at(-1)!, /l log · \/ filter · s stats · f finished · \? help · q quit/);
+    const narrow = dashboard(80, 30);
+    assert.match(narrow.app.screen().at(-1)!, /o PR · \/ filter · s stats · \? help · q quit/);
+    narrow.press('?');
+    assert.match(narrow.screen(), /s +time per stage, activity and merges/);
+  });
+});
+
+describe('tiles', () => {
+  it('count from state and journal, each against the period before', () => {
+    const { snap } = fixtureProject();
+    const byTitle = Object.fromEntries(kpis(snap).map((k) => [k.title, k]));
+    assert.deepEqual([byTitle['In progress']!.big, byTitle['In progress']!.delta], ['9', { text: '▲ 9', good: null }], 'none in progress a day ago');
+    assert.equal(byTitle['In progress']!.series.length, 24);
+    const lead = byTitle['Lead time']!;
+    assert.deepEqual([lead.big, lead.small, lead.delta], ['56', 'm', null], 'no finished job the week before');
+    assert.deepEqual([byTitle['Gate pass']!.big, byTitle['Gate pass']!.delta], ['–', null], 'no gate runs journaled');
+    assert.match(byTitle['Tokens']!.big + byTitle['Tokens']!.small, /^[\d.]+[kM]?$/);
+  });
+
+  it('draw at the top from 40 rows, and in the stats', () => {
+    assert.doesNotMatch(dashboard(120, 39).screen(), /In progress jobs/);
+    const d = dashboard(120, 44);
+    const s = d.app.screen();
+    assert.equal(s[1], '', 'room above the tiles');
+    assert.match(s[2]!, /In progress jobs +▲ 9 +│ +Merged today/);
+    assert.match(s[4]!, /^ +█▀█ .*[⠀-⣿]/, 'the 9 in pixel digits, and its line in braille');
+    const small = dashboard(120, 34);
+    small.press('s');
+    assert.match(small.screen(), /│ In progress jobs/);
+  });
+
+  it('draw digits from half blocks', () => {
+    const d = dashboard(120, 44);
+    const lines = d.app.screen().slice(4, 7).map((l) => l.slice(2, 5));
+    assert.deepEqual(lines, ['█▀█', '▀▀█', '▀▀▀']);
   });
 });
 
@@ -221,7 +372,7 @@ describe('dashboard across projects', () => {
     };
     const tabs = [tab('pal', false), tab('werk-sandbox', true)];
     const multi: MultiUi = { current: 0 };
-    const app = createTestApp({ columns: 120, rows: 34, view: (f) => drawProjects(f, tabs, multi), keys: (k) => projectsKeys(k, tabs, multi) });
+    const app = createTestApp({ columns: 120, rows: 34, mouse: MOUSE, view: (f) => drawProjects(f, tabs, multi), keys: (k) => projectsKeys(k, tabs, multi) });
     app.settle();
     const top = () => app.screen()[0]!;
     assert.match(top(), /1 pal 0.*2 werk-sandbox 9 · needs you/);
@@ -237,6 +388,12 @@ describe('dashboard across projects', () => {
     app.press('[');
     app.settle();
     assert.equal(multi.current, 1, '[ wraps around');
+    const first = app.find('1 pal')!;
+    app.click(first.x + 2, first.y);
+    app.settle();
+    assert.equal(multi.current, 0, 'a click on a tab opens it');
+    app.press(']');
+    app.settle();
     app.press('q');
     assert.deepEqual(calls, ['quit werk-sandbox']);
   });

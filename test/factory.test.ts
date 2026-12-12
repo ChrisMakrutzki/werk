@@ -9,7 +9,7 @@ import { parse } from 'smol-toml';
 import { createTestApp } from 'tui';
 import { type Config, parseConfig } from '../src/config.js';
 import { drawFactories, drawRaster, factoriesKeys, factoryKeys, type FactoryTab, type FactoryUi } from '../src/views/factory.js';
-import { emptyLive } from '../src/views/model.js';
+import { emptyLive, MOUSE } from '../src/views/model.js';
 import type { MultiUi } from '../src/views/tabs.js';
 import { NEON } from '../src/views/theme.js';
 import { type Box, type Diagram, layout, rasterize, toText } from '../src/views/factory-layout.js';
@@ -158,6 +158,7 @@ describe('factory across projects', () => {
       columns: 100,
       rows: 30,
       theme: NEON,
+      mouse: MOUSE,
       view: (f) => {
         rows = drawFactories(f, tabs, multi);
       },
@@ -172,9 +173,21 @@ describe('factory across projects', () => {
     app.press(']');
     app.settle();
     assert.match(screen(), /#13 ◆ needs you/);
+    app.wheel(10, 10, 'down');
+    app.settle();
+    assert.equal(tabs[1]!.ui.top, 3, 'the wheel scrolls three rows');
+    app.wheel(10, 10, 'up');
+    app.settle();
+    assert.equal(tabs[1]!.ui.top, 0);
     app.press('end');
     app.settle();
     assert.ok(tabs[1]!.ui.top > 0);
+    const first = app.find('1 pal')!;
+    app.click(first.x + 2, first.y);
+    app.settle();
+    assert.equal(multi.current, 0, 'a click on a tab opens it');
+    app.press('2');
+    app.settle();
     app.press('1');
     app.settle();
     assert.equal(multi.current, 0);

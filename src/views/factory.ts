@@ -10,7 +10,7 @@ import { type FactoryInput, layout, type Raster, rasterize, type Role, toText } 
 import { type LiveProject, startLive } from './live.js';
 import { drawTabBar, type MultiUi, tabKey } from './tabs.js';
 import { ACTOR_STYLE, ANSI, NEON } from './theme.js';
-import { busy, type Live, type Snapshot, SPIN_MS } from './model.js';
+import { busy, type Live, MOUSE, type Snapshot, SPIN_MS } from './model.js';
 
 /**
  * Colours for profiles, by their place in the legend: terminal palette entries, so they follow its theme. The
@@ -89,14 +89,17 @@ export interface FactoryUi {
   tick?: number;
 }
 
-/** Keys for one project's view; `rows` is the height of its area. */
+const WHEEL_ROWS = 3;
+
+/** Keys for one project's view, and the wheel; `rows` is the height of its area. */
 export function factoryKeys(key: Key, ui: FactoryUi, height: number, rows: number, quit: () => void): boolean {
   const max = Math.max(0, height - (rows - 1));
   if (key.name === 'char' && key.text === 'q' && !key.ctrl) {
     quit();
     return true;
   }
-  const step = { up: -1, down: 1, pageup: -(rows - 2), pagedown: rows - 2, home: -Infinity, end: Infinity }[key.name as string];
+  const wheel = key.mouse?.action === 'scroll-up' ? -WHEEL_ROWS : key.mouse?.action === 'scroll-down' ? WHEEL_ROWS : undefined;
+  const step = key.name === 'mouse' ? wheel : { up: -1, down: 1, pageup: -(rows - 2), pagedown: rows - 2, home: -Infinity, end: Infinity }[key.name as string];
   if (step === undefined) return false;
   ui.top = Math.min(max, Math.max(0, ui.top + step));
   return true;
@@ -144,6 +147,7 @@ export async function runFactory(roots: string[]): Promise<number> {
   let rows = 0;
   app = runApp({
     theme: NEON,
+    mouse: MOUSE,
     view: (frame) => {
       rows = drawFactories(frame, tabs, multi);
     },

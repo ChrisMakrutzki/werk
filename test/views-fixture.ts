@@ -33,12 +33,13 @@ export function fixtureProject(): { snap: Snapshot; live: Live; root: string } {
     entries.push({ at: at(120 - i), issue, kind: 'claimed', title: `Issue ${issue} in ${stage}` });
     entries.push({ at: at(100 - i * 5), issue, kind: 'transition', from: 'ready', to: stage, event: 'claim' });
   });
+  history(entries);
   entries.push({ at: at(12), issue: 13, kind: 'started', stage: 'build', profile: 'strong', model: 'opus', session: 'block:abc' });
   entries.push({ at: at(3), issue: 15, kind: 'started', stage: 'review', reviewer: 'code', profile: 'fast', model: 'haiku' });
   entries.push({ at: at(2), issue: 15, kind: 'started', stage: 'review', reviewer: 'security', profile: 'strong', model: 'opus' });
   entries.push({ at: at(1), issue: 15, kind: 'report', stage: 'review', reviewer: 'code', valid: true, waiting_for: ['security'] });
   mkdirSync(join(root, '.werk', 'state', '13'), { recursive: true });
-  writeFileSync(join(root, '.werk', 'state', '13', 'spec.md'), '# Dark mode\n\nAdd a toggle.\n');
+  writeFileSync(join(root, '.werk', 'state', '13', 'spec.md'), '# Dark mode\n\nAdd a toggle.\n\n- **Where:** the settings page\n- Keep the choice in `prefs.json`\n');
   writeFileSync(join(root, '.werk', 'state', '13', 'gate.log'), Array.from({ length: 30 }, (_, k) => `gate line ${k + 1}`).join('\n') + '\n');
   entries.sort((a, b) => a.at.localeCompare(b.at));
   const live = emptyLive();
@@ -46,4 +47,36 @@ export function fixtureProject(): { snap: Snapshot; live: Live; root: string } {
   live.pal.set(13, { id: 'block:abc', status: 'blocked' });
   const c = config({ merge: { auto: 'low-risk' } });
   return { snap: { ...snapshot(root, c, jobs, entries, NOW), project: 'sandbox' }, live, root };
+}
+
+/**
+ * Six jobs that went from ready to done over the last day, before the ones above: the finished stays the
+ * stats, the agents' usual times, the token counts and the activity line are made of. Issue 3 fails its gate once.
+ */
+function history(entries: JournalEntry[]): void {
+  for (let k = 0; k < 6; k++) {
+    const issue = 1 + k;
+    let t = NOW - (22 - k * 3.5) * 3_600_000;
+    const iso = () => new Date(t).toISOString();
+    const step = (from: Stage, to: Stage, event: string, minutes: number) => {
+      t += minutes * 60e3;
+      // Agent stages report first, with what their run used.
+      const used = { intake: [40e3, 'claude-haiku-5-5'], spec: [180e3, 'claude-opus-5-5'], build: [900e3 + 150e3 * k, 'claude-sonnet-5-5'], review: [120e3, 'claude-sonnet-5-5'] } as const;
+      const u = used[from as keyof typeof used];
+      if (u) entries.push({ at: iso(), issue, kind: 'report', stage: from, valid: true, usage: { tokens: u[0], output: Math.round(u[0] / 20), model: u[1], source: 'transcript' } });
+      entries.push({ at: iso(), issue, kind: 'transition', from, to, event });
+    };
+    entries.push({ at: iso(), issue, kind: 'claimed', title: `Earlier job ${issue}` });
+    step('ready', 'intake', 'claim', 0);
+    step('intake', 'spec', 'intake', 2 + (k % 2));
+    step('spec', 'build', 'spec', 5 + k);
+    step('build', 'gate', 'build', 7 + 2 * k);
+    if (k === 2) {
+      step('gate', 'build', 'gate', 1);
+      step('build', 'gate', 'build', 5);
+    }
+    step('gate', 'review', 'gate', 1);
+    step('review', 'ready-to-merge', 'review', 3 + (k % 3));
+    step('ready-to-merge', 'done', k % 2 ? 'merged' : 'auto-merge', 15 + 5 * k);
+  }
 }

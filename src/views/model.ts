@@ -7,6 +7,8 @@ import type { Config } from '../config.js';
 import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
 import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
+import { stats, type Stats } from '../stats.js';
+import { formatTokens } from '../usage.js';
 import { type Job, STAGE_KIND, type Stage } from '../types.js';
 
 /** Who acts next on a job: its agent, werk itself (gate, slot, checks), a person, or nobody (finished). */
@@ -189,6 +191,9 @@ export function spin(tick?: number): string {
 /** How often a live view advances the spinner while an agent runs. */
 export const SPIN_MS = 100;
 
+/** The views take clicks and the wheel; pointer moves would only redraw. Shift (Option in iTerm2) still selects text. */
+export const MOUSE = { motion: false } as const;
+
 /** Whether a project has an agent at work (not one waiting on a person): what the spinner turns for. */
 export function busy(s: Snapshot, live: Live): boolean {
   return runningAgents(s.entries, live).some((a) => !(a.status && palStatus(a.status) === 'needs you'));
@@ -220,8 +225,15 @@ export function gateLogFile(root: string, issue: number): string {
   return join(root, '.werk', 'state', String(issue), 'gate.log');
 }
 
-/** The detail of one job, as lines: state, spec, last gate log tail, findings, sessions. */
-export function detailLines(s: Snapshot, row: JobRow, live: Live): string[] {
+/** A part of a job's detail: plain lines, or Markdown (the spec), under an optional title. */
+export interface DetailSection {
+  title?: string;
+  lines?: string[];
+  markdown?: string;
+}
+
+/** The detail of one job: state, spec, findings, last gate log tail, sessions. */
+export function detailSections(s: Snapshot, row: JobRow, live: Live): DetailSection[] {
   const j = row.job;
   const out: string[] = [];
   out.push(`#${j.issue} ${row.title}`);
@@ -237,15 +249,64 @@ export function detailLines(s: Snapshot, row: JobRow, live: Live): string[] {
   const sessions = Object.entries(j.sessions);
   if (sessions.length) out.push(`sessions ${sessions.map(([k, v]) => `${k}=${v}`).join(', ')}`);
   if (j.review.pending?.length) out.push(`reviewers this round: ${j.review.pending.join(', ')}`);
+  const used = tokensByStage(s.entries, j.issue);
+  if (used.size) {
+    const total = [...used.values()].reduce((a, b) => a + b, 0);
+    out.push(`tokens ${formatTokens(total)}${used.size > 1 ? ` (${[...used].map(([st, n]) => `${st} ${formatTokens(n)}`).join(', ')})` : ''}`);
+  }
+  const sections: DetailSection[] = [{ lines: out }];
 
   const spec = readTail(join(s.root, '.werk', 'state', String(j.issue), 'spec.md'), 0);
-  if (spec) out.push('', '── spec ──', ...spec);
+  if (spec) sections.push({ title: 'spec', markdown: spec.join('\n') });
   if (j.feedback?.kind === 'review') {
-    out.push('', '── findings ──');
-    for (const f of j.feedback.findings) out.push(`[${f.severity}] ${f.file}:${f.line} (${f.reviewer}): ${f.summary}`);
+    sections.push({ title: 'findings', lines: j.feedback.findings.map((f) => `[${f.severity}] ${f.file}:${f.line} (${f.reviewer}): ${f.summary}`) });
   }
   const gate = readTail(gateLogFile(s.root, j.issue), 20);
-  if (gate) out.push('', `── gate log, last ${gate.length} lines (l: full log) ──`, ...gate);
+  if (gate) sections.push({ title: `gate log, last ${gate.length} lines (l: full log)`, lines: gate });
+  return sections;
+}
+
+/** The tokens a job's agent runs reported, per stage, in the order they first came. */
+function tokensByStage(entries: JournalEntry[], issue: number): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const e of entries) if (e.issue === issue && e.kind === 'report' && e.usage) out.set(e.stage, (out.get(e.stage) ?? 0) + e.usage.tokens);
+  return out;
+}
+
+const STATS = new WeakMap<JournalEntry[], Stats>();
+
+/** The journal's stats, once per journal read. */
+export function journalStats(entries: JournalEntry[]): Stats {
+  let st = STATS.get(entries);
+  if (!st) STATS.set(entries, (st = stats(entries)));
+  return st;
+}
+
+/** The mean time of a finished stay in a stage: what an agent's run is measured against. */
+export function usualTime(entries: JournalEntry[], stage: Stage): number | null {
+  return journalStats(entries).stages.find((x) => x.stage === stage)?.mean_ms ?? null;
+}
+
+/** Transitions in each of `n` spans of `ms`, oldest first, the last ending at `now`. */
+export function activity(entries: JournalEntry[], now: number, n: number, ms: number): number[] {
+  const out = new Array<number>(n).fill(0);
+  for (const e of entries) {
+    if (e.kind !== 'transition') continue;
+    const back = Math.floor((now - Date.parse(e.at)) / ms);
+    if (back >= 0 && back < n) out[n - 1 - back]!++;
+  }
+  return out;
+}
+
+/** Jobs that reached done on each of the last `days` local days, oldest first. */
+export function mergesPerDay(entries: JournalEntry[], now: number, days: number): number[] {
+  const byDay = new Map(journalStats(entries).merges.map((m) => [m.day, m.by_person + m.by_werk]));
+  const out: number[] = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = new Date(now - i * 86_400_000);
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    out.push(byDay.get(key) ?? 0);
+  }
   return out;
 }
 
@@ -259,4 +320,119 @@ export function tabLabel(model: { snap: Snapshot; live: Live }): string {
   const needs = runningAgents(model.snap.entries, model.live).some((a) => a.status && palStatus(a.status) === 'needs you');
   const person = rows.some((r) => r.actor === 'person');
   return `${model.snap.project} ${rows.length}${needs ? ' · needs you' : person ? ' · waiting on you' : ''}`;
+}
+
+// ── tiles ──────────────────────────────────────────────────────────────────
+
+export type Tone = 'blue' | 'green' | 'gold' | 'cyan' | 'white';
+
+/** One number for the tiles: big digits, a small unit after them, its change, and its recent history. */
+export interface Kpi {
+  title: string;
+  unit: string;
+  big: string;
+  small: string;
+  /** Against the period before; `good` says which way is better, null when neither is. */
+  delta: { text: string; good: boolean | null } | null;
+  series: number[];
+  tone: Tone;
+}
+
+const DAY = 86_400_000;
+
+function localDayStart(now: number, back: number): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  d.setDate(d.getDate() - back);
+  return d.getTime();
+}
+
+/** Jobs claimed and not yet ended at time `t`, from the journal's transitions. */
+function activeAt(entries: JournalEntry[], t: number): number {
+  const last = new Map<number, Stage>();
+  for (const e of entries) {
+    if (Date.parse(e.at) > t) break;
+    if (e.kind === 'transition') last.set(e.issue, e.to);
+    if (e.kind === 'dropped') last.delete(e.issue);
+  }
+  return [...last.values()].filter((st) => STAGE_KIND[st] !== 'end').length;
+}
+
+/** Finished jobs: when each reached done, and how long it took from its claim. */
+function leadTimes(entries: JournalEntry[]): { at: number; ms: number }[] {
+  const claimed = new Map<number, number>();
+  const out: { at: number; ms: number }[] = [];
+  for (const e of entries) {
+    if (e.kind === 'claimed') claimed.set(e.issue, Date.parse(e.at));
+    if (e.kind === 'transition' && e.to === 'done' && claimed.has(e.issue)) out.push({ at: Date.parse(e.at), ms: Date.parse(e.at) - claimed.get(e.issue)! });
+  }
+  return out;
+}
+
+const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null);
+
+function countDelta(now: number, before: number | null, upIsGood: boolean | null): Kpi['delta'] {
+  if (before === null) return null;
+  const d = now - before;
+  return { text: d === 0 ? '= 0' : `${d > 0 ? '▲' : '▼'} ${Math.abs(d)}`, good: d === 0 || upIsGood === null ? null : d > 0 === upIsGood };
+}
+
+function percentDelta(now: number | null, before: number | null, upIsGood: boolean): Kpi['delta'] {
+  if (now === null || !before) return null;
+  const pct = Math.round(((now - before) / before) * 100);
+  return { text: pct === 0 ? '= 0%' : `${pct > 0 ? '▲' : '▼'} ${Math.abs(pct)}%`, good: pct === 0 ? null : pct > 0 === upIsGood };
+}
+
+/** A duration as a big number and its unit: 55 m, 2.5 h, 1.5 d. */
+function coarse(ms: number): [string, string] {
+  const m = ms / 60e3;
+  if (m < 60) return [String(Math.round(m)), 'm'];
+  if (m < 48 * 60) return [String(+(m / 60).toFixed(1)), 'h'];
+  return [String(+(m / 1440).toFixed(1)), 'd'];
+}
+
+/** The tiles' numbers, most telling first. */
+export function kpis(s: Snapshot): Kpi[] {
+  const { entries, now } = s;
+  const inProgress = s.jobs.filter((j) => STAGE_KIND[j.stage] !== 'end').length;
+  const hourly = Array.from({ length: 24 }, (_, i) => activeAt(entries, now - (23 - i) * 3_600_000));
+  const merges = mergesPerDay(entries, now, 14);
+
+  const lead = leadTimes(entries);
+  const lastWeek = mean(lead.filter((x) => x.at > now - 7 * DAY).map((x) => x.ms));
+  const weekBefore = mean(lead.filter((x) => x.at <= now - 7 * DAY && x.at > now - 14 * DAY).map((x) => x.ms));
+  const [leadBig, leadUnit] = lastWeek === null ? ['–', ''] : coarse(lastWeek);
+
+  const perDay = (days: number, value: (from: number, to: number) => number) =>
+    Array.from({ length: days }, (_, i) => value(localDayStart(now, days - 1 - i), localDayStart(now, days - 2 - i)));
+  const tokensIn = (from: number, to: number) =>
+    entries.reduce((n, e) => (e.kind === 'report' && e.usage && Date.parse(e.at) >= from && Date.parse(e.at) < to ? n + e.usage.tokens : n), 0);
+  const tokenDays = perDay(14, tokensIn);
+  const today = tokenDays.at(-1)!;
+  const [tokBig, tokUnit] = (() => {
+    const f = formatTokens(today);
+    const m = /^([\d.]+)([kM]?)$/.exec(f);
+    return m ? [m[1]!, m[2]!] : [f, ''];
+  })();
+
+  const gates = (from: number, to: number) => entries.filter((e) => e.kind === 'gate' && Date.parse(e.at) >= from && Date.parse(e.at) < to) as Extract<JournalEntry, { kind: 'gate' }>[];
+  const rate = (gs: { pass: boolean }[]) => (gs.length ? Math.round((gs.filter((g) => g.pass).length / gs.length) * 100) : null);
+  const rateNow = rate(gates(now - 7 * DAY, now + 1));
+  const rateBefore = rate(gates(now - 14 * DAY, now - 7 * DAY));
+
+  return [
+    { title: 'In progress', unit: 'jobs', big: String(inProgress), small: '', delta: countDelta(inProgress, hourly[0]!, null), series: hourly, tone: 'blue' },
+    { title: 'Merged', unit: 'today', big: String(merges.at(-1)), small: '', delta: countDelta(merges.at(-1)!, merges.at(-2)!, true), series: merges, tone: 'green' },
+    { title: 'Lead time', unit: '7 days', big: leadBig, small: leadUnit, delta: percentDelta(lastWeek, weekBefore, false), series: lead.slice(-14).map((x) => x.ms), tone: 'gold' },
+    { title: 'Tokens', unit: 'today', big: tokBig, small: tokUnit, delta: percentDelta(today, tokenDays.at(-2)!, false), series: tokenDays, tone: 'white' },
+    {
+      title: 'Gate pass',
+      unit: '7 days',
+      big: rateNow === null ? '–' : String(rateNow),
+      small: rateNow === null ? '' : '%',
+      delta: rateNow === null || rateBefore === null ? null : countDelta(rateNow, rateBefore, true),
+      series: perDay(14, (from, to) => rate(gates(from, to)) ?? 0),
+      tone: 'cyan',
+    },
+  ];
 }
