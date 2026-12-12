@@ -33,7 +33,12 @@ case "$name" in
     else
       echo '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}' > "$result"
     fi ;;
-  review.code) echo '{"verdict":"approve","findings":[]}' > "$result" ;;
+  review.code)
+    if [ -e "$FIXTURE/should-finding" ]; then
+      echo '{"verdict":"approve","findings":[{"file":"src/a.ts","line":4,"severity":"should","summary":"name it better"}]}' > "$result"
+    else
+      echo '{"verdict":"approve","findings":[]}' > "$result"
+    fi ;;
 esac
 `;
 
@@ -236,6 +241,19 @@ describe('werk run', () => {
     assert.equal(r.code, 0, r.err);
     const jobs = JSON.parse(r.out) as { issue: number; stage: string }[];
     assert.deepEqual(jobs.map((j) => [j.issue, j.stage]), [[7, 'ready-to-merge']]);
+  });
+
+  it('prints the findings of an approving reviewer under the job line', () => {
+    addIssue(7);
+    writeFileSync(join(fixture, 'should-finding'), '');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    const lines = r.out.trimEnd().split('\n');
+    assert.match(lines[0]!, /^#7 ready-to-merge/);
+    assert.equal(lines[1], '  finding [should] src/a.ts:4 (code): name it better');
+    assert.equal(lines.length, 2);
+    const j = JSON.parse(werk('--json', 'status', '--all').out) as { findings: unknown[] }[];
+    assert.deepEqual(j[0]!.findings, [{ reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 4, summary: 'name it better' }]);
   });
 
   it('reruns a rejected result once, with the rejection in the prompt', () => {

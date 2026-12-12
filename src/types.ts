@@ -124,6 +124,8 @@ export interface Job {
     pending: string[] | null;
     /** Advisory reviewers reported failed in the current round; cleared when the round completes. */
     failed?: string[];
+    /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder. */
+    findings?: (ReviewFinding & { reviewer: string })[];
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

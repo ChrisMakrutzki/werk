@@ -429,6 +429,68 @@ const rows: Row[] = [
   },
 ];
 
+const shouldFinding = { file: 'a.ts', line: 3, severity: 'should' as const, summary: 'rename' };
+const keptCode = { reviewer: 'code', ...shouldFinding };
+const inReview = (over: Partial<Job['review']> = {}) =>
+  job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'], ...over } });
+
+rows.push(
+  {
+    name: 'blocking approve with a should finding, other approves clean → ready-to-merge, finding kept on the job',
+    from: inReview(),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding] }, ux: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j) => assert.deepEqual(j.review.findings, [keptCode]),
+  },
+  {
+    name: 'blocking approve with a should finding, other asks for changes → build, finding kept, must finding only in feedback',
+    from: inReview(),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding] }, ux: { verdict: 'changes', findings: [{ file: 'b.ts', line: 1, severity: 'must', summary: 'bug' }] } } },
+    to: 'build',
+    effects: ['pr-comment'],
+    check: (j) => {
+      assert.deepEqual(j.review.findings, [keptCode]);
+      const fb = j.feedback as Extract<NonNullable<Job['feedback']>, { kind: 'review' }>;
+      assert.ok(fb.findings.some((f) => f.reviewer === 'ux' && f.severity === 'must'));
+      assert.ok(!j.review.findings!.some((f) => f.reviewer === 'ux'));
+    },
+  },
+  {
+    name: 'kept finding of a reviewer approving clean in a later round → gone',
+    from: inReview({ pending: ['code'], findings: [keptCode] }),
+    event: { type: 'review', results: { code: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.equal(j.review.findings, undefined),
+  },
+  {
+    name: 'kept finding of a reviewer returning changes in a later round → gone',
+    from: inReview({ pending: ['code'], findings: [keptCode] }),
+    event: { type: 'review', results: { code: changes } },
+    to: 'build',
+    effects: [],
+    check: (j) => assert.equal(j.review.findings, undefined),
+  },
+  {
+    name: 'advisory approve with findings → nothing kept',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: approve, perf: { verdict: 'approve', findings: [shouldFinding] } } },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j) => assert.equal(j.review.findings, undefined),
+  },
+  {
+    name: 'ready-to-merge → done on merged keeps the findings',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: null, findings: [keptCode] } }),
+    event: { type: 'merged' },
+    to: 'done',
+    effects: ['remove-worktree'],
+    check: (j) => assert.deepEqual(j.review.findings, [keptCode]),
+  },
+);
+
 describe('transition', () => {
   for (const row of rows) {
     it(row.name, () => {
