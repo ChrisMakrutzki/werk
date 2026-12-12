@@ -278,6 +278,7 @@ describe('walk from ready to done', () => {
     assert.equal(b.stage, 'build');
     assert.equal(b.return, 'conflict');
     assert.match(readFileSync(b.prompt_file, 'utf8'), /conflicts with `main`[\s\S]*rebase/);
+    assert.match(readFileSync(b.prompt_file, 'utf8'), /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*unless the change itself changed[^]*then stop\./i);
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
     write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
     const behind = join(fixture(), 'behind', '7');
@@ -983,6 +984,7 @@ describe('carried commits', () => {
     assert.match(prompt, /#80/);
     assert.ok(prompt.includes(first.branch));
     assert.match(prompt, /rebase/);
+    assert.match(prompt, /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*`blocked`[^]*then stop/i);
     rmSync(carriedFile(81));
     built(a);
     assert.equal(ok('gate', '81').stage, 'review');
