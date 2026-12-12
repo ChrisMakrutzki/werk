@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
 import { doctor, flagCheck, nodeCheck } from '../src/doctor.js';
-import { agentSpec, modelCommand } from '../src/engine.js';
+import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -440,5 +440,29 @@ describe('fixture changed lines', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('dependsOn', () => {
+  const deps = (body: string, self = 1) => dependsOn(body, self);
+
+  it('reads one or several numbers after the phrase, in any case', () => {
+    assert.deepEqual(deps('Depends on #2'), [2]);
+    assert.deepEqual(deps('depends on #2 and #4'), [2, 4]);
+    assert.deepEqual(deps('Depends on #2, #4'), [2, 4]);
+    assert.deepEqual(deps('DEPENDS ON #2 & #4'), [2, 4]);
+    assert.deepEqual(deps('Depends on #2 #4'), [2, 4]);
+    assert.deepEqual(deps('Depends on #4\n\nDepends on #2'), [2, 4]);
+  });
+
+  it('ignores other phrasings and other repos', () => {
+    assert.deepEqual(deps('See #5. Fixes #6.'), []);
+    assert.deepEqual(deps('Depends on owner/repo#3'), []);
+    assert.deepEqual(deps('Depends on issue 3'), []);
+    assert.deepEqual(deps('Depends on #2/x'), []);
+  });
+
+  it('drops the issue itself and duplicates, and sorts', () => {
+    assert.deepEqual(deps('Depends on #1 and #9 and #3\nDepends on #3', 1), [3, 9]);
   });
 });

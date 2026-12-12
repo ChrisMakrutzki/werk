@@ -1,5 +1,6 @@
 // Fakes backed by a fixture directory, for tests and dry walks:
-//   issues/<n>.json   {title, body, author, labels, comments, status, sticky?}
+//   issues/<n>.json   {title, body, author, labels, comments, status, open?, sticky?}
+//                     open defaults to true; false is a closed issue, which `ready()` skips
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
@@ -11,7 +12,8 @@ import { join } from 'node:path';
 import type { Forge, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
-interface IssueFile extends Omit<Issue, 'number'> {
+interface IssueFile extends Omit<Issue, 'number' | 'open'> {
+  open?: boolean;
   sticky?: string;
 }
 
@@ -46,11 +48,11 @@ export class FixtureSource implements Source {
       .map((f) => Number(f.slice(0, -5)))
       .sort((a, b) => a - b);
     const all = await Promise.all(ns.map((n) => this.get(n)));
-    return all.filter((i) => i.status === 'ready');
+    return all.filter((i) => i.open && i.status === 'ready');
   }
   async get(n: number): Promise<Issue> {
-    const { sticky: _, ...i } = this.read(n);
-    return { ...i, number: n };
+    const { sticky: _, open, ...i } = this.read(n);
+    return { ...i, open: open ?? true, number: n };
   }
   async setStatus(n: number, status: Status): Promise<void> {
     this.update(n, (i) => (i.status = status));

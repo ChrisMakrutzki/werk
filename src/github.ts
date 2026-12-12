@@ -72,7 +72,7 @@ export function writeBoardCache(root: string, ids: BoardIds): void {
 }
 
 const ISSUE_QUERY = `query($owner:String!,$name:String!,$n:Int!,$field:String!){repository(owner:$owner,name:$name){issue(number:$n){
-  title body url author{login} labels(first:50){nodes{name}}
+  title body url state author{login} labels(first:50){nodes{name}}
   comments(last:100){nodes{author{login} body}}
   projectItems(first:20){nodes{id project{id} fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}}}}
 }}}`;
@@ -86,6 +86,7 @@ interface IssueNode {
   title: string;
   body: string;
   url: string;
+  state: string;
   author: { login: string } | null;
   labels: { nodes: { name: string }[] };
   comments: { nodes: { author: { login: string } | null; body: string }[] };
@@ -176,6 +177,7 @@ export class GitHubSource implements Source {
       labels: i.labels.nodes.map((l) => l.name),
       comments: i.comments.nodes.filter((c) => !c.body.startsWith(STICKY_MARKER)).map((c) => ({ author: c.author?.login ?? 'ghost', body: c.body })),
       status: this.toStatus(item?.fieldValueByName?.name),
+      open: i.state === 'OPEN',
     };
   }
 

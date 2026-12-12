@@ -455,6 +455,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     const existing = store.get(issue.number);
     const restart = !existing || existing.stage === 'done' || existing.stage === 'rejected';
     if (!restart && existing.stage !== 'needs-info') continue;
+    if (!(await dependenciesMet(ctx, issue))) continue;
     await store.withLock(issue.number, async () => {
       if (restart) store.remove(issue.number);
       ctx.journal.append(issue.number, { kind: 'claimed', title: issue.title });
@@ -466,6 +467,37 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   const actions: Action[] = [];
   for (const job of store.all().filter((j) => mine(j.issue))) actions.push(...(await actionsFor(ctx, job)));
   return actions;
+}
+
+/** The same-repo issues a body says it `Depends on #N` (one phrase may list several), ascending, without `self`. */
+export function dependsOn(body: string, self: number): number[] {
+  const found = new Set<number>();
+  for (const m of body.matchAll(/depends on((?:[\s,&]|\band\b|#\d+(?![\w/]))+)/gi)) {
+    for (const n of (m[1] ?? '').matchAll(/#(\d+)/g)) found.add(Number(n[1]));
+  }
+  found.delete(self);
+  return [...found].sort((a, b) => a - b);
+}
+
+/** False (and a `waiting` entry unless the last one says the same) while a dependency of the issue is open or unfetchable. */
+async function dependenciesMet(ctx: Ctx, issue: Issue): Promise<boolean> {
+  const deps = dependsOn(issue.body, issue.number);
+  const unmet: number[] = [];
+  const errors: string[] = [];
+  for (const dep of deps) {
+    try {
+      if ((await ctx.source.get(dep)).open) unmet.push(dep);
+    } catch (err) {
+      unmet.push(dep);
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  if (!unmet.length) return true;
+  const error = errors.length ? errors.join('; ') : undefined;
+  const last = ctx.journal.read().findLast((e) => e.issue === issue.number);
+  const same = last?.kind === 'waiting' && last.on.join() === unmet.join() && last.error === error;
+  if (!same) ctx.journal.append(issue.number, { kind: 'waiting', on: unmet, ...(error ? { error } : {}) });
+  return false;
 }
 
 export interface ReportOutcome {

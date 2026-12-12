@@ -20,6 +20,7 @@ export type JournalEvent =
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
+  | { kind: 'waiting'; on: number[]; error?: string }
   | { kind: 'dropped' };
 
 export type JournalEntry = { at: string; issue: number } & JournalEvent;
@@ -101,6 +102,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'abandoned':
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
+      break;
+    case 'waiting':
+      what = `waiting on ${e.on.map((n) => `#${n}`).join(', ')}${e.error ? `: ${e.error}` : ''}`;
       break;
     case 'dropped':
       what = 'dropped';
