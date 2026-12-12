@@ -312,6 +312,12 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const base = await ctx.forge.diffBase();
     return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}`;
   }
+  if (f.kind === 'carried') {
+    const base = await ctx.forge.diffBase();
+    const jobs = f.jobs.map((c) => `- #${c.issue} (\`${c.branch}\`)`).join('\n');
+    const first = f.jobs[0]!;
+    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}`;
+  }
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
 }
@@ -395,6 +401,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
     vars.branch = job.branch ?? '';
+    vars.base = await ctx.forge.diffBase();
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);
   }
@@ -689,7 +696,7 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
   });
 }
 
-export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage }> {
+export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[] }> {
   const job = jobOrFail(ctx, n);
   if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
@@ -700,15 +707,32 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   const t0 = Date.now();
   const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, env);
   const pass = code === 0 && !timedOut;
-  ctx.journal.append(n, { kind: 'gate', pass, duration_ms: Date.now() - t0, log: logFile, ...(timedOut ? { timed_out: true } : {}) });
+  // A passing check is not enough while the branch carries commits of other unfinished jobs.
+  let carried: { issue: number; branch: string }[] = [];
+  if (pass) {
+    const others = ctx.store
+      .all()
+      .filter((j) => j.issue !== n && j.branch && j.branch !== job.branch && j.stage !== 'done' && j.stage !== 'rejected')
+      .map((j) => ({ issue: j.issue, branch: j.branch! }));
+    const hits = new Set(await ctx.forge.carriedBranches(job.worktree, others.map((o) => o.branch)));
+    carried = others.filter((o) => hits.has(o.branch));
+  }
+  ctx.journal.append(n, {
+    kind: 'gate',
+    pass,
+    duration_ms: Date.now() - t0,
+    log: logFile,
+    ...(timedOut ? { timed_out: true } : {}),
+    ...(carried.length ? { carried: carried.map((c) => c.issue) } : {}),
+  });
   const log = readFileSync(logFile, 'utf8');
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}) });
   });
-  return { issue: n, pass, log: logFile, stage: after.stage };
+  return { issue: n, pass: pass && !carried.length, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}) };
 }
 
 const CHECK_LINES = 100;

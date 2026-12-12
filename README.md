@@ -26,7 +26,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 | `spec` | agent | spec posted on the issue → `spec-review` when `spec.approval = "human"`, else `build` |
 | `spec-review` | person | card moved to the approved status → `build` |
 | `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
-| `gate` | CLI | pass → push, draft PR, `review` · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
+| `gate` | CLI | pass → push, draft PR, `review` · pass, but the branch carries commits of another unfinished job's branch → `build` to rebase without them, counted as a gate attempt · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` |
 | `review` | agents and check commands, in parallel | every blocking reviewer approves → PR ready for review, `ready-to-merge` · any blocking `changes` → `build` with the findings, until `limits.review_rounds`, then `needs-human`; advisory reviewers (`mode = "advisory"`) report in the same round but never decide it |
 | `ready-to-merge` | person, or werk with `merge.auto` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · when werk merges (`merge.auto = "always"`, or `"low-risk"` and intake rated the issue low risk): CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
 | `needs-human` | person | `werk resume <issue>` |

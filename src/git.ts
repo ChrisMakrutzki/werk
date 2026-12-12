@@ -104,6 +104,24 @@ export class GitHubForge implements Forge {
     return (await git(worktree, 'log', '--oneline', `${await this.base()}..HEAD`)).trim();
   }
 
+  async carriedBranches(worktree: string, branches: string[]): Promise<string[]> {
+    if (!branches.length) return [];
+    const base = await this.base();
+    const mine = new Set((await git(worktree, 'rev-list', `${base}..HEAD`)).split('\n').filter(Boolean));
+    const carried: string[] = [];
+    for (const branch of branches) {
+      const ref = `refs/heads/${branch}`;
+      try {
+        await git(worktree, 'rev-parse', '--verify', '--quiet', ref);
+      } catch {
+        continue;
+      }
+      const theirs = (await git(worktree, 'rev-list', `${base}..${ref}`)).split('\n').filter(Boolean);
+      if (theirs.some((sha) => mine.has(sha))) carried.push(branch);
+    }
+    return carried;
+  }
+
   async diffBase(): Promise<string> {
     return this.base();
   }
