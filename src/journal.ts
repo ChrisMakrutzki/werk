@@ -17,6 +17,7 @@ export type JournalEvent =
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
+  | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'dropped' };
 
 export type JournalEntry = { at: string; issue: number } & JournalEvent;
@@ -89,6 +90,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'checks':
       what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;
+      break;
+    case 'abandoned':
+      what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
       break;
     case 'dropped':
       what = 'dropped';

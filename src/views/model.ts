@@ -139,6 +139,9 @@ export function runningAgents(entries: JournalEntry[], live?: Live): RunningAgen
         if (e.stage === 'review' && !e.reviewer) endIssue(e.issue, 'review');
         else running.delete(key(e.issue, e.stage, e.reviewer));
         break;
+      case 'abandoned':
+        running.delete(key(e.issue, e.stage, e.reviewer));
+        break;
       case 'gate':
         running.delete(key(e.issue, 'gate'));
         break;
