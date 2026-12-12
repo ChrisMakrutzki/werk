@@ -849,6 +849,16 @@ describe('advisory reviewers', () => {
     assert.ok(pr().comments.includes('**werk** · review `code`: approve\n\n- [should] src/a.ts:4: name it better'));
     const effect = (ok('log', '7') as any[]).findLast((e) => e.kind === 'effect' && e.effect === 'pr-comment');
     assert.deepEqual([effect.reviewer, effect.verdict, effect.findings], ['code', 'approve', 1]);
+    const kept = [{ reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 4, summary: 'name it better' }];
+    assert.deepEqual(ok('status')[0].findings, kept);
+    const p = join(fixture(), 'prs', '1000.json');
+    write(p, { ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' });
+    ok('next');
+    const [done] = ok('status', '--all');
+    assert.equal(done.stage, 'done');
+    assert.deepEqual(done.findings, kept);
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'status', '--all'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /^#7 done .*\n  finding \[should\] src\/a\.ts:4 \(code\): name it better$/m);
   });
 });
 

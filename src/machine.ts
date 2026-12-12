@@ -212,6 +212,15 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.review.verdicts[name] = r.verdict;
         findings.push(...r.findings.map((f) => ({ ...f, reviewer: name })));
       }
+      // A newer verdict of a blocking reviewer supersedes its kept findings; an approve keeps its own for status.
+      const kept = (job.review.findings ?? []).filter((f) => !blocking.includes(f.reviewer));
+      for (const { name } of config.reviewers) {
+        const r = event.results[name];
+        if (!blocking.includes(name) || !r || r.verdict !== 'approve') continue;
+        kept.push(...r.findings.map((f) => ({ ...f, reviewer: name })));
+      }
+      if (kept.length) job.review.findings = kept;
+      else delete job.review.findings;
       // Advisory findings go to the PR, never to the builder; so do the findings of a blocking approve, which would otherwise die with the worktree.
       for (const { name } of config.reviewers) {
         const r = event.results[name];

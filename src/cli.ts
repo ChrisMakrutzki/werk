@@ -106,6 +106,7 @@ function printHuman(cmd: string, out: unknown): void {
         j.worktree,
       ].filter(Boolean);
       console.log(`#${j.issue} ${j.stage} (${extra.join(', ')})${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
+      for (const l of engine.findingLines(j.findings)) console.log(l);
     }
     return;
   }

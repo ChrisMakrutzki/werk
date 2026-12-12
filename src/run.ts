@@ -590,7 +590,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const jobs = engine.status(ctx, true, startedAt).filter((j) => mine(j.issue));
   if (json) console.log(JSON.stringify(jobs, null, 2));
   else if (!jobs.length) console.log('nothing to do');
-  else for (const j of jobs) console.log(`#${j.issue} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);
+  else {
+    for (const j of jobs) {
+      console.log(`#${j.issue} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);
+      for (const l of engine.findingLines(j.findings)) console.log(l);
+    }
+  }
 
   if (stopSignal !== null) return stopSignal === 'SIGINT' ? 130 : 143;
   if (fatal !== null) return fatal;

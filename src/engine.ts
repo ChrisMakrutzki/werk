@@ -909,7 +909,13 @@ export function status(ctx: Ctx, all = false, since?: number) {
     waiting_on: waitingOn(j, ctx.config),
     waiting_for: waitingFor(j, ctx.config),
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
+    findings: (j.review.findings ?? []).map(({ reviewer, severity, file, line, summary }) => ({ reviewer, severity, file, line, summary })),
   }));
+}
+
+/** One indented line per finding kept on a job, for the status and run summaries. */
+export function findingLines(findings: { reviewer: string; severity: string; file: string; line: number; summary: string }[]): string[] {
+  return findings.map((f) => `  finding [${f.severity}] ${f.file ? `${f.file}:${f.line} ` : ''}(${f.reviewer}): ${f.summary}`);
 }
 
 /** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
