@@ -155,6 +155,7 @@ function errorCode(e: unknown): number {
 }
 
 export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
+  const startedAt = Date.now();
   const { only, once = false, json = false } = opts;
   const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
   const signals = opts.signals ?? process;
@@ -167,8 +168,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const rejected = new Map<string, string>();
   /** Pal builds sent the no-result-file nudge this run: at most once each. */
   const nudged = new Set<string>();
-  const touched = new Set<number>();
-  const startStages = new Map(engine.status(ctx, true).map((j) => [j.issue, j.stage]));
 
   let failed = false;
   let fatal: number | null = null;
@@ -529,7 +528,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       restoreParagraphs();
       for (const a of actions) {
         if (stopped()) break;
-        touched.add(a.issue);
         const k = key(a);
         if (running.has(k) || givenUp.has(k)) continue;
         if (a.kind === 'agent') {
@@ -589,7 +587,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   // ── summary ──────────────────────────────────────────────────────────────
 
-  const jobs = engine.status(ctx, true).filter((j) => touched.has(j.issue) || (mine(j.issue) && startStages.get(j.issue) !== j.stage));
+  const jobs = engine.status(ctx, true, startedAt).filter((j) => mine(j.issue));
   if (json) console.log(JSON.stringify(jobs, null, 2));
   else if (!jobs.length) console.log('nothing to do');
   else for (const j of jobs) console.log(`#${j.issue} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);

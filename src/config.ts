@@ -14,16 +14,19 @@ export function durationMs(s: string): number | null {
   return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'] : null;
 }
 
-const ISO_TIME = /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d{1,3})?)?(Z|[+-]\d\d:\d\d)?)?$/;
+const ISO_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)$/;
 
-/** Start instant for `log --since`: a duration back from `now`, or an ISO date or date-time (local time without an offset); null for anything else. */
-export function sinceMs(s: string, now: number): number | null {
+/** Cutoff (epoch ms) for `--since`: a duration back from `now`, or an ISO date-time with an explicit offset; null for anything else. */
+export function sinceMs(s: string, now = Date.now()): number | null {
   const d = durationMs(s);
   if (d !== null) return now - d;
   if (!ISO_TIME.test(s)) return null;
-  const t = Date.parse(s.includes('T') ? s : `${s}T00:00`);
+  const t = Date.parse(s);
   return Number.isNaN(t) ? null : t;
 }
+
+/** The usage error for a bad `--since` value, shared by `log` and `status`. */
+export const SINCE_HELP = '--since needs a duration like "90s", "20m" or "1h", or a time like "2026-12-12T09:30:00Z"';
 
 const Duration = z
   .string()

@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { ConfigError, loadConfig, sinceMs } from './config.js';
+import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
@@ -26,12 +26,13 @@ Commands:
                                            the driver started an agent action; journals it, changes nothing
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
-  status [--all]                           jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too)
+  status [--all] [--since <duration|time>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
+                                           --since: only jobs with a journal entry at or after that time
   resume <issue>                           take a job out of needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   log [<issue>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
-                                           --since: a duration ("1h") or an ISO date or time ("2026-12-12", "2026-12-12T21:04"; local unless it has an offset);
+                                           --since: a duration ("1h") or an ISO time with an offset ("2026-12-12T09:30:00Z");
                                            --stats: time per stage, gate runs and review rounds per job, merges per day
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
@@ -55,6 +56,12 @@ function findRoot(dir: string): string {
     if (existsSync(join(d, '.werk', 'config.toml'))) return d;
     if (dirname(d) === d) return resolve(dir);
   }
+}
+
+function cutoffArg(raw: string): number {
+  const t = sinceMs(raw);
+  if (t === null) throw new UsageError(SINCE_HELP);
+  return t;
 }
 
 function issueArg(positionals: string[], cmd: string): number {
@@ -214,14 +221,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       case 'log': {
         const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);
-        let from = 0;
-        if (values.since !== undefined) {
-          const t = sinceMs(values.since, Date.now());
-          if (t === null) {
-            throw new UsageError('--since needs a duration like "90s", "20m" or "1h", or a date or time like "2026-12-12" or "2026-12-12T21:04"');
-          }
-          from = t;
-        }
+        const from = values.since === undefined ? 0 : cutoffArg(values.since);
         const entries = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
         if (values.stats) {
           const s = stats(entries);
@@ -233,7 +233,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       }
       case 'status':
-        out = engine.status(ctx, values.all ?? false);
+        out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since));
         break;
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd));

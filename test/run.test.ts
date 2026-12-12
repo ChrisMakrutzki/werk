@@ -370,6 +370,17 @@ describe('werk run', () => {
     assert.match(r.out, /^#1 spec/);
   });
 
+  it('summarises only the jobs this run touched, not earlier ones', () => {
+    addIssue(1);
+    assert.equal(werk('run', '--once', '--only', '1').code, 0);
+    addIssue(2);
+    const r = werk('run', '--once', '--only', '2');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(r.out.trim().split('\n').length, 1);
+    assert.match(r.out, /^#2 spec/);
+    assert.equal(stage(1), 'spec');
+  });
+
   it('says so when there is nothing to do', () => {
     const r = werk('run');
     assert.equal(r.code, 0);

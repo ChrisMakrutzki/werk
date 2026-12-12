@@ -13,6 +13,8 @@ Harness specifics (how to start, await and continue a subagent; how to run a bac
 
 `werk run` implements this same loop in werk's own code, `src/run.ts` in the werk repo (two levels above this file), for runs without a session. The two must stay in step: a change to the loop here (running set, existing result files, `started`/`report`, the one retry after a rejection, waiting on `checks`, the end summary) needs the same change there, and the other way round. Model profiles under `werk run` need `[run] model_command`; with a pal runner it runs model-profile builds in the job's space itself, following `PAL.md`.
 
+Before step 1, note the run's start as a UTC ISO time (`date -u +%Y-%m-%dT%H:%M:%SZ`).
+
 Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
 
 1. Run `werk next --json`, adding `--only <issue>` when the user gave an issue. Exit 2 or an `error` field: show the user the message and stop.
@@ -20,7 +22,7 @@ Keep a **running set**: every action you have started and not yet finished, keye
 3. Wait for any action in the set to finish, handle it (below), and remove it from the set.
 4. Go back to step 1. When `next` returns no action and the running set is empty, run `werk status --json`: while any job's `waiting_on` is `checks` (werk merges it once its CI passes), wait five minutes and go back to step 1, since `next` is what merges it. Otherwise the run is done.
 
-Then give the user one line per job this run touched, from `werk status --all` (plain `status` hides finished jobs): issue, stage, PR link, and what it waits for (`waiting_for`).
+Then give the user one line per job this run touched, from `werk status --all --since <start> --json` (plain `status` hides finished jobs; `status` has no `--only`, so when the user gave an issue, keep only that issue's row): issue, stage, PR link, and what it waits for (`waiting_for`).
 
 ## Starting an action
 
