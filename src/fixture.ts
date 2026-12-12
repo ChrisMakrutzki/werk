@@ -2,6 +2,7 @@
 //   issues/<n>.json   {title, body, author, labels, comments, status, sticky?}
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
+//   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 
@@ -133,6 +134,11 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     const p = m ? join(this.dir, 'changed', `${m[1]}.txt`) : '';
     return p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
+  }
+  async changedLines(worktree: string): Promise<number> {
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'changed', `${m[1]}.lines`) : '';
+    return p && existsSync(p) ? Number(readFileSync(p, 'utf8').trim()) || 0 : 0;
   }
   async log(): Promise<string> {
     return '';

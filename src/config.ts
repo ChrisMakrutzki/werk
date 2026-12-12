@@ -52,6 +52,10 @@ const Reviewer = z
     agent_high_risk: z.string().optional(),
     flags: z.array(Flag).default([]),
     paths: z.array(z.string()).default([]),
+    always: z.boolean().default(false),
+    risk: z.literal('high').optional(),
+    labels: z.array(z.string()).default([]),
+    min_diff_lines: z.number().int().positive().optional(),
     skills: z.array(z.string()).default([]),
   })
   .strict();

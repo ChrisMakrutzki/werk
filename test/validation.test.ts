@@ -6,6 +6,7 @@ import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
 import { doctor, flagCheck, nodeCheck } from '../src/doctor.js';
 import { agentSpec, modelCommand } from '../src/engine.js';
+import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
 import { BASE_CONFIG, config } from './helpers.js';
@@ -176,6 +177,42 @@ describe('review routing', () => {
   it('adds reviewers by path glob on the diff', () => {
     assert.deepEqual(routeReviewers(cfg, intake, ['src/ui/button.tsx']), ['code', 'ux']);
   });
+  describe('triggers', () => {
+    const only = (extra: Record<string, unknown>) => config({ reviewers: [...BASE_CONFIG.reviewers.filter((r) => r.name === 'code'), { name: 'x', agent: 'fast', ...extra }] });
+    it('always adds the reviewer', () => {
+      assert.deepEqual(routeReviewers(only({ always: true }), undefined, []), ['code', 'x']);
+    });
+    it('risk adds the reviewer on high risk only', () => {
+      const c = only({ risk: 'high' });
+      assert.deepEqual(routeReviewers(c, { ...intake, risk: 'high' }, []), ['code', 'x']);
+      assert.deepEqual(routeReviewers(c, intake, []), ['code']);
+      assert.deepEqual(routeReviewers(c, undefined, []), ['code']);
+    });
+    it('labels add the reviewer, ignoring case', () => {
+      const c = only({ labels: ['needs-a11y'] });
+      assert.deepEqual(routeReviewers(c, intake, [], { labels: ['needs-a11y'] }), ['code', 'x']);
+      assert.deepEqual(routeReviewers(c, intake, [], { labels: ['Needs-A11y'] }), ['code', 'x']);
+      assert.deepEqual(routeReviewers(c, intake, [], { labels: ['bug'] }), ['code']);
+      assert.deepEqual(routeReviewers(c, intake, []), ['code']);
+    });
+    it('min_diff_lines adds the reviewer at the threshold and above', () => {
+      const c = only({ min_diff_lines: 100 });
+      assert.deepEqual(routeReviewers(c, intake, [], { lines: 100 }), ['code', 'x']);
+      assert.deepEqual(routeReviewers(c, intake, [], { lines: 150 }), ['code', 'x']);
+      assert.deepEqual(routeReviewers(c, intake, [], { lines: 99 }), ['code']);
+    });
+    it('any one matching trigger is enough, and config order holds', () => {
+      const c = config({ reviewers: [...BASE_CONFIG.reviewers.filter((r) => r.name === 'code'), { name: 'a', agent: 'fast', risk: 'high', labels: ['perf'], min_diff_lines: 500, paths: ['x/**'] }, { name: 'b', agent: 'fast', always: true }] });
+      assert.deepEqual(routeReviewers(c, intake, [], { labels: ['perf'], lines: 1 }), ['code', 'a', 'b']);
+    });
+    it('parseConfig takes the four keys and rejects bad values', () => {
+      const ok = only({ always: true, risk: 'high', labels: ['a'], min_diff_lines: 5 });
+      assert.equal(ok.reviewers[1]?.min_diff_lines, 5);
+      for (const bad of [{ risk: 'low' }, { min_diff_lines: 0 }, { min_diff_lines: -1 }, { min_diff_lines: 1.5 }, { always: 'yes' }, { labels: 'bug' }]) {
+        assert.throws(() => only(bad), /reviewers/, JSON.stringify(bad));
+      }
+    });
+  });
   it('uses agent_high_risk for high-risk jobs', () => {
     const code = cfg.reviewers.find((r) => r.name === 'code')!;
     assert.equal(reviewerProfile(code, intake), 'fast');
@@ -307,5 +344,20 @@ describe('doctor flag check', () => {
   });
   it('is ok when no reviewer uses flags', () => {
     assert.deepEqual(flagCheck(withFlags()), { name: 'flags', ok: true, detail: 'no reviewer uses flags' });
+  });
+});
+
+describe('fixture changed lines', () => {
+  it('reads changed/<issue>.lines and returns 0 when it is missing', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-lines-'));
+    try {
+      mkdirSync(join(dir, 'changed'));
+      writeFileSync(join(dir, 'changed', '4.lines'), '120\n');
+      const forge = new FixtureForge(dir);
+      assert.equal(await forge.changedLines('/w/feat-#4'), 120);
+      assert.equal(await forge.changedLines('/w/feat-#5'), 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

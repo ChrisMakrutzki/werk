@@ -31,7 +31,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 | `ready-to-merge` | person, or werk with `merge.auto` | PR merged → worktree removed, `done` · PR conflicts with its base → `build` to rebase, then the code reviewer checks the resolution · when werk merges (`merge.auto = "always"`, or `"low-risk"` and intake rated the issue low risk): CI passed → werk squash-merges, `done`; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
 | `needs-human` | person | `werk resume <issue>` |
 
-Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. After a fix, only reviewers whose last verdict was `changes` run again. Every transition updates the card's status and one sticky comment on the issue.
+Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. A reviewer other than `code` runs when any of its triggers matches: `always`, `risk = "high"`, an intake `flags` entry, a `paths` glob on the diff, an issue label from `labels`, or a diff of at least `min_diff_lines` changed lines. After a fix, only reviewers whose last verdict was `changes` run again. Every transition updates the card's status and one sticky comment on the issue.
 
 ## Install
 
