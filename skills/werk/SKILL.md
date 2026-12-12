@@ -11,7 +11,7 @@ Harness specifics (how to start, await and continue a subagent; how to run a bac
 
 ## The loop
 
-`werk run` is this same loop without a session; model profiles need `[run] model_command`; with a pal runner it runs model-profile builds in the job's space itself, following `PAL.md`.
+`werk run` implements this same loop in werk's own code, `src/run.ts` in the werk repo (two levels above this file), for runs without a session. The two must stay in step: a change to the loop here (running set, existing result files, `started`/`report`, the one retry after a rejection, waiting on `checks`, the end summary) needs the same change there, and the other way round. Model profiles under `werk run` need `[run] model_command`; with a pal runner it runs model-profile builds in the job's space itself, following `PAL.md`.
 
 Keep a **running set**: every action you have started and not yet finished, keyed by its `result_file`, or by its `command` for `exec` actions.
 
