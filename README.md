@@ -292,7 +292,7 @@ Each agent report carries the tokens its run used, when werk can tell, from the 
 
 1. `werk report --tokens <n>`, from a driver that knows them.
 2. The usage file a command profile wrote to `{usage_file}`: either `{"tokens": 1234, "output": 56, "cost_usd": 0.12}`, or what `claude -p --output-format json` prints, so `claude -p ... --output-format json > {usage_file}` is enough.
-3. Claude Code's session transcripts since the run started: a driver's subagent by its session handle, and a build's sessions in its worktree (which covers pal builders and `claude -p` builds). `CLAUDE_CONFIG_DIR` moves them, as it does for Claude Code.
+3. Claude Code's session transcripts since the run started: a driver's subagent by its session handle, wherever the driver session started (any project folder under the Claude config dir), and a build's sessions in its worktree (which covers pal builders and `claude -p` builds). `CLAUDE_CONFIG_DIR` moves them, as it does for Claude Code.
 
 A review round reported without `--reviewer` carries none. `werk log` shows it on the report line, `werk log --stats` sums it per job, stage and model, and the dashboard's stats view (`s`) and job detail show it. Cost only appears where the source reports it.
 

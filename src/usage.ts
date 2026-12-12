@@ -4,7 +4,7 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export interface Usage {
   /** Every token the run used: input, output and cache reads and writes. */
@@ -79,7 +79,8 @@ function files(dir: string, test: (name: string) => boolean): string[] {
 
 /**
  * The transcripts a run may have written. A session handle names one: a subagent of a driver working in
- * `root` (`<session>/subagents/agent-<handle>.jsonl`), or a session of its own in `cwd`. Without one that
+ * `root` (`<session>/subagents/agent-<handle>.jsonl`), or a session of its own in `cwd`. A subagent not
+ * found there is looked for in every project folder, for a driver that started elsewhere. Without one that
  * exists, a build's are every session in its worktree, the builder's subagents' included.
  */
 export function findTranscripts(opts: { root: string; cwd: string; session?: string | null; worktreeScan: boolean }): string[] {
@@ -90,6 +91,14 @@ export function findTranscripts(opts: { root: string; cwd: string; session?: str
     for (const dir of files(driver, (f) => !f.endsWith('.jsonl'))) {
       const sub = join(dir, 'subagents', `agent-${opts.session}.jsonl`);
       if (existsSync(sub)) return [sub];
+    }
+    // The driver may have started elsewhere (a parent folder): look in every project folder.
+    const projects = dirname(driver);
+    for (const project of files(projects, () => true)) {
+      for (const dir of files(project, (f) => !f.endsWith('.jsonl'))) {
+        const sub = join(dir, 'subagents', `agent-${opts.session}.jsonl`);
+        if (existsSync(sub)) return [sub];
+      }
     }
   }
   if (!opts.worktreeScan) return [];
