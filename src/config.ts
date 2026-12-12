@@ -38,12 +38,19 @@ export type Profile = z.infer<typeof Profile>;
 
 const Stage = z.object({ agent: z.string(), skills: z.array(z.string()).default([]) }).strict();
 
+const Flag = z
+  .union([
+    z.string().transform((name) => ({ name }) as { name: string; when?: string }),
+    z.object({ name: z.string().min(1), when: z.string().min(1) }).strict(),
+  ])
+  .transform((f): { name: string; when?: string } => f);
+
 const Reviewer = z
   .object({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'reviewer name must be lowercase letters, digits and dashes'),
     agent: z.string(),
     agent_high_risk: z.string().optional(),
-    flags: z.array(z.string()).default([]),
+    flags: z.array(Flag).default([]),
     paths: z.array(z.string()).default([]),
     skills: z.array(z.string()).default([]),
   })

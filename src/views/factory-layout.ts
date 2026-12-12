@@ -103,7 +103,7 @@ export function legendProfiles(config: Config): string[] {
 
 function routing(r: Reviewer): string {
   if (r.name === 'code') return 'always';
-  const parts = [...(r.flags.length ? [`flags ${r.flags.join(', ')}`] : []), ...(r.paths.length ? [`paths ${r.paths.join(', ')}`] : [])];
+  const parts = [...(r.flags.length ? [`flags ${r.flags.map((f) => f.name).join(', ')}`] : []), ...(r.paths.length ? [`paths ${r.paths.join(', ')}`] : [])];
   return parts.length ? parts.join(' · ') : 'never (no flags or paths)';
 }
 

@@ -34,4 +34,4 @@ Gather each answer from the project first and ask the user to confirm or correct
 
 ## 4. Doctor
 
-Run `werk doctor` and fix what it names, with the user where it needs their decision, until every line is green. Then tell the user: move an issue to the ready column and run `/werk <issue>` (or `/werk` for everything ready). The config and `.gitignore` changes are theirs to commit.
+Run `werk doctor` and fix what it names, with the user where it needs their decision, until every line is green. A `!` line is a warning, not a failure: fix it (give the flag a `when`) or tell the user why it remains. Then tell the user: move an issue to the ready column and run `/werk <issue>` (or `/werk` for everything ready). The config and `.gitignore` changes are theirs to commit.

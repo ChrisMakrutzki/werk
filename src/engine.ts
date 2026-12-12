@@ -14,7 +14,7 @@ import { type Effect, type Event, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
-import { reviewerProfile, routeReviewers } from './routing.js';
+import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, statusFor } from './types.js';
@@ -350,6 +350,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     schema: JSON.stringify(resultJsonSchema(stage), null, 2),
   };
   vars.gate = config.gate.command;
+  if (stage === 'intake') vars.flags = intakeFlagsLine(config);
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
     vars.branch = job.branch ?? '';

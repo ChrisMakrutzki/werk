@@ -69,7 +69,10 @@ agent = "strong"
 skills = []                          # project skills the stage must use
 
 # The code reviewer always runs; the others when a flag from intake
-# or a paths glob on the diff matches. A reviewer named X takes its focus
+# or a paths glob on the diff matches. A flag is a plain string or a table
+# { name = "db", when = "touches the schema or migrations" }; `when` tells
+# intake what the flag means. "ui" and "security" have built-in meanings;
+# any other flag needs a `when` (werk doctor warns without one). A reviewer named X takes its focus
 # from prompts/review-X.md, or .werk/prompts/review-X.md in the project.
 [[reviewers]]
 name = "code"
@@ -88,3 +91,8 @@ flags = ["ui"]
 name = "security"
 agent = "strong"
 flags = ["security"]
+# A reviewer for another flag (needs .werk/prompts/review-db.md):
+# [[reviewers]]
+# name = "db"
+# agent = "balanced"
+# flags = [{ name = "db", when = "touches the schema or migrations" }]

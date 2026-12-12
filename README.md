@@ -65,7 +65,7 @@ Without a Claude session, `werk run` is the same loop as werk's own code, for co
 
 | Command | Does |
 |---|---|
-| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. |
+| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, `gh` auth, repo and board; names every failure. Warns (`!`, exit code unchanged) about a reviewer flag with no meaning. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states, claims ready issues up to free slots, prints the ready actions. |
 | `werk run [--only <issue>] [--once]` | The driver loop without a Claude session, `model` profiles run through `[run] model_command`; without it a model profile is a usage error (exit 2) naming the profile and the key. Prints one line per job it touched. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
@@ -237,7 +237,7 @@ A review round reported without `--reviewer` carries none. `werk log` shows it o
 
 ### Prompts
 
-One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow.
+One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list.
 
 The check runs with `WERK_ISSUE` set to the issue number, so a project can apply rules only werk's gate runs.
 
