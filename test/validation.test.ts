@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig } from '../src/config.js';
-import { doctor, nodeCheck } from '../src/doctor.js';
+import { doctor, flagCheck, nodeCheck } from '../src/doctor.js';
 import { agentSpec, modelCommand } from '../src/engine.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
-import { reviewerProfile, routeReviewers } from '../src/routing.js';
+import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
 import { BASE_CONFIG, config } from './helpers.js';
 
 describe('config', () => {
@@ -23,6 +23,21 @@ describe('config', () => {
   it('parses durations', () => {
     assert.equal(config({ gate: { command: 'x', timeout: '90s' } }).gate.timeout, 90e3);
     assert.throws(() => config({ gate: { command: 'x', timeout: '20 minutes' } }), ConfigError);
+  });
+
+  describe('reviewer flags', () => {
+    const withFlags = (flags: unknown[]) => config({ reviewers: [{ name: 'code', agent: 'fast' }, { name: 'db', agent: 'fast', flags }] }).reviewers[1]!.flags;
+    it('takes plain strings and tables, normalised to { name, when? }', () => {
+      assert.deepEqual(withFlags(['ui', { name: 'db', when: 'touches the schema or migrations' }]), [{ name: 'ui' }, { name: 'db', when: 'touches the schema or migrations' }]);
+    });
+    it('rejects a table without name or when, with an empty one, or with an unknown key', () => {
+      for (const bad of [{ name: 'db' }, { name: 'db', when: '' }, { when: 'x' }, { name: '', when: 'x' }, { name: 'db', when: 'x', extra: 1 }]) {
+        assert.throws(() => withFlags([bad]), ConfigError, JSON.stringify(bad));
+      }
+    });
+    it('names the path of a bad flag', () => {
+      assert.throws(() => withFlags([{ name: 'db' }]), /reviewers\.1\.flags\.0/);
+    });
   });
 
   it('names every reference to a missing profile', () => {
@@ -127,6 +142,36 @@ describe('review routing', () => {
   });
   it('adds reviewers by flag', () => {
     assert.deepEqual(routeReviewers(cfg, { ...intake, flags: ['security'] }, []), ['code', 'security']);
+  });
+  describe('with a configured flag', () => {
+    const db = { name: 'db', agent: 'fast', flags: [{ name: 'db', when: 'touches the schema or migrations' }] };
+    const withDb = config({ reviewers: [...BASE_CONFIG.reviewers, db] });
+    it('routes a result with that flag', () => {
+      assert.deepEqual(routeReviewers(withDb, { ...intake, flags: ['db'] }, []), ['code', 'db']);
+    });
+    it('accepts and ignores a flag no reviewer uses', () => {
+      const r = parseResult('intake', JSON.stringify({ verdict: 'accept', type: 'fix', slug: 's', risk: 'low', flags: ['perf'] }));
+      assert.equal(r.ok, true);
+      assert.deepEqual(routeReviewers(withDb, { ...intake, flags: ['perf'] }, []), ['code']);
+    });
+    it('lists each flag once, in reviewer order, with its meaning', () => {
+      const line = intakeFlagsLine(withDb);
+      assert.ok(line.indexOf('`ui`') < line.indexOf('`security`') && line.indexOf('`security`') < line.indexOf('`db`'));
+      assert.match(line, /`db`: touches the schema or migrations\./);
+      assert.match(line, /`ui`: users will see the change\./);
+      assert.match(line, /`security`: it touches auth, secrets or untrusted input\./);
+      assert.equal(line.match(/`ui`/g)!.length, 1);
+    });
+    it('says flags are always empty when no reviewer has one', () => {
+      assert.equal(intakeFlagsLine(config({ reviewers: [{ name: 'code', agent: 'fast' }] })), '  - `flags`: always empty; no reviewer is routed by flags.');
+    });
+    it('lets a configured when replace the built-in one, and lists an unexplained flag by name', () => {
+      const c = config({ reviewers: [{ name: 'code', agent: 'fast' }, { name: 'ux', agent: 'fast', flags: [{ name: 'ui', when: 'the UI changes' }, 'a11y'] }] });
+      const line = intakeFlagsLine(c);
+      assert.match(line, /`ui`: the UI changes\./);
+      assert.doesNotMatch(line, /users will see/);
+      assert.match(line, /\n {4}- `a11y`$/);
+    });
   });
   it('adds reviewers by path glob on the diff', () => {
     assert.deepEqual(routeReviewers(cfg, intake, ['src/ui/button.tsx']), ['code', 'ux']);
@@ -245,5 +290,22 @@ describe('doctor node check', () => {
     assert.equal(old.ok, false);
     assert.equal(old.name, 'node');
     assert.match(old.detail, /Node 22\.20\.0 is too old; werk needs Node 26 or later/);
+  });
+});
+
+describe('doctor flag check', () => {
+  const withFlags = (...reviewers: { name: string; flags: unknown[] }[]) => config({ reviewers: [{ name: 'code', agent: 'fast' }, ...reviewers.map((r) => ({ ...r, agent: 'fast' }))] });
+  it('warns about a flag without a meaning, naming flag and reviewer', () => {
+    const c = flagCheck(withFlags({ name: 'ux', flags: ['a11y'] }));
+    assert.equal(c.ok, true);
+    assert.equal(c.warn, true);
+    assert.match(c.detail, /"a11y".*ux/);
+  });
+  it('does not warn for built-in flags, or a flag another reviewer explains', () => {
+    assert.equal(flagCheck(withFlags({ name: 'a', flags: ['ui', 'security'] })).warn, undefined);
+    assert.equal(flagCheck(withFlags({ name: 'a', flags: ['a11y'] }, { name: 'b', flags: [{ name: 'a11y', when: 'x' }] })).warn, undefined);
+  });
+  it('is ok when no reviewer uses flags', () => {
+    assert.deepEqual(flagCheck(withFlags()), { name: 'flags', ok: true, detail: 'no reviewer uses flags' });
   });
 });

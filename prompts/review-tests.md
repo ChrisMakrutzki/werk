@@ -1,0 +1,1 @@
+Tests: they would fail without the change, cover edge cases and error paths, are deterministic, and test behaviour rather than implementation. Flag tests that pass for the wrong reason, depend on timing or order, or mock away the thing under test.

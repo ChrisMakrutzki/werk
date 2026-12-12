@@ -1,0 +1,1 @@
+Documentation: README, docs and comments kept in step with the behaviour the change introduces, examples that still run, and nothing documented that the code does not do. Flag docs the change makes wrong, and behaviour users need to know about that no doc mentions.

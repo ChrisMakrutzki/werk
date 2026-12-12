@@ -1,0 +1,1 @@
+Database: migrations (reversible, safe to run on a live table with data, correctly ordered), schema and constraints, indexes, data backfills, and queries that match the schema. Ask what the migration does to existing rows and to a deploy that is half rolled out.

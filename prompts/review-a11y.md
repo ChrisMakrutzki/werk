@@ -1,0 +1,1 @@
+Accessibility: semantic markup, labels and accessible names, keyboard operation and focus order, colour contrast, motion and animation that can be reduced, and what assistive technology announces. Judge it as someone using a screen reader or only a keyboard would.
