@@ -66,6 +66,24 @@ describe('usage', () => {
       assert.deepEqual(findTranscripts({ root, cwd: root, session: 'abc123', worktreeScan: false }), [join(sub, 'agent-abc123.jsonl')]);
       assert.deepEqual(findTranscripts({ root, cwd: wt, session: 'block:pal', worktreeScan: true }).sort(), [join(builder, 's1.jsonl'), join(builder, 's1', 'subagents', 'agent-x.jsonl')]);
       assert.deepEqual(findTranscripts({ root, cwd: wt, session: null, worktreeScan: false }), []);
+      // A driver started in the parent folder: found in another project folder.
+      const parent = join(claudeProjectDir('/work'), 'driver-session', 'subagents');
+      mkdirSync(parent, { recursive: true });
+      writeFileSync(join(parent, 'agent-def456.jsonl'), '');
+      writeFileSync(join(config, 'projects', 'stray-file'), '');
+      assert.deepEqual(findTranscripts({ root, cwd: root, session: 'def456', worktreeScan: false }), [join(parent, 'agent-def456.jsonl')]);
+      assert.deepEqual(findTranscripts({ root, cwd: root, session: 'nowhere', worktreeScan: false }), []);
+      // A top-level session in another folder is not picked up.
+      writeFileSync(join(claudeProjectDir('/work'), 'top.jsonl'), '');
+      assert.deepEqual(findTranscripts({ root, cwd: root, session: 'top', worktreeScan: false }), []);
+      // The root folder wins over another folder.
+      const other = join(claudeProjectDir('/work'), 'driver-session', 'subagents', 'agent-abc123.jsonl');
+      writeFileSync(other, '');
+      assert.deepEqual(findTranscripts({ root, cwd: root, session: 'abc123', worktreeScan: false }), [join(sub, 'agent-abc123.jsonl')]);
+      // No projects folder at all.
+      const empty = mkdtempSync(join(tmpdir(), 'werk-claude-'));
+      process.env.CLAUDE_CONFIG_DIR = empty;
+      assert.deepEqual(findTranscripts({ root, cwd: root, session: 'def456', worktreeScan: false }), []);
     } finally {
       delete process.env.CLAUDE_CONFIG_DIR;
     }
