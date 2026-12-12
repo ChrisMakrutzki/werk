@@ -17,7 +17,7 @@ result="$1"; prompt="$2"
 name=$(basename "$result" .result.json)
 echo "$name" >> "$STUB_LOG"
 [ -n "$3" ] && echo "$name $3 $4" >> "$STUB_LOG.args"
-if [ "$name" = build ] && [ -e "$FIXTURE/sleep" ]; then sleep 30; fi
+if [ "$name" = build ] && [ -e "$FIXTURE/sleep" ]; then echo $$ > "$FIXTURE/build.pid"; sleep 30; fi
 case "$name" in
   intake)
     if [ -e "$FIXTURE/intake-invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; then
@@ -358,10 +358,14 @@ describe('werk run', () => {
     const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
     for (let i = 0; i < 300 && stubCalls('build') === 0; i++) await new Promise((r) => setTimeout(r, 100));
     assert.equal(stubCalls('build'), 1, 'build started');
+    const pidFile = join(fixture, 'build.pid');
+    for (let i = 0; i < 300 && !existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 100));
+    const pid = Number(readFileSync(pidFile, 'utf8').trim());
+    assert.ok(pid > 0, 'the stub wrote its pid');
     child.kill('SIGTERM');
     assert.equal(await exited, 143);
     assert.match(out, /^#7 build/m);
-    assert.equal(spawnSync('pgrep', ['-f', 'sleep 30'], { encoding: 'utf8' }).stdout.trim(), '', 'the stub is gone');
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the stub is gone');
     assert.equal(stage(7), 'build');
     rmSync(join(fixture, 'sleep'));
     const r = werk('run');

@@ -13,6 +13,7 @@ import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
 
 // Snapshots live beside the TypeScript sources, not in dist.
+// pathToFileURL, not `file://${file}`: a '#' in the checkout path would start the URL fragment.
 snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
 
 const roots: string[] = [];

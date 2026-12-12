@@ -15,6 +15,7 @@ import { NEON } from '../src/views/theme.js';
 import { type Box, type Diagram, layout, type Span, rasterize, textMeter, toText } from '../src/views/factory-layout.js';
 import { fixtureProject, NOW } from './views-fixture.js';
 
+// pathToFileURL, not `file://${file}`: a '#' in the checkout path would start the URL fragment.
 snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${file!.split('/').pop()!.replace(/\.js$/, '.snapshot')}`, pathToFileURL(file!))));
 
 const fixture = (name: string): Config => parseConfig(parse(readFileSync(fileURLToPath(new URL(`../../test/fixtures/${name}.toml`, import.meta.url)), 'utf8')));
