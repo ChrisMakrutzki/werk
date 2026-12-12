@@ -26,13 +26,19 @@ Gather each answer from the project first and ask the user to confirm or correct
 4. **Skills.** Project skills each stage should use (`.claude/skills/`, `AGENTS.md`, the user's knowledge): for `build` typically the repo's conventions or PR skill; for reviewers, any review checklists. Skip when there are none.
 5. **Reviewers.** Read `reviewers.toml` (next to this file). For each lane check the repo for its `hints` (manifests, folders, files) and propose the lanes that match, each with its summary, its trigger (flag and `paths`) and a short reason: what you found. `code` is always there. The user adds, drops or adjusts lanes; narrow `paths` to the repo's real layout (e.g. `src/db/migrations/**`).
 6. **Spec approval.** Whether a person approves each spec before building (`spec.approval = "human"`), or building starts right away.
+7. **Driver.** werk has two drivers (README, "Drivers"): `/werk` in an agent session, where someone is at hand, and `werk run`, werk's own loop for unattended runs (cron, a server, CI). Say that in a sentence each, then ask whether the project will (also) run unattended with `werk run`. If not, `[run]` stays as the example has it, with `model_command` and `model_resume` commented out. If so:
+   - When any stage or reviewer uses a `model` profile, propose `[run] model_command` from `config.example.toml` (and `model_resume` only if the user wants resumed sessions), matching the agent CLI the user has. Say that running shell commands unattended needs `bypassPermissions` or similar, so it belongs in a sandbox or CI. When every profile is a `command` profile, `model_command` is not needed; say so.
+   - When the runner will resolve to pal (`runner = "pal"`, or `auto` with pal present) and `build` uses a `model` profile, `pal_agent` applies. Its default is fine unless the user wants another agent command; keep the example's comment on the permission mode.
+   - Ask whether `[run]` is for the whole team (`.werk/config.toml`) or the machine that runs it (`.werk/config.local.toml`), as for Agents.
+   - Mention how they will schedule it (cron or a service, README "Drivers"). Do not install a crontab or unit yourself.
 
 ## 3. Write
 
 1. `.werk/config.toml` from `config.example.toml` (next to this file) with the answers filled in; keep its comments. Each chosen lane becomes a `[[reviewers]]` entry with `name`, `agent`, `flags` and `paths` from `reviewers.toml` (as adjusted). Per-person answers go in `.werk/config.local.toml` instead.
 2. Every shipped lane works without a prompt copy. Ask whether the user wants to edit a lane's focus; only then copy `prompts/review-<name>.md` from the werk repo (two levels above this file's real path) to `.werk/prompts/review-<name>.md`. A reviewer that is not in `reviewers.toml` needs its own `.werk/prompts/review-<name>.md` (two or three sentences naming what it judges), and its flags get a `when`.
-3. `.gitignore` gets `.werk/state/` and `.werk/config.local.toml`.
+3. `[run]`: when the user wants `werk run`, fill it (uncommented) with the answers from the Driver topic, in the file they chose; when not, leave the example's block as it is.
+4. `.gitignore` gets `.werk/state/` and `.werk/config.local.toml`.
 
 ## 4. Doctor
 
-Run `werk doctor` and fix what it names, with the user where it needs their decision, until every line is green. A `!` line is a warning, not a failure: fix it (give the flag a `when`) or tell the user why it remains. Then tell the user: move an issue to the ready column and run `/werk <issue>` (or `/werk` for everything ready). The config and `.gitignore` changes are theirs to commit.
+Run `werk doctor` and fix what it names, with the user where it needs their decision, until every line is green. A `!` line is a warning, not a failure: fix it (give the flag a `when`) or tell the user why it remains. Then tell the user: move an issue to the ready column and run `/werk <issue>` (or `/werk` for everything ready). When the user chose `werk run`, name it too (`werk run`, or `werk run --only <issue>`), with README "Drivers" for scheduling it from cron or a service. The config and `.gitignore` changes are theirs to commit.
