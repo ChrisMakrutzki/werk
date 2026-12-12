@@ -186,14 +186,24 @@ export function describeStats(s: Stats): string {
         ).map((l) => `  ${l}`)
       : ['  none yet']),
   );
-  const tokenRows = (ts: TokenStat[]) =>
-    ts.map((t) => [t.key, String(t.runs), formatTokens(t.tokens), formatTokens(Math.round(t.tokens / t.runs)), formatTokens(t.output), t.cost_usd === null ? '' : `$${t.cost_usd.toFixed(2)}`]);
-  const head = ['runs', 'tokens', 'per run', 'output', 'cost'];
+  const tokenTable = (keyHead: string, ts: TokenStat[]) => {
+    const cost = ts.some((t) => t.cost_usd !== null);
+    const head = [keyHead, 'runs', 'tokens', 'per run', 'output', ...(cost ? ['cost'] : [])];
+    const rows = ts.map((t) => [
+      t.key,
+      String(t.runs),
+      formatTokens(t.tokens),
+      formatTokens(Math.round(t.tokens / t.runs)),
+      formatTokens(t.output),
+      ...(cost ? [t.cost_usd === null ? '' : `$${t.cost_usd.toFixed(2)}`] : []),
+    ]);
+    return table(head, rows, cost ? [1, 2, 3, 4, 5] : [1, 2, 3, 4]).map((l) => `  ${l}`);
+  };
   out.push('', 'Tokens per stage (agent runs that reported usage)');
-  out.push(...(s.tokens.stages.length ? table(['stage', ...head], tokenRows(s.tokens.stages), [1, 2, 3, 4, 5]).map((l) => `  ${l}`) : ['  none yet']));
+  out.push(...(s.tokens.stages.length ? tokenTable('stage', s.tokens.stages) : ['  none yet']));
   if (s.tokens.models.length) {
     out.push('', 'Tokens per model');
-    out.push(...table(['model', ...head], tokenRows(s.tokens.models), [1, 2, 3, 4, 5]).map((l) => `  ${l}`));
+    out.push(...tokenTable('model', s.tokens.models));
   }
   out.push('', 'Merges per day');
   out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));

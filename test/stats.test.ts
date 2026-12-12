@@ -93,6 +93,18 @@ describe('log --stats', () => {
     assert.deepEqual(t.tokens.models.map((m) => [m.key, m.tokens]), [['claude-opus-5-5', 3000], ['opus', 1000], ['claude-haiku-5-5', 200]], 'the profile model when the usage names none');
     assert.deepEqual(t.jobs.map((j) => j.tokens), [4000, 200]);
     assert.match(describeStats(t), /Tokens per stage[\s\S]*build +2 +4k +2k +400 +\$0\.50/);
+    assert.match(describeStats(t), /^ {2}stage +runs +tokens +per run +output +cost$/m);
+    assert.match(describeStats(t), /^ {2}model +runs +tokens +per run +output +cost$/m);
+  });
+
+  it('leaves the cost column out of a token table when no run reported a cost', () => {
+    const run = (min: number, issue: number, stage: string, tokens: number) =>
+      e(min, issue, { kind: 'report', stage, valid: true, usage: { tokens, output: tokens / 10, source: 'transcript', model: 'claude-opus-5-5' } } as JournalEvent);
+    const text = describeStats(stats([run(5, 1, 'build', 1000), run(9, 1, 'build', 3000)]));
+    assert.match(text, /^ {2}stage +runs +tokens +per run +output$/m);
+    assert.match(text, /^ {2}model +runs +tokens +per run +output$/m);
+    assert.match(text, /^ {2}build +2 +4k +2k +400$/m);
+    assert.doesNotMatch(text, /cost/);
   });
 
   it('shows no job for an issue that was only ever held back', () => {
