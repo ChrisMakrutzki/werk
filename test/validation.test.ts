@@ -36,7 +36,8 @@ describe('config', () => {
       }
     });
     it('names the path of a bad flag', () => {
-      assert.throws(() => withFlags([{ name: 'db' }]), /reviewers\.1\.flags\.0/);
+      assert.throws(() => withFlags([{ name: 'db' }]), /reviewers\.1\.flags\.0\.when/);
+      assert.throws(() => withFlags([{ when: 'x' }]), /reviewers\.1\.flags\.0\.name/);
     });
   });
 
@@ -170,6 +171,7 @@ describe('review routing', () => {
       const line = intakeFlagsLine(c);
       assert.match(line, /`ui`: the UI changes\./);
       assert.doesNotMatch(line, /users will see/);
+      assert.match(intakeFlagsLine(config({ reviewers: [{ name: 'code', agent: 'fast' }, { name: 'x', agent: 'fast', flags: [{ name: 'db', when: 'the schema.' }] }] })), /`db`: the schema\.$/);
       assert.match(line, /\n {4}- `a11y`$/);
     });
   });
