@@ -283,6 +283,22 @@ const rows: Row[] = [
     check: (j) => (assert.deepEqual(j.review.pending, ['code']), assert.equal(j.feedback, undefined)),
   },
   {
+    name: 'ready-to-merge behind → build with behind feedback, keeps worktree',
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: { code: 'approve', ux: 'approve' }, pending: null } }),
+    event: { type: 'behind' },
+    to: 'build',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.feedback, { kind: 'behind' }), assert.deepEqual(j.counters, { gate_attempts: 0, review_rounds: 0 }), assert.equal(j.worktree, '/w')),
+  },
+  {
+    name: 'gate pass after a behind return → the code reviewer checks it',
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, feedback: { kind: 'behind' }, review: { verdicts: { code: 'approve', ux: 'approve' }, pending: null } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'update-pr'],
+    check: (j) => (assert.deepEqual(j.review.pending, ['code']), assert.equal(j.feedback, undefined)),
+  },
+  {
     name: 'ready-to-merge PR closed unmerged → needs-human, resume returns to ready-to-merge',
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
     event: { type: 'closed' },
@@ -369,6 +385,7 @@ describe('transition', () => {
 
   it('rejects an event the stage does not take', () => {
     assert.throws(() => transition(job('build'), { type: 'merged' }, cfg), TransitionError);
+    assert.throws(() => transition(job('build'), { type: 'behind' }, cfg), TransitionError);
     assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
   });
 
