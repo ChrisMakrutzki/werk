@@ -85,6 +85,35 @@ describe('config', () => {
     });
   });
 
+  describe('check reviewers', () => {
+    const code = { name: 'code', agent: 'fast' };
+    const rev = (extra: Record<string, unknown>) => () => config({ reviewers: [code, { name: 'a11y', ...extra }] });
+    it('parses a check reviewer with a timeout, flags and paths', () => {
+      const r = rev({ check: 'npx axe-ci {pr_url}', timeout: '5m', flags: ['ui'], paths: ['src/ui/**'] })().reviewers[1]!;
+      assert.deepEqual([r.agent, r.check, r.timeout, r.flags, r.paths], [undefined, 'npx axe-ci {pr_url}', 300e3, [{ name: 'ui' }], ['src/ui/**']]);
+    });
+    it('needs exactly one of agent and check, at the reviewer', () => {
+      assert.throws(rev({ agent: 'fast', check: 'true' }), /reviewers\.1: a reviewer has exactly one of "agent" and "check"/);
+      assert.throws(rev({}), /reviewers\.1: a reviewer has exactly one of "agent" and "check"/);
+      assert.throws(rev({ check: '' }), /reviewers\.1\.check/);
+    });
+    it('agent_high_risk and skills need agent; timeout needs check', () => {
+      assert.throws(rev({ check: 'true', agent_high_risk: 'strong' }), /reviewers\.1\.agent_high_risk: "agent_high_risk" needs "agent"/);
+      assert.throws(rev({ check: 'true', skills: ['x'] }), /reviewers\.1\.skills: "skills" needs "agent"/);
+      assert.throws(rev({ agent: 'fast', timeout: '5m' }), /reviewers\.1\.timeout: "timeout" needs "check"/);
+      assert.throws(rev({ check: 'true', timeout: 'soon' }), /reviewers\.1\.timeout/);
+    });
+    it('the code reviewer cannot be a check', () => {
+      assert.throws(() => config({ reviewers: [{ name: 'code', check: 'true' }] }), /the "code" reviewer needs "agent"; it cannot be a check/);
+    });
+    it('is routed by flag, path and trigger like an agent reviewer', () => {
+      const c = config({ reviewers: [code, { name: 'a11y', check: 'true', flags: ['ui'] }, { name: 'size', check: 'true', paths: ['dist/**'] }, { name: 'lic', check: 'true', always: true }] });
+      const intake: IntakeResult = { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: ['ui'] };
+      assert.deepEqual(routeReviewers(c, intake, []), ['code', 'a11y', 'lic']);
+      assert.deepEqual(routeReviewers(c, undefined, ['dist/a.js']), ['code', 'size', 'lic']);
+    });
+  });
+
   it('rejects unknown keys', () => {
     assert.throws(() => config({ concurency: 2 }), /concurency|Unrecognized/);
   });
@@ -349,6 +378,36 @@ describe('doctor node check', () => {
     assert.equal(old.ok, false);
     assert.equal(old.name, 'node');
     assert.match(old.detail, /Node 22\.20\.0 is too old; werk needs Node 26 or later/);
+  });
+});
+
+describe('doctor with check reviewers', () => {
+  const run = async (checks: string[]) => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+    try {
+      mkdirSync(join(dir, '.werk'));
+      const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+      const lanes = checks.map((c, i) => `[[reviewers]]\nname = "chk${i}"\ncheck = ${JSON.stringify(c)}\n`).join('');
+      writeFileSync(join(dir, '.werk', 'config.toml'), base + lanes);
+      return await doctor(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  it('is ok without check reviewers', async () => {
+    const c = (await run([])).find((x) => x.name === 'reviewer checks')!;
+    assert.deepEqual([c.ok, c.detail], [true, 'no check reviewers']);
+  });
+  it('lists good checks, and needs no prompt template for them', async () => {
+    const checks = await run(['sh -c true {pr_url} {pr_number} {worktree} {branch} {base} {issue}']);
+    assert.equal(checks.find((x) => x.name === 'reviewer checks')?.ok, true);
+    assert.equal(checks.find((x) => x.name === 'prompts')?.ok, true);
+  });
+  it('names a missing executable and an unknown placeholder', async () => {
+    const c = (await run(['no-such-prog-xyz {pr_url}', 'sh -c {nope}'])).find((x) => x.name === 'reviewer checks')!;
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /reviewer chk0: no-such-prog-xyz is not on PATH/);
+    assert.match(c.detail, /reviewer chk1: unknown placeholder \{nope\}/);
   });
 });
 

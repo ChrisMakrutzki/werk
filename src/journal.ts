@@ -16,6 +16,7 @@ export type JournalEvent =
   | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; profile?: string; model?: string; command?: string }
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean }
+  | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
@@ -88,6 +89,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'gate':
       what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
+      break;
+    case 'check':
+      what = `check (${e.reviewer}) ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
       break;
     case 'checks':
       what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;

@@ -3,7 +3,7 @@
 import { accessSync, constants } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { type Config, ConfigError, loadConfig } from './config.js';
-import { resolveRunner } from './engine.js';
+import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
@@ -66,7 +66,7 @@ function runCheck(config: Config, root: string): Check[] {
 
 function promptCheck(config: Config, root: string): Check {
   const missing: string[] = [];
-  const names: string[][] = [['intake'], ['spec'], ['build'], ['review'], ...config.reviewers.map((r) => [`review-${r.name}`])];
+  const names: string[][] = [['intake'], ['spec'], ['build'], ['review'], ...config.reviewers.filter((r) => r.check === undefined).map((r) => [`review-${r.name}`])];
   for (const n of names) {
     try {
       findTemplate(root, n);
@@ -75,6 +75,20 @@ function promptCheck(config: Config, root: string): Check {
     }
   }
   return missing.length ? { name: 'prompts', ok: false, detail: `no template for: ${missing.join(', ')}` } : { name: 'prompts', ok: true, detail: 'a template for every stage and reviewer' };
+}
+
+/** Each check reviewer's command: its program is executable and its {placeholders} are ones werk fills. */
+export function reviewerCheckCheck(config: Config, root: string): Check {
+  const checks = config.reviewers.filter((r) => r.check !== undefined);
+  if (!checks.length) return { name: 'reviewer checks', ok: true, detail: 'no check reviewers' };
+  const problems: string[] = [];
+  for (const r of checks) {
+    const word = firstWord(r.check!);
+    if (!executable(word, root)) problems.push(`reviewer ${r.name}: ${word} is not on PATH or not an executable file in ${root}`);
+    const unknown = [...new Set([...r.check!.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!))].filter((p) => !(CHECK_PLACEHOLDERS as readonly string[]).includes(p));
+    if (unknown.length) problems.push(`reviewer ${r.name}: unknown placeholder ${unknown.map((p) => `{${p}}`).join(', ')} (use ${CHECK_PLACEHOLDERS.map((p) => `{${p}}`).join(', ')})`);
+  }
+  return problems.length ? { name: 'reviewer checks', ok: false, detail: problems.join('; ') } : { name: 'reviewer checks', ok: true, detail: checks.map((r) => `${r.name}: ${r.check}`).join('; ') };
 }
 
 export function flagCheck(config: Config): Check {
@@ -135,7 +149,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(promptCheck(config, root), flagCheck(config));
+  checks.push(promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;

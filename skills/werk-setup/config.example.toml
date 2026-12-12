@@ -119,3 +119,10 @@ flags = ["security"]
 # name = "db"
 # agent = "balanced"
 # flags = [{ name = "db", when = "touches the schema or migrations" }]
+# A deterministic check instead of an agent: exit 0 approves, anything else sends the output to the builder.
+# Runs in the job's worktree; no prompt file needed. Placeholders: {pr_url} {pr_number} {worktree} {branch} {base} {issue}
+# [[reviewers]]
+# name = "a11y"
+# check = "npx axe-ci {pr_url}"
+# timeout = "5m"                     # default: gate.timeout
+# flags = ["ui"]
