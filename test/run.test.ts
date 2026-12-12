@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { continueBrief, freshBrief } from '../src/engine.js';
 import { describe as describeEntry, type JournalEntry } from '../src/journal.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -405,6 +406,8 @@ describe('werk run, builders in pal spaces', () => {
     const sends = palCmd('send');
     assert.equal(sends.length, 1);
     assert.deepEqual(sends[0]!.slice(0, 3), ['agent', 'send', 'ag1']);
+    assert.match(sends[0]![3]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\. The prompt file changed since your last turn: your work failed the check\. Read it again and work from it, not from your earlier answer\.$/);
+    assert.doesNotMatch(palCmd('start')[0]![8]!, /changed since your last turn/);
     assert.match(r.err, /#7 build: continued in pal \(ag1\)/);
     assert.equal(sessions(7), 'ag1');
   });
@@ -531,6 +534,19 @@ describe('werk run, builders in pal spaces', () => {
 
   it('describes a needs-you entry', () => {
     assert.match(describeEntry({ at: '2026-01-01T10:00:00Z', issue: 7, kind: 'needs-you', stage: 'build', session: 'ag1' }), /#7  build needs you in pal \(ag1\)$/);
+  });
+});
+
+describe('continuation brief', () => {
+  const a = { prompt_file: '/w/p.md', cwd: '/w' };
+  const tail = ' Read it again and work from it, not from your earlier answer.';
+  it('is the plain brief without a return', () => {
+    assert.equal(freshBrief(a), 'Read `/w/p.md` and follow it. Work in `/w`.');
+    assert.equal(continueBrief({ ...a, return: null }), freshBrief(a));
+  });
+  it('adds one sentence naming why', () => {
+    const why = { gate: 'your work failed the check', review: 'reviewers asked for changes', conflict: 'the pull request conflicts with the base branch and needs a rebase', round: 'the builder changed the branch since your last review; review the current diff and write a new result file' } as const;
+    for (const [k, w] of Object.entries(why)) assert.equal(continueBrief({ ...a, return: k as keyof typeof why }), `${freshBrief(a)} The prompt file changed since your last turn: ${w}.${tail}`);
   });
 });
 

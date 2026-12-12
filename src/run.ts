@@ -242,7 +242,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   // ── pal builds ───────────────────────────────────────────────────────────
 
-  const brief = (a: Action) => `Read \`${a.prompt_file}\` and follow it. Work in \`${a.cwd}\`.`;
+  const brief = (a: Action) => engine.freshBrief(a);
   const builderLabel = (a: Action) => `werk #${a.issue} build`;
 
   /** The builders pal lists for this job, else a failure message. */
@@ -347,7 +347,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       say(`#${a.issue} ${label(a)}: awaiting builder in pal (${found.id})`);
       return palAwait(a, ctl, found.id, false);
     }
-    const sent = await ctl.call(['agent', 'send', found.id, brief(a), '--json']);
+    const sent = await ctl.call(['agent', 'send', found.id, engine.continueBrief(a), '--json']);
     if (ctl.stopped) return 'stopped';
     if (!sent.ok) return palStart(a, ctl);
     palStarted(a, found.id);

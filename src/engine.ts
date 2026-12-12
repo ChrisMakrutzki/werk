@@ -238,7 +238,27 @@ export interface Action {
   prompt_file?: string;
   result_file?: string;
   session: string | null;
+  /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
+  return: 'gate' | 'review' | 'conflict' | 'round' | null;
   runner: string;
+}
+
+const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
+  gate: 'your work failed the check',
+  review: 'reviewers asked for changes',
+  conflict: 'the pull request conflicts with the base branch and needs a rebase',
+  round: 'the builder changed the branch since your last review; review the current diff and write a new result file',
+};
+
+/** The brief for a fresh agent. */
+export function freshBrief(a: Pick<Action, 'prompt_file' | 'cwd'>): string {
+  return `Read \`${a.prompt_file}\` and follow it. Work in \`${a.cwd}\`.`;
+}
+
+/** The brief for continuing an earlier agent: the fresh brief, plus why the prompt file changed when the action is a return. */
+export function continueBrief(a: Pick<Action, 'prompt_file' | 'cwd' | 'return'>): string {
+  if (a.return === null) return freshBrief(a);
+  return `${freshBrief(a)} The prompt file changed since your last turn: ${RETURN_WHY[a.return]}. Read it again and work from it, not from your earlier answer.`;
 }
 
 export function shellQuote(s: string): string {
@@ -320,7 +340,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
       // A check reviewer is run and reported by the CLI itself: an exec action, no prompt.
       if (r.check !== undefined) {
-        return { ...base, stage: job.stage, kind: 'exec', reviewer: name, ...(r.mode === 'advisory' ? { advisory: true as const } : {}), command: `werk -C ${shellQuote(root)} check ${n} --reviewer ${shellQuote(name)}`, cwd: root, session: null };
+        return { ...base, stage: job.stage, kind: 'exec', reviewer: name, ...(r.mode === 'advisory' ? { advisory: true as const } : {}), command: `werk -C ${shellQuote(root)} check ${n} --reviewer ${shellQuote(name)}`, cwd: root, session: null, return: null };
       }
       const prompt_file = store.promptFile(n, 'review', name, job.worktree);
       const result_file = store.resultFile(n, 'review', name, job.worktree);
@@ -353,6 +373,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
         prompt_file,
         result_file,
         session,
+        return: job.review.verdicts[name] !== undefined ? 'round' : null,
       };
     });
   }
@@ -389,6 +410,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       prompt_file,
       result_file,
       session,
+      return: stage === 'build' ? (job.feedback?.kind ?? null) : null,
     },
   ];
 }
@@ -406,6 +428,7 @@ async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
         space: job.space ?? null,
         cwd: ctx.root,
         session: null,
+        return: null,
         runner: ctx.runner,
       },
     ];

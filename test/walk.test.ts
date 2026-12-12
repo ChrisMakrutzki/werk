@@ -144,6 +144,7 @@ describe('walk from ready to done', () => {
 
   it('intake accept → spec', () => {
     const [a] = ok('next');
+    assert.equal(a.return, null);
     ok('started', '7', '--session', 'sess-intake');
     write(a.result_file, { verdict: 'accept', type: 'feature', slug: 'dark-mode', risk: 'low', flags: [] });
     assert.equal(ok('report', '7').stage, 'spec');
@@ -152,6 +153,7 @@ describe('walk from ready to done', () => {
   it('spec → build, spec posted, worktree created', () => {
     const [a] = ok('next');
     assert.equal(a.stage, 'spec');
+    assert.equal(a.return, null);
     write(a.result_file, { spec_markdown: '# Dark mode\n\nAdd a toggle.' });
     assert.equal(ok('report', '7').stage, 'build');
     assert.equal(issue(7).comments.at(-1).body, '# Dark mode\n\nAdd a toggle.');
@@ -163,6 +165,7 @@ describe('walk from ready to done', () => {
     assert.equal(a.stage, 'build');
     assert.equal(a.worktree, join(fixture(), 'worktrees', 'feature-dark-mode-#7'));
     assert.equal(a.cwd, a.worktree);
+    assert.equal(a.return, null);
     assert.equal(a.agent.command, `stub-agent --prompt ${shellQuote(a.prompt_file)} --out ${shellQuote(a.result_file)}`);
     assert.ok(a.prompt_file.startsWith(join(a.worktree, '.werk-job/')), 'build files live inside the worktree');
     assert.equal(a.agent.resume, undefined);
@@ -185,12 +188,14 @@ describe('walk from ready to done', () => {
     const [a] = ok('next');
     assert.equal(a.kind, 'exec');
     assert.equal(a.command, `werk -C ${root} gate 7`);
+    assert.equal(a.return, null);
     writeFileSync(join(a.worktree, 'fail'), '');
     const g = werk('gate', '7');
     assert.equal(g.code, 1);
     assert.equal(g.out.stage, 'build');
     const [b] = ok('next');
     assert.equal(b.session, 'sess-1');
+    assert.equal(b.return, 'gate');
     assert.equal(b.agent.resume, `stub-agent --resume sess-1 --prompt ${shellQuote(b.prompt_file)}`);
     assert.match(readFileSync(b.prompt_file, 'utf8'), /This is a return[\s\S]*<gate-log>/);
     assert.doesNotMatch(readFileSync(b.prompt_file, 'utf8'), /"session"/, 'the prompt does not advertise session');
@@ -219,6 +224,7 @@ describe('walk from ready to done', () => {
 
   it('report waits until every reviewer is in, then sends changes back to build', () => {
     const [code, ux] = ok('next');
+    assert.deepEqual([code.return, ux.return], [null, null]);
     ok('started', '7', '--reviewer', 'code');
     ok('started', '7', '--reviewer', 'ux');
     assert.equal(werk('started', '7').code, 2, 'a review start names its reviewer');
@@ -228,6 +234,7 @@ describe('walk from ready to done', () => {
     write(ux.result_file, { verdict: 'approve', findings: [] });
     assert.equal(ok('report', '7', '--reviewer', 'ux').stage, 'build');
     const [b] = ok('next');
+    assert.equal(b.return, 'review');
     assert.match(readFileSync(b.prompt_file, 'utf8'), /<findings>[\s\S]*\[must\] src\/ui\/button\.tsx:4 \(code\): contrast too low/);
     write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
     ok('report', '7');
@@ -240,6 +247,7 @@ describe('walk from ready to done', () => {
     assert.equal(actions.length, 1);
     assert.equal(actions[0].reviewer, 'code');
     assert.equal(actions[0].session, 'rev-code');
+    assert.equal(actions[0].return, 'round');
     write(actions[0].result_file, { verdict: 'approve', findings: [] });
     assert.equal(ok('report', '7', '--reviewer', 'code', '--tokens', '1234').stage, 'ready-to-merge');
     assert.deepEqual((ok('log', '7') as any[]).filter((e) => e.kind === 'report').at(-1).usage, { tokens: 1234, source: 'driver' });
@@ -253,6 +261,7 @@ describe('walk from ready to done', () => {
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: true });
     const [b] = ok('next');
     assert.equal(b.stage, 'build');
+    assert.equal(b.return, 'conflict');
     assert.match(readFileSync(b.prompt_file, 'utf8'), /conflicts with `main`[\s\S]*rebase/);
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
     write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
