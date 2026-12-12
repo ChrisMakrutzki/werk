@@ -46,7 +46,8 @@ export function makeCtx(root: string, config: Config): Ctx {
       source: new FixtureSource(dir),
       worktrees: new FixtureWorktrees(dir),
       forge: new FixtureForge(dir),
-      runner: 'fixture',
+      // A fixture drives the pal path in tests when the config asks for pal; worktrees stay fixtures.
+      runner: config.runner === 'pal' ? 'pal' : 'fixture',
     };
   }
   const forge = new GitHubForge(root);
@@ -247,7 +248,7 @@ export function agentSpec(name: string, p: Profile, vars: Record<string, string>
 }
 
 /** The command line `werk run` runs a model profile with: `[run] model_command`, and its resume form for a session. */
-export function modelCommand(run: Config['run'], model: string, vars: Record<string, string>, session: string | null): { command: string; resume?: string } | null {
+export function modelCommand(run: Pick<Config['run'], 'model_command' | 'model_resume'>, model: string, vars: Record<string, string>, session: string | null): { command: string; resume?: string } | null {
   if (run.model_command === undefined) return null;
   const all = { ...vars, model };
   const spec: { command: string; resume?: string } = { command: fill(run.model_command, all) };

@@ -88,7 +88,12 @@ export const Config = z
       .strict()
       .prefault({}),
     run: z
-      .object({ model_command: z.string().min(1).optional(), model_resume: z.string().min(1).optional() })
+      .object({
+        model_command: z.string().min(1).optional(),
+        model_resume: z.string().min(1).optional(),
+        /** The agent command `pal agent start` runs for a `werk run` builder; pal adds the model. */
+        pal_agent: z.string().min(1).default('claude --permission-mode auto'),
+      })
       .strict()
       .superRefine((r, ctx) => {
         if (r.model_resume !== undefined && r.model_command === undefined) {
