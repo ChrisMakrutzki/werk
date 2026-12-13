@@ -138,6 +138,8 @@ export interface Job {
     answering?: { head?: string; findings: (ReviewFinding & { reviewer: string })[] };
     /** `must` findings of the previous round that the build did not address; set on the gate pass into review, cleared when the round completes. */
     unaddressed?: (ReviewFinding & { reviewer: string })[];
+    /** Findings werk posted to the PR per reviewer; kept for the job's life so a later round does not post or journal them again. */
+    posted?: Record<string, ReviewFinding[]>;
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

@@ -10,7 +10,7 @@ import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { Journal, type JournalEvent } from './journal.js';
-import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition } from './machine.js';
+import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition, unposted } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
@@ -757,7 +757,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
         if (inside.length === r.findings.length) continue;
         outside[name] = r.findings.filter((f) => !inside.includes(f));
         results[name] = { ...r, verdict: inside.some((f) => f.severity === 'must') ? 'changes' : 'approve', findings: inside };
-        for (const f of outside[name]!) ctx.journal.append(n, { ...findingEntry(name, f, 'pr'), outside_diff: true });
+        for (const f of unposted(job, name, outside[name]!)) ctx.journal.append(n, { ...findingEntry(name, f, 'pr'), outside_diff: true });
       }
     }
   }
@@ -765,7 +765,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
   for (const { name } of ctx.config.reviewers) {
     const r = results[name];
     if (!pending.includes(name) || !r) continue;
-    if (isAdvisory(ctx.config, name) || r.verdict === 'approve') for (const f of r.findings) ctx.journal.append(n, findingEntry(name, f, 'pr'));
+    if (isAdvisory(ctx.config, name) || r.verdict === 'approve') for (const f of unposted(job, name, r.findings)) ctx.journal.append(n, findingEntry(name, f, 'pr'));
   }
   const head = job.worktree ? await ctx.forge.head(job.worktree) : undefined;
   const after = await advance(ctx, job, { type: 'review', results, failed, ...(Object.keys(outside).length ? { outside } : {}), ...(head ? { head } : {}) });
