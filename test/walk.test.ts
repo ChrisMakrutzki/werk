@@ -654,11 +654,11 @@ describe('waiting and limits', () => {
 
   describe('gated commit and base before an auto-merge', () => {
     const prs = join(fixture(), 'prs');
-    const setupJob = (n: number, gated: unknown) => {
+    const setupJob = (n: number, gated: unknown, updated?: string) => {
       const wt = join(fixture(), 'worktrees', `w#${n}`);
       mkdirSync(wt, { recursive: true });
       write(join(root, '.werk', 'state', `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt, ...(gated ? { gated } : {}),
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt, ...(gated ? { gated } : {}), ...(updated ? { updated } : {}),
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
         pr: { number: 7000 + n, url: `fixture://pr/${7000 + n}` }, prText: { pr_title: 'T', pr_body: 'B.' }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -697,6 +697,56 @@ describe('waiting and limits', () => {
         assert.equal(stage(other), 'done');
       } finally {
         reset(70, 71);
+      }
+    });
+
+    it('behind jobs are rebased and gated one at a time, the one waiting longest first', () => {
+      addIssue(10, 'in_progress');
+      setupJob(76, gatedFor(76), '2026-01-02T00:00:00.000Z');
+      setupJob(77, gatedFor(77), '2026-01-01T00:00:00.000Z');
+      writeFileSync(join(fixture(), 'base'), 'fixture-base-moved\n');
+      mkdirSync(join(fixture(), 'behind'), { recursive: true });
+      for (const n of [76, 77]) writeFileSync(join(fixture(), 'behind', String(n)), '');
+      try {
+        const actions = ok('next') as any[];
+        assert.deepEqual(actions.filter((a) => a.stage === 'gate').map((a) => a.issue), [77]);
+        assert.equal(stage(77), 'gate');
+        assert.equal(stage(76), 'ready-to-merge');
+        assert.deepEqual(transitions(76), []);
+        assert.equal(prState(76), 'open');
+        assert.equal(prState(77), 'open');
+        ok('next');
+        assert.equal(stage(76), 'ready-to-merge');
+        assert.deepEqual(transitions(76), []);
+        assert.equal(ok('gate', '77').stage, 'ready-to-merge');
+        ok('next');
+        assert.equal(prState(77), 'merged');
+        assert.equal(stage(76), 'gate');
+        assert.equal(readFileSync(join(fixture(), 'heads', '76'), 'utf8').trim(), 'fixture-head-76-rebased-fixture-base-after-7077');
+        assert.equal(ok('gate', '76').stage, 'ready-to-merge');
+        ok('next');
+        assert.equal(prState(76), 'merged');
+        for (const n of [76, 77]) assert.equal(transitions(n).filter((t) => t === 'ready-to-merge > gate on behind').length, 1);
+      } finally {
+        reset(76, 77);
+      }
+    });
+
+    it('a mergeable job merges before a behind job is rebased, whatever the loop order', () => {
+      addIssue(10, 'in_progress');
+      setupJob(78, gatedFor(78), '2026-01-01T00:00:00.000Z');
+      setupJob(79, gatedFor(79), '2026-01-02T00:00:00.000Z');
+      mkdirSync(join(fixture(), 'behind'), { recursive: true });
+      writeFileSync(join(fixture(), 'behind', '78'), '');
+      try {
+        ok('next');
+        assert.equal(prState(79), 'merged');
+        assert.equal(prState(78), 'open');
+        assert.equal(stage(78), 'gate');
+        assert.equal(readFileSync(join(fixture(), 'heads', '78'), 'utf8').trim(), 'fixture-head-78-rebased-fixture-base-after-7079');
+        assert.equal(transitions(78).filter((t) => t === 'ready-to-merge > gate on behind').length, 1);
+      } finally {
+        reset(78, 79);
       }
     });
 
