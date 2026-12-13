@@ -16,6 +16,8 @@ export interface BoardIds {
   fieldId: string;
   /** werk status → option id */
   options: Record<Status, string>;
+  /** The option of `source.backlog`; resolved only when follow-up issues are filed (`review.should = "file"`). */
+  backlog?: string;
 }
 
 interface FieldList {
@@ -35,8 +37,8 @@ async function graphql<T>(query: string, vars: Record<string, string | number | 
   return r.data;
 }
 
-/** Resolves project, field and option ids; returns problems by name instead of throwing. */
-export async function resolveBoard(cfg: GitHubSourceConfig): Promise<{ ids?: BoardIds; problems: string[] }> {
+/** Resolves project, field and option ids; returns problems by name instead of throwing. With `needBacklog`, `source.backlog` must be an option too. */
+export async function resolveBoard(cfg: GitHubSourceConfig, needBacklog = false): Promise<{ ids?: BoardIds; problems: string[] }> {
   const problems: string[] = [];
   let projectId: string;
   try {
@@ -55,11 +57,17 @@ export async function resolveBoard(cfg: GitHubSourceConfig): Promise<{ ids?: Boa
     if (opt) options[s] = opt.id;
     else problems.push(`status ${s} maps to "${name}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
   }
+  let backlog: string | undefined;
+  if (needBacklog) {
+    const opt = cfg.backlog === undefined ? undefined : field.options.find((o) => o.name === cfg.backlog);
+    if (opt) backlog = opt.id;
+    else problems.push(`backlog maps to "${cfg.backlog ?? ''}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
+  }
   for (const input of ['ready', 'approved'] as const) {
     const shared = STATUSES.filter((s) => s !== input && cfg.status[s] === cfg.status[input]);
     if (shared.length) problems.push(`status ${input} needs its own option; "${cfg.status[input]}" is also used by ${shared.join(', ')}`);
   }
-  return problems.length ? { problems } : { ids: { owner: cfg.owner, number: cfg.number, projectId, fieldId: field.id, options }, problems };
+  return problems.length ? { problems } : { ids: { owner: cfg.owner, number: cfg.number, projectId, fieldId: field.id, options, ...(backlog ? { backlog } : {}) }, problems };
 }
 
 export function boardCachePath(root: string): string {
@@ -121,14 +129,15 @@ export class GitHubSource implements Source {
     return this.repo;
   }
 
-  private async board(): Promise<BoardIds> {
-    if (this.ids) return this.ids;
+  /** The board's ids; with `needBacklog`, a cache without the backlog option is resolved again. */
+  private async board(needBacklog = false): Promise<BoardIds> {
+    if (this.ids && (!needBacklog || this.ids.backlog)) return this.ids;
     const p = boardCachePath(this.root);
     if (existsSync(p)) {
       const cached = JSON.parse(readFileSync(p, 'utf8')) as BoardIds;
-      if (cached.owner === this.cfg.owner && cached.number === this.cfg.number) return (this.ids = cached);
+      if (cached.owner === this.cfg.owner && cached.number === this.cfg.number && (!needBacklog || cached.backlog)) return (this.ids = cached);
     }
-    const { ids, problems } = await resolveBoard(this.cfg);
+    const { ids, problems } = await resolveBoard(this.cfg, needBacklog);
     if (!ids) throw new Error(problems.join('\n'));
     writeBoardCache(this.root, ids);
     return (this.ids = ids);
@@ -210,6 +219,18 @@ export class GitHubSource implements Source {
       'project', 'item-edit', '--id', await this.itemId(n), '--project-id', ids.projectId,
       '--field-id', ids.fieldId, '--single-select-option-id', ids.options[status],
     ]);
+  }
+
+  async fileIssue(title: string, body: string): Promise<number> {
+    const ids = await this.board(true);
+    const { owner, name } = await this.repoName();
+    const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-'], { input: body })).trim();
+    const n = Number(/\/issues\/(\d+)\s*$/.exec(url)?.[1]);
+    if (!n) throw new Error(`gh issue create printed no issue URL: ${url}`);
+    const added = await runJson<{ id: string }>('gh', ['project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner, '--url', url, '--format', 'json']);
+    this.itemIds.set(n, added.id);
+    await gh(['project', 'item-edit', '--id', added.id, '--project-id', ids.projectId, '--field-id', ids.fieldId, '--single-select-option-id', ids.backlog!]);
+    return n;
   }
 
   async comment(n: number, body: string): Promise<void> {

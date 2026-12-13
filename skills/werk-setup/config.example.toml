@@ -24,6 +24,7 @@ kind = "github-project"
 owner = ""                           # user or organisation owning the board
 number = 0                           # the project number from its URL
 status_field = "Status"              # a single-select field
+# backlog = "Backlog"                 # status option that filed follow-up issues get; needs review.should = "file", and must differ from the ready and approved options
 # werk status → board option. ready and approved are read as input,
 # so each needs its own option; the others may share one.
 [source.status]
@@ -52,6 +53,11 @@ gate_attempts = 3                    # failed gates before needs-human
 review_rounds = 2                    # review rounds asking for changes before needs-human
 stop_on_repeated_must = false       # true: a must finding repeated after a build that did not address it → needs-human at once
 # awaiting_review = 5  # PRs waiting for a person to merge before werk claims no more issues; unset = no cap
+
+[review]
+should = "comment"                   # what happens to the should findings of approving blocking reviewers:
+                                     # comment: they stay a PR comment; fix: the job goes back to build once to fix them before ready-to-merge;
+                                     # file: werk opens one follow-up issue per finding on the board, in the source.backlog status
 
 [spec]
 approval = "none"                    # none | human: wait for the card in approved

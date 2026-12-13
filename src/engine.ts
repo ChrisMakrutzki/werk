@@ -119,7 +119,8 @@ function prBody(job: Job): string {
   return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
 }
 
-async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
+/** Runs one effect; `file-issue` returns the number of the issue it opened. */
+async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
   const n = job.issue;
   switch (e.type) {
     case 'comment':
@@ -145,6 +146,8 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<void> {
       return ctx.forge.markReady(job.pr!.number);
     case 'pr-comment':
       return ctx.forge.commentPr(job.pr!.number, e.body);
+    case 'file-issue':
+      return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
       return ctx.forge.merge(job.pr!.number);
     case 'remove-worktree':
@@ -162,7 +165,7 @@ export function stickyBody(config: Config, job: Job): string {
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
-function effectEntry(ctx: Ctx, job: Job, e: Effect): Extract<JournalEvent, { kind: 'effect' }> {
+function effectEntry(ctx: Ctx, job: Job, e: Effect, filed?: number): Extract<JournalEvent, { kind: 'effect' }> {
   switch (e.type) {
     case 'create-worktree':
       return { kind: 'effect', effect: e.type, path: job.worktree!, branch: job.branch! };
@@ -179,6 +182,8 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect): Extract<JournalEvent, { kin
       return { kind: 'effect', effect: e.type, pr: job.pr! };
     case 'pr-comment':
       return { kind: 'effect', effect: e.type, pr: job.pr!, reviewer: e.reviewer, verdict: e.verdict, findings: e.findings };
+    case 'file-issue':
+      return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(filed !== undefined ? { filed } : {}) };
     case 'comment':
       return { kind: 'effect', effect: e.type };
   }
@@ -187,8 +192,8 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect): Extract<JournalEvent, { kin
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   const { job: next, effects } = transition(job, event, ctx.config);
   for (const e of effects) {
-    await perform(ctx, next, e);
-    ctx.journal.append(next.issue, effectEntry(ctx, next, e));
+    const filed = await perform(ctx, next, e);
+    ctx.journal.append(next.issue, effectEntry(ctx, next, e, filed ?? undefined));
   }
   if (next.stage !== job.stage) {
     // A resume keeps a result written after the job entered needs-human.
@@ -249,7 +254,7 @@ export interface Action {
 
 const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   gate: 'your work failed the check',
-  review: 'reviewers asked for changes',
+  review: 'reviewers asked for changes, or for their should findings to be fixed',
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
   behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
@@ -371,6 +376,9 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
   if (f.kind === 'rebased') return '';
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
+  if (f.should) {
+    return `This is a return: the reviewers approved, and this project fixes their \`should\` findings before merging (\`review.should = "fix"\`). Fix each finding below; leave one only when fixing it would make the change wrong, and say why in the PR body.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
+  }
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
 }
 

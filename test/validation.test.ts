@@ -145,6 +145,39 @@ describe('config', () => {
   });
 });
 
+describe('review.should config', () => {
+  const status = { ready: 'Ready', in_progress: 'In progress', needs_info: 'Needs info', spec_review: 'Spec review', approved: 'Approved', needs_human: 'Needs human', ready_to_merge: 'Ready to merge', done: 'Done', rejected: 'Rejected' };
+  const project = (extra: Record<string, unknown> = {}) => ({ kind: 'github-project', owner: 'o', number: 1, status, ...extra });
+  const errorOf = (over: Record<string, unknown>) => {
+    try {
+      config(over);
+    } catch (e) {
+      return (e as Error).message;
+    }
+    assert.fail('expected a ConfigError');
+  };
+
+  it('defaults to comment and accepts the three values', () => {
+    assert.equal(config().review.should, 'comment');
+    for (const should of ['comment', 'fix', 'file']) assert.equal(config({ review: { should } }).review.should, should);
+  });
+  it('rejects any other value and an unknown key, naming the path', () => {
+    assert.match(errorOf({ review: { should: 'ignore' } }), /review\.should/);
+    assert.match(errorOf({ review: { shoud: 'fix' } }), /review/);
+  });
+  it('"file" with a github-project source needs source.backlog', () => {
+    assert.match(errorOf({ source: project(), review: { should: 'file' } }), /source\.backlog/);
+    assert.equal(config({ source: project({ backlog: 'Backlog' }), review: { should: 'file' } }).source.kind, 'github-project');
+    assert.equal(config({ source: project() }).review.should, 'comment');
+  });
+  it('source.backlog must differ from the ready and approved options', () => {
+    for (const same of ['Ready', 'Approved']) assert.match(errorOf({ source: project({ backlog: same }) }), /source\.backlog/);
+  });
+  it('a fixture source with "file" needs no backlog', () => {
+    assert.equal(config({ review: { should: 'file' } }).review.should, 'file');
+  });
+});
+
 describe('run config', () => {
   it('defaults pal_agent and rejects a bad type', () => {
     assert.equal(parseConfig({ ...BASE_CONFIG }).run.pal_agent, 'claude --permission-mode auto');

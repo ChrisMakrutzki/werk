@@ -31,8 +31,22 @@ function sameSpot(a: { line: number }, b: { line: number }): boolean {
 
 /** The findings of `reviewer` that match none werk already posted to the PR for this job: same file, line window and first summary line. */
 export function unposted(job: Job, reviewer: string, findings: ReviewFinding[]): ReviewFinding[] {
-  const posted = job.review.posted?.[reviewer] ?? [];
-  return findings.filter((f) => !posted.some((p) => p.file === f.file && sameSpot(f, p) && p.summary.split('\n')[0] === f.summary.split('\n')[0]));
+  return unmatched(job.review.posted?.[reviewer] ?? [], findings);
+}
+
+function unmatched(known: ReviewFinding[], findings: ReviewFinding[]): ReviewFinding[] {
+  return findings.filter((f) => !known.some((p) => p.file === f.file && sameSpot(f, p) && p.summary.split('\n')[0] === f.summary.split('\n')[0]));
+}
+
+const TITLE_MAX = 100;
+
+/** The follow-up issue for a `should` finding the change went ahead without (`review.should = "file"`). */
+export function followUp(job: Job, f: ReviewFinding & { reviewer: string }): { title: string; body: string } {
+  const first = f.summary.split('\n')[0]!;
+  const title = first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 1)}…` : first;
+  const where = f.file === '' ? '' : `\`${f.file}${f.line > 0 ? `:${f.line}` : ''}\`\n\n`;
+  const intro = `Follow-up to #${job.issue} (PR #${job.pr!.number}): the \`${f.reviewer}\` reviewer approved with this \`should\` finding, which the change went ahead without.`;
+  return { title, body: `${intro}\n\n${where}${f.summary}` };
 }
 
 /** The first finding of this round that repeats an unaddressed `must` of the previous round: same reviewer, same file, same line window. */
@@ -59,6 +73,8 @@ export type Effect =
   | { type: 'update-pr' }
   | { type: 'pr-ready' }
   | { type: 'pr-comment'; reviewer: string; verdict: 'approve' | 'changes'; findings: number; body: string }
+  /** A follow-up issue on the board for a `should` finding (`review.should = "file"`). */
+  | { type: 'file-issue'; reviewer: string; title: string; body: string }
   | { type: 'merge' }
   | { type: 'remove-worktree'; path: string; branch: string | undefined };
 
@@ -309,7 +325,25 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       const previous = job.review.unaddressed ?? [];
       delete job.review.unaddressed;
       if (blocking.every((name) => job.review.verdicts[name] === 'approve')) {
+        const should = job.review.findings ?? [];
+        if (config.review.should === 'fix' && should.length && !job.review.shouldReturned && job.counters.review_rounds + 1 < config.limits.review_rounds) {
+          // Approved, but this project fixes the should findings once before merging: back to build, PR stays draft.
+          job.review.shouldReturned = true;
+          job.counters.review_rounds += 1;
+          job.feedback = { kind: 'review', findings: should.map((f) => ({ ...f })), should: true };
+          job.review.answering = { findings: should.map((f) => ({ ...f })), ...(event.head ? { head: event.head } : {}) };
+          enterBuild(job, effects);
+          break;
+        }
         effects.push({ type: 'pr-ready' });
+        if (config.review.should === 'file') {
+          for (const f of should) {
+            if (!unmatched(job.review.filed?.[f.reviewer] ?? [], [f]).length) continue;
+            const { title, body } = followUp(job, f);
+            effects.push({ type: 'file-issue', reviewer: f.reviewer, title, body });
+            (job.review.filed ??= {})[f.reviewer] = [...(job.review.filed[f.reviewer] ?? []), f];
+          }
+        }
         job.stage = 'ready-to-merge';
         break;
       }
