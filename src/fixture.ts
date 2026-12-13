@@ -4,6 +4,7 @@
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
+//   ranges/<issue>.txt  old-side line ranges the build changed since the reviewed head, one `path:start-end` per line (none when missing); `head` is always `fixture-head`
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
 //   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
@@ -150,6 +151,21 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     const p = m ? join(this.dir, 'changed', `${m[1]}.txt`) : '';
     return p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
+  }
+  async head(_worktree: string): Promise<string> {
+    return 'fixture-head';
+  }
+  async changedRanges(worktree: string, _from: string): Promise<{ file: string; start: number; end: number }[]> {
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'ranges', `${m[1]}.txt`) : '';
+    if (!p || !existsSync(p)) return [];
+    return readFileSync(p, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => {
+        const r = /^(.*):(\d+)-(\d+)$/.exec(l.trim())!;
+        return { file: r[1]!, start: Number(r[2]), end: Number(r[3]) };
+      });
   }
   async changedLines(worktree: string): Promise<number> {
     const m = /#(\d+)$/.exec(worktree);

@@ -49,6 +49,10 @@ export interface Forge {
   changedFiles(worktree: string): Promise<string[]>;
   /** Lines changed on the branch, added plus deleted, as `git diff <default>...HEAD --numstat` counts them; binary files count 0. */
   changedLines(worktree: string): Promise<number>;
+  /** The commit `HEAD` of the worktree: `git rev-parse HEAD`. */
+  head(worktree: string): Promise<string>;
+  /** The old-side line ranges of the hunks of `git diff -U0 --no-renames <from> HEAD`, per file; an insertion after line a is [a, a]. Git failing throws. */
+  changedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]>;
   /** `git log <default>..HEAD --oneline`. */
   log(worktree: string): Promise<string>;
   /** The subset of `branches` sharing a commit with `<default>..HEAD` of the worktree; a branch without a local ref is left out. */

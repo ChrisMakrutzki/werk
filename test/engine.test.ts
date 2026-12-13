@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { advance, makeCtx, type Ctx } from '../src/engine.js';
+import { advance, findingAddressed, makeCtx, type Ctx } from '../src/engine.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
 
@@ -64,5 +64,29 @@ describe('advance into review', () => {
     const small = setup(over, [], 50);
     assert.deepEqual((await enterReview(small.ctx)).review.pending, ['code']);
     assert.deepEqual(small.calls, { get: 0, changedLines: 1 });
+  });
+});
+
+describe('findingAddressed', () => {
+  const ranges = [{ file: 'a.ts', start: 10, end: 12 }];
+  const f = (file: string, line: number) => ({ file, line });
+  it('is true inside a range and within 3 lines of it, false 4 lines beyond', () => {
+    assert.equal(findingAddressed(f('a.ts', 11), ranges), true);
+    assert.equal(findingAddressed(f('a.ts', 15), ranges), true);
+    assert.equal(findingAddressed(f('a.ts', 7), ranges), true);
+    assert.equal(findingAddressed(f('a.ts', 16), ranges), false);
+    assert.equal(findingAddressed(f('a.ts', 6), ranges), false);
+  });
+  it('is false when only another file changed', () => {
+    assert.equal(findingAddressed(f('b.ts', 11), ranges), false);
+    assert.equal(findingAddressed(f('b.ts', 0), ranges), false);
+    assert.equal(findingAddressed(f('a.ts', 11), []), false);
+  });
+  it('is true for line 0 when the file changed at all', () => {
+    assert.equal(findingAddressed(f('a.ts', 0), [{ file: 'a.ts', start: 900, end: 900 }]), true);
+  });
+  it('is unknown without a file or without ranges', () => {
+    assert.equal(findingAddressed(f('', 0), ranges), undefined);
+    assert.equal(findingAddressed(f('a.ts', 11), null), undefined);
   });
 });

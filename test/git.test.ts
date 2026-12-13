@@ -130,3 +130,35 @@ describe('GitHubForge fetchBase', () => {
     assert.equal(git(wt, 'status', '--porcelain'), '');
   });
 });
+
+describe('GitHubForge changedRanges and head', () => {
+  it('returns the old-side hunk ranges, an insertion as [a, a], a deleted file whole, skipping added files', async () => {
+    const wt = scenario('ranges', () => {});
+    const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
+    commit(wt, 'a.txt', nums(30), 'a');
+    commit(wt, 'gone.txt', nums(5), 'gone');
+    commit(wt, 'old.txt', nums(4), 'old');
+    const before = git(wt, 'rev-parse', 'HEAD');
+    assert.equal(await forge.head(wt), before);
+    writeFileSync(join(wt, 'a.txt'), nums(30).replace('\n5\n', '\nfive\n').replace('\n6\n', '\n6\nnew\n').replace('\n20\n21\n', '\n'));
+    git(wt, 'rm', '-q', 'gone.txt');
+    git(wt, 'mv', 'old.txt', 'moved.txt');
+    commit(wt, 'added.txt', 'x\n', 'added');
+    git(wt, 'add', '-A');
+    git(wt, 'commit', '-q', '-m', 'change');
+    const ranges = await forge.changedRanges(wt, before);
+    assert.deepEqual(ranges.filter((r) => r.file === 'a.txt'), [
+      { file: 'a.txt', start: 5, end: 5 },
+      { file: 'a.txt', start: 6, end: 6 },
+      { file: 'a.txt', start: 20, end: 21 },
+    ]);
+    assert.deepEqual(ranges.filter((r) => r.file === 'gone.txt'), [{ file: 'gone.txt', start: 1, end: 5 }]);
+    assert.deepEqual(ranges.filter((r) => r.file === 'old.txt'), [{ file: 'old.txt', start: 1, end: 4 }], 'a rename counts as a delete of the old path');
+    assert.ok(!ranges.some((r) => r.file === 'added.txt' || r.file === 'moved.txt'));
+  });
+
+  it('throws when git fails', async () => {
+    const wt = scenario('ranges-bad', () => {});
+    await assert.rejects(forge.changedRanges(wt, 'deadbeefdeadbeef'));
+  });
+});

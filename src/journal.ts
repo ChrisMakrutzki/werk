@@ -18,6 +18,7 @@ export type JournalEvent =
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
+  | { kind: 'finding'; reviewer: string; severity: 'must' | 'should'; file: string; line: number; summary: string; to: 'builder' | 'pr'; addressed?: boolean }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string }
@@ -97,6 +98,11 @@ export function describe(e: JournalEntry): string {
     case 'checks':
       what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;
       break;
+    case 'finding': {
+      const outcome = e.to === 'pr' ? 'on the PR' : e.addressed === undefined ? 'not judged' : e.addressed ? 'addressed' : 'not addressed';
+      what = `finding [${e.severity}] ${e.file ? `${e.file}:${e.line} ` : ''}(${e.reviewer}): ${e.summary} → ${outcome}`;
+      break;
+    }
     case 'needs-you':
       what = `${who(e.stage, e.reviewer)} needs you in pal (${e.session})`;
       break;
