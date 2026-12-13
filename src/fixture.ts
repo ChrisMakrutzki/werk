@@ -13,6 +13,8 @@
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
 //   range-diff-changed/<issue>  marker: the patch differs after the rebase
 //   base-checkouts/<issue>/  the base checkout of the reproduction check, made with the overlaid files created in it (content is irrelevant) and deleted on removal
+//   reverts.json  commits on the base whose subject starts with Revert: [{sha, message}]; none when missing
+//   issues and prs may carry `created` (ISO time): `mentions(since)` returns those created at or after `since`; one without is never returned
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
@@ -25,6 +27,7 @@ import type { Issue, Status } from './types.js';
 interface IssueFile extends Omit<Issue, 'number' | 'open'> {
   open?: boolean;
   sticky?: string;
+  created?: string;
 }
 
 function readJson<T>(path: string): T {
@@ -83,6 +86,18 @@ export class FixtureSource implements Source {
   async upsertSticky(n: number, body: string): Promise<void> {
     this.update(n, (i) => (i.sticky = body));
   }
+  async mentions(since: string): Promise<{ number: number; created: string; body: string }[]> {
+    const found: { number: number; created: string; body: string }[] = [];
+    for (const sub of ['issues', 'prs']) {
+      const dir = join(this.dir, sub);
+      if (!existsSync(dir)) continue;
+      for (const f of readdirSync(dir).filter((f) => f.endsWith('.json'))) {
+        const x = readJson<{ created?: string; body?: string }>(join(dir, f));
+        if (x.created !== undefined && Date.parse(x.created) >= Date.parse(since)) found.push({ number: Number(f.slice(0, -5)), created: x.created, body: x.body ?? '' });
+      }
+    }
+    return found.sort((a, b) => a.number - b.number);
+  }
 }
 
 export class FixtureWorktrees implements Worktrees {
@@ -112,6 +127,7 @@ interface PrFile {
   conflicting?: boolean;
   checks?: 'passing' | 'pending' | 'failing';
   comments?: string[];
+  created?: string;
 }
 
 export class FixtureForge implements Forge {
@@ -270,6 +286,11 @@ export class FixtureForge implements Forge {
   }
   async log(): Promise<string> {
     return '';
+  }
+  async reverts(): Promise<{ sha: string; message: string }[]> {
+    await this.fetchBase();
+    const p = join(this.dir, 'reverts.json');
+    return existsSync(p) ? readJson<{ sha: string; message: string }[]>(p) : [];
   }
   async diffBase(): Promise<string> {
     return 'main';

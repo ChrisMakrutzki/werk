@@ -217,6 +217,19 @@ export class GitHubSource implements Source {
     await gh(['issue', 'comment', String(n), '--repo', `${owner}/${name}`, '--body-file', '-'], { input: body });
   }
 
+  async mentions(since: string): Promise<{ number: number; created: string; body: string }[]> {
+    const { owner, name } = await this.repoName();
+    const date = since.slice(0, 10);
+    const found = new Map<number, { number: number; created: string; body: string }>();
+    for (const kind of ['issue', 'pr']) {
+      const items = JSON.parse(
+        await gh([kind, 'list', '--repo', `${owner}/${name}`, '--state', 'all', '--search', `created:>=${date}`, '--json', 'number,body,createdAt', '--limit', '1000']),
+      ) as { number: number; body: string; createdAt: string }[];
+      for (const i of items) if (Date.parse(i.createdAt) >= Date.parse(since)) found.set(i.number, { number: i.number, created: i.createdAt, body: i.body ?? '' });
+    }
+    return [...found.values()].sort((a, b) => a.number - b.number);
+  }
+
   async upsertSticky(n: number, body: string): Promise<void> {
     const { owner, name } = await this.repoName();
     const ids = (await gh(['api', '--paginate', `repos/${owner}/${name}/issues/${n}/comments`, '--jq', `.[] | select(.body | startswith(${JSON.stringify(STICKY_MARKER)})) | .id`]))

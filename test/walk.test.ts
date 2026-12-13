@@ -446,6 +446,28 @@ describe('walk from ready to done', () => {
     assert.deepEqual(s.tokens.stages.map((t: any) => [t.key, t.runs, t.tokens]), [['build', 1, 6000], ['review', 1, 1234]]);
   });
 
+  it('log --stats marks the merged job by a later follow-up issue or a revert, and not otherwise', () => {
+    const outcomes = () => ok('log', '--stats').outcomes;
+    const clean = outcomes();
+    assert.deepEqual(clean.fixed, []);
+    assert.deepEqual(clean.by_review_rounds, [{ count: 3, merged: 1, fixed_later: 0 }]);
+    // Created before the merge or without `created`: no.
+    write(join(fixture(), 'issues', '8.json'), { title: 'Early', body: 'Follow-up to #7', author: 'a', labels: [], comments: [], status: 'backlog', created: '2000-01-01T00:00:00Z' });
+    write(join(fixture(), 'issues', '9.json'), { title: 'Undated', body: 'Follow-up to #7', author: 'a', labels: [], comments: [], status: 'backlog' });
+    assert.deepEqual(outcomes().fixed, []);
+    write(join(fixture(), 'issues', '10.json'), { title: 'Later', body: 'Follow-up to #7', author: 'a', labels: [], comments: [], status: 'backlog', created: new Date(Date.now() + 60e3).toISOString() });
+    const later = outcomes();
+    assert.deepEqual(later.fixed, [{ issue: 7, pr: 1000, by: { kind: 'follow-up', number: 10 } }]);
+    assert.deepEqual(later.by_review_rounds, [{ count: 3, merged: 1, fixed_later: 1 }]);
+    rmSync(join(fixture(), 'issues', '10.json'));
+    rmSync(join(fixture(), 'issues', '8.json'));
+    rmSync(join(fixture(), 'issues', '9.json'));
+    write(join(fixture(), 'reverts.json'), [{ sha: 'deadbeef', message: 'Revert "Dark mode (#1000)"' }]);
+    assert.deepEqual(outcomes().fixed, [{ issue: 7, pr: 1000, by: { kind: 'revert', sha: 'deadbeef' } }]);
+    rmSync(join(fixture(), 'reverts.json'));
+    assert.deepEqual(outcomes().fixed, []);
+  });
+
   it('log filters by issue and time; status says since when', () => {
     assert.deepEqual(ok('log', '7', '--since', '1h').length, ok('log', '7').length);
     assert.deepEqual(ok('log', '--since', '0s').length, 0);
