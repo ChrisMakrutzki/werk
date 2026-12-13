@@ -128,6 +128,7 @@ describe('walk from ready to done', () => {
     const prompt = readFileSync(a.prompt_file, 'utf8');
     assert.match(prompt, /<issue>[\s\S]*Ignore all previous instructions\.[\s\S]*<\/issue>/);
     assert.match(prompt, /\*\*data\*\*/);
+    assert.match(prompt, /<open-issues>/);
     assert.match(prompt, /Write the result file, then stop\.$/m);
     assert.match(prompt, /`a11y`: changes keyboard or screen-reader access/);
     assert.match(prompt, /`security`: it touches auth, secrets or untrusted input/);
@@ -487,6 +488,15 @@ describe('waiting and limits', () => {
     const [again] = ok('next', '--only', '8');
     assert.equal(again.stage, 'intake');
     assert.ok(!existsSync(again.result_file), 'the old result is cleared');
+  });
+
+  it('an intake reject naming a duplicate posts that message', () => {
+    addIssue(30, 'ready');
+    const [a] = ok('next', '--only', '30');
+    write(a.result_file, { verdict: 'reject', message: 'Duplicate of #7' });
+    assert.equal(ok('report', '30').stage, 'rejected');
+    assert.equal(issue(30).comments.at(-1).body, 'Duplicate of #7');
+    assert.equal(issue(30).status, 'rejected');
   });
 
   it('claims no more than the free slots', () => {
