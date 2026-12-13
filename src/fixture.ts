@@ -7,6 +7,7 @@
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   ranges/<issue>.txt  old-side line ranges the build changed since the reviewed head, one `path:start-end` per line (none when missing); `head` is always `fixture-head`
 //   added-ranges/<issue>.txt  new-side line ranges of the lines the branch added since the base, same `path:start-end` format as ranges/ (none when missing)
+//   diff-ranges/<issue>.txt  new-side line ranges of the branch's diff against the base, one `path:start-end` per line; `diffRanges` throws when missing, so no split of findings happens
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
 //   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it; a merge writes it for every other open branch
 //   base  the base tip (default fixture-base); a merge advances it
@@ -235,6 +236,18 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     const p = m ? join(this.dir, dir, `${m[1]}.txt`) : '';
     if (!p || !existsSync(p)) return [];
+    return readFileSync(p, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => {
+        const r = /^(.*):(\d+)-(\d+)$/.exec(l.trim())!;
+        return { file: r[1]!, start: Number(r[2]), end: Number(r[3]) };
+      });
+  }
+  async diffRanges(worktree: string): Promise<{ file: string; start: number; end: number }[]> {
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'diff-ranges', `${m[1]}.txt`) : '';
+    if (!p || !existsSync(p)) throw new Error(`fixture has no diff-ranges for ${worktree}`);
     return readFileSync(p, 'utf8')
       .split('\n')
       .filter(Boolean)

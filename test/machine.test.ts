@@ -284,6 +284,42 @@ const rows: Row[] = [
     },
   },
   {
+    name: 'blocking approve with outside findings → ready-to-merge, outside comment, not kept for status',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code'] } }),
+    event: { type: 'review', results: { code: approve }, outside: { code: [{ file: 'z.ts', line: 40, severity: 'must', summary: 'far away' }] } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j, e) => {
+      assert.deepEqual(e[0], {
+        type: 'pr-comment',
+        reviewer: 'code',
+        verdict: 'approve',
+        findings: 1,
+        body: '**werk** · review `code`: outside the diff (does not block)\n\n- [must] z.ts:40: far away',
+      });
+      assert.equal(j.review.findings, undefined);
+      assert.equal(j.feedback, undefined);
+    },
+  },
+  {
+    name: 'blocking changes with outside findings → build without them, outside comment after the approve comment',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: {
+      type: 'review',
+      results: { code: changes, ux: { verdict: 'approve', findings: [{ file: 'a.ts', line: 3, severity: 'should', summary: 'rename' }] } },
+      outside: { ux: [{ file: 'z.ts', line: 40, severity: 'must', summary: 'far away' }] },
+    },
+    to: 'build',
+    effects: ['pr-comment', 'pr-comment'],
+    check: (j, e) => {
+      assert.match((e[0] as { body: string }).body, /review `ux`: approve/);
+      assert.match((e[1] as { body: string }).body, /review `ux`: outside the diff \(does not block\)\n\n- \[must\] z\.ts:40: far away$/);
+      assert.ok(!(j.feedback as { findings: { file: string }[] }).findings.some((f) => f.file === 'z.ts'));
+      assert.ok(!j.review.answering!.findings.some((f) => f.file === 'z.ts'));
+      assert.ok(!j.review.findings?.some((f) => f.file === 'z.ts'));
+    },
+  },
+  {
     name: 'blocking approve with a finding → ready-to-merge, comment before pr-ready',
     from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } }),
     event: { type: 'review', results: { code: { verdict: 'approve', findings: [{ file: 'a.ts', line: 3, severity: 'should', summary: 'rename' }] }, ux: approve } },

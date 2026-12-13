@@ -117,21 +117,26 @@ export class GitHubForge implements Forge {
   }
 
   async changedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]> {
-    return this.diffRanges(worktree, from, 'old');
+    return this.hunkRanges(await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD'), 'old');
   }
 
   async addedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]> {
-    return this.diffRanges(worktree, from, 'new');
+    return this.hunkRanges(await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD'), 'new');
   }
 
-  /** The hunk ranges of `git diff -U0 --no-renames <from> HEAD` on one side; an empty new-side hunk yields nothing. */
-  private async diffRanges(worktree: string, from: string, side: 'old' | 'new'): Promise<{ file: string; start: number; end: number }[]> {
-    const out = await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD');
+  async diffRanges(worktree: string): Promise<{ file: string; start: number; end: number }[]> {
+    return this.hunkRanges(await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', `${await this.base()}...HEAD`), 'hunks');
+  }
+
+  /** The hunk ranges of a `git diff -U0 --no-renames` output: `old` side, `new` side without empty hunks, or `hunks`: the new side with a pure deletion as [c, c] and a deleted file as [0, 0]. */
+  private hunkRanges(out: string, side: 'old' | 'new' | 'hunks'): { file: string; start: number; end: number }[] {
     const ranges: { file: string; start: number; end: number }[] = [];
     let file: string | null = null;
+    let oldFile: string | null = null;
     // Only the `--- ` (old) or `+++ ` (new) line of a file's header names its path; inside a hunk a changed `-- ...` or `++ ...` line prints the same way.
     let inHeader = false;
     const mark = side === 'old' ? '--- ' : '+++ ';
+    const minus = /^--- a\//;
     const none = side === 'old' ? '--- /dev/null' : '+++ /dev/null';
     const prefix = side === 'old' ? /^--- a\// : /^\+\+\+ b\//;
     const header = side === 'old' ? /^@@ -(\d+)(?:,(\d+))? / : /^@@ -\S+ \+(\d+)(?:,(\d+))? /;
@@ -139,9 +144,15 @@ export class GitHubForge implements Forge {
       if (line.startsWith('diff --git ')) {
         inHeader = true;
         file = null;
+        oldFile = null;
+        continue;
+      }
+      if (side === 'hunks' && inHeader && line.startsWith('--- ')) {
+        oldFile = line === '--- /dev/null' ? null : line.replace(minus, '').replace(/\t.*$/, '');
         continue;
       }
       if (inHeader && line.startsWith(mark)) {
+        if (side === 'hunks' && line === none && oldFile !== null) ranges.push({ file: oldFile, start: 0, end: 0 });
         file = line === none ? null : line.replace(prefix, '').replace(/\t.*$/, '');
         continue;
       }
@@ -151,7 +162,9 @@ export class GitHubForge implements Forge {
       if (file === null) continue;
       const start = Number(m[1]);
       const len = m[2] === undefined ? 1 : Number(m[2]);
-      if (side === 'new') {
+      if (side === 'hunks') {
+        ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });
+      } else if (side === 'new') {
         if (len > 0) ranges.push({ file, start, end: start + len - 1 });
       } else {
         ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });

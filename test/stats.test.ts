@@ -113,8 +113,8 @@ describe('log --stats', () => {
   });
 
   describe('review findings', () => {
-    const f = (min: number, issue: number, reviewer: string, severity: 'must' | 'should', to: 'builder' | 'pr', addressed?: boolean) =>
-      e(min, issue, { kind: 'finding', reviewer, severity, file: 'a.ts', line: 1, summary: 's', to, ...(addressed === undefined ? {} : { addressed }) });
+    const f = (min: number, issue: number, reviewer: string, severity: 'must' | 'should', to: 'builder' | 'pr', addressed?: boolean, outside?: true) =>
+      e(min, issue, { kind: 'finding', reviewer, severity, file: 'a.ts', line: 1, summary: 's', to, ...(addressed === undefined ? {} : { addressed }), ...(outside ? { outside_diff: true as const } : {}) });
     const t = stats([
       f(1, 1, 'ux', 'must', 'builder', true),
       f(2, 1, 'code', 'should', 'builder', false),
@@ -123,24 +123,26 @@ describe('log --stats', () => {
       f(5, 2, 'code', 'must', 'pr'),
       f(6, 2, 'code', 'must', 'builder'),
       f(7, 2, 'lint', 'should', 'pr'),
+      f(8, 2, 'code', 'must', 'pr', undefined, true),
+      f(9, 2, 'code', 'should', 'pr', undefined, true),
     ]);
 
     it('counts per reviewer and severity, sorted by reviewer then must before should', () => {
       assert.deepEqual(t.findings, [
-        { reviewer: 'code', severity: 'must', findings: 4, addressed: 1, not_addressed: 1, unknown: 2 },
-        { reviewer: 'code', severity: 'should', findings: 1, addressed: 0, not_addressed: 1, unknown: 0 },
-        { reviewer: 'lint', severity: 'should', findings: 1, addressed: 0, not_addressed: 0, unknown: 1 },
-        { reviewer: 'ux', severity: 'must', findings: 1, addressed: 1, not_addressed: 0, unknown: 0 },
+        { reviewer: 'code', severity: 'must', findings: 5, addressed: 1, not_addressed: 1, unknown: 3, outside_diff: 1 },
+        { reviewer: 'code', severity: 'should', findings: 2, addressed: 0, not_addressed: 1, unknown: 1, outside_diff: 1 },
+        { reviewer: 'lint', severity: 'should', findings: 1, addressed: 0, not_addressed: 0, unknown: 1, outside_diff: 0 },
+        { reviewer: 'ux', severity: 'must', findings: 1, addressed: 1, not_addressed: 0, unknown: 0, outside_diff: 0 },
       ]);
     });
 
     it('prints the table with right-aligned numbers and an empty share when nothing was judged', () => {
       const text = describeStats(t);
       assert.match(text, /^Review findings \(addressed: the next build changed the finding's lines\)$/m);
-      assert.match(text, /^ {2}reviewer +severity +findings +addressed +not addressed +unknown +share$/m);
-      assert.match(text, /^ {2}code +must +4 +1 +1 +2 +50%$/m);
-      assert.match(text, /^ {2}code +should +1 +0 +1 +0 +0%$/m);
-      assert.match(text, /^ {2}lint +should +1 +0 +0 +1$/m);
+      assert.match(text, /^ {2}reviewer +severity +findings +addressed +not addressed +unknown +outside diff +share$/m);
+      assert.match(text, /^ {2}code +must +5 +1 +1 +3 +1 +50%$/m);
+      assert.match(text, /^ {2}code +should +2 +0 +1 +1 +1 +0%$/m);
+      assert.match(text, /^ {2}lint +should +1 +0 +0 +1 +0$/m);
       assert.ok(text.indexOf('Review findings') > text.indexOf('Tokens per stage') && text.indexOf('Review findings') < text.indexOf('Merges per day'));
     });
 

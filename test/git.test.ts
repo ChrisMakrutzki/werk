@@ -238,6 +238,58 @@ describe('GitHubForge addedRanges', () => {
   });
 });
 
+describe('GitHubForge diffRanges', () => {
+  const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
+
+  it('returns the new-side hunk ranges against the merge-base: a modified hunk, a pure deletion as [c, c], an added file whole, a deleted file as [0, 0]', async () => {
+    const wt = scenario('diff-ranges', (o) => commit(o, 'late.txt', 'x\n', 'base moved'));
+    commit(wt, 'a.txt', nums(30), 'a');
+    commit(wt, 'gone.txt', nums(5), 'gone');
+    writeFileSync(join(wt, 'a.txt'), nums(30).replace('\n5\n', '\nfive\nfive b\n').replace('\n20\n21\n', '\n'));
+    git(wt, 'rm', '-q', 'gone.txt');
+    commit(wt, 'added.txt', nums(3), 'added');
+    git(wt, 'add', '-A');
+    git(wt, 'commit', '-q', '-m', 'change');
+    const ranges = await forge.diffRanges(wt);
+    assert.deepEqual(ranges.filter((r) => r.file === 'a.txt'), [
+      { file: 'a.txt', start: 1, end: 29 },
+    ], 'a.txt is new on the branch, so whole');
+    assert.deepEqual(ranges.filter((r) => r.file === 'added.txt'), [{ file: 'added.txt', start: 1, end: 3 }]);
+    assert.ok(!ranges.some((r) => r.file === 'late.txt'), 'a commit on the base after branching does not appear');
+    assert.deepEqual(ranges.filter((r) => r.file === 'feature.txt'), [{ file: 'feature.txt', start: 10, end: 10 }]);
+  });
+
+  it('gives a modified hunk its + range and a pure deletion [c, c]', async () => {
+    const wt = scenario('diff-ranges-mod', () => {});
+    git(wt, 'checkout', '-q', 'main');
+    git(wt, 'checkout', '-q', '-b', 'two');
+    commit(wt, 'm.txt', nums(30), 'm');
+    git(wt, 'push', '-q', 'origin', 'two');
+    git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    writeFileSync(join(wt, 'm.txt'), nums(30).replace('\n5\n', '\nfive\nfive b\n').replace('\n20\n21\n', '\n'));
+    git(wt, 'commit', '-q', '-am', 'edit');
+    assert.deepEqual(await forge.diffRanges(wt), [
+      { file: 'm.txt', start: 5, end: 6 },
+      { file: 'm.txt', start: 20, end: 20 },
+    ]);
+  });
+
+  it('reads a path only from the file header, not from an added line that starts with "++ "', async () => {
+    const wt = scenario('diff-ranges-plus', () => {});
+    git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    const lines = Array.from({ length: 10 }, (_, i) => `l${i + 1}`);
+    commit(wt, 'q.txt', lines.join('\n') + '\n', 'q');
+    git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    lines[3] = '++ b/other.txt';
+    commit(wt, 'q.txt', lines.join('\n') + '\n', 'change');
+    assert.deepEqual(await forge.diffRanges(wt), [{ file: 'q.txt', start: 4, end: 4 }]);
+  });
+
+  it('throws when git fails', async () => {
+    await assert.rejects(forge.diffRanges(join(dir, 'no-such-worktree')));
+  });
+});
+
 describe('GitHubForge base checkout', () => {
   it('lists the changes with status, without renames', async () => {
     const wt = scenario('status', () => {});
