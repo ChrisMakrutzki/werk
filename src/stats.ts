@@ -52,7 +52,25 @@ export interface Stats {
   tokens: { stages: TokenStat[]; models: TokenStat[] };
   /** Review findings per reviewer and severity, by what became of them. */
   findings: FindingStat[];
+  /** Merged jobs by rounds and gate runs, and which needed a later fix; absent when no lookup was made. */
+  outcomes?: Outcomes | { error: string };
 }
+
+export interface OutcomeRow {
+  count: number;
+  merged: number;
+  fixed_later: number;
+}
+
+export interface Outcomes {
+  by_review_rounds: OutcomeRow[];
+  by_gate_runs: OutcomeRow[];
+  /** Merged jobs that needed a later fix, with why. */
+  fixed: { issue: number; pr: number | null; by: { kind: 'revert'; sha: string } | { kind: 'follow-up'; number: number } }[];
+}
+
+/** What looking for later fixes found: commits on the base and issues or PRs created since the first merge. */
+export type LaterFixes = { reverts: { sha: string; message: string }[]; mentions: { number: number; created: string; body: string }[] } | { error: string };
 
 export interface FindingStat {
   reviewer: string;
@@ -70,7 +88,49 @@ function day(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-export function stats(entries: JournalEntry[]): Stats {
+function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): Outcomes | { error: string } {
+  if ('error' in fixes) return fixes;
+  const done = new Map<number, string>();
+  const prs = new Map<number, number>();
+  for (const e of entries) {
+    if (e.kind === 'dropped') done.delete(e.issue);
+    else if (e.kind === 'transition' && e.to === 'done') done.set(e.issue, e.at);
+    else if (e.kind === 'effect' && e.pr) prs.set(e.issue, e.pr.number);
+  }
+  const byRounds = new Map<number, OutcomeRow>();
+  const byGates = new Map<number, OutcomeRow>();
+  const fixed: Outcomes['fixed'] = [];
+  const count = (m: Map<number, OutcomeRow>, n: number, later: boolean) => {
+    const r = m.get(n) ?? { count: n, merged: 0, fixed_later: 0 };
+    r.merged++;
+    if (later) r.fixed_later++;
+    m.set(n, r);
+  };
+  for (const j of jobs) {
+    const at = done.get(j.issue);
+    if (at === undefined) continue;
+    const pr = prs.get(j.issue) ?? null;
+    let by: Outcomes['fixed'][number]['by'] | undefined;
+    if (pr !== null) {
+      const re = new RegExp(`#${pr}(?!\\d)`);
+      const c = fixes.reverts.find((r) => r.message.startsWith('Revert') && re.test(r.message));
+      if (c) by = { kind: 'revert', sha: c.sha };
+    }
+    if (!by) {
+      const refs = [j.issue, ...(pr === null ? [] : [pr])].map((n) => `#${n}(?!\\d)`).join('|');
+      const re = new RegExp(`(?:follow[- ]up to|fixes) (?:${refs})`, 'i');
+      const m = fixes.mentions.find((x) => x.number !== pr && Date.parse(x.created) > Date.parse(at) && re.test(x.body));
+      if (m) by = { kind: 'follow-up', number: m.number };
+    }
+    if (by) fixed.push({ issue: j.issue, pr, by });
+    count(byRounds, j.review_rounds, !!by);
+    count(byGates, j.gate_runs, !!by);
+  }
+  const rows = (m: Map<number, OutcomeRow>) => [...m.values()].sort((a, b) => a.count - b.count);
+  return { by_review_rounds: rows(byRounds), by_gate_runs: rows(byGates), fixed };
+}
+
+export function stats(entries: JournalEntry[], fixes?: LaterFixes): Stats {
   const jobs = new Map<number, JobStat & { entered: string | null; claimed: string | null }>();
   const job = (issue: number) => {
     let j = jobs.get(issue);
@@ -158,6 +218,7 @@ export function stats(entries: JournalEntry[]): Stats {
   }
 
   const order = Object.keys(STAGE_KIND) as Stage[];
+  const jobStats = [...jobs.values()].sort((a, b) => a.issue - b.issue).map(({ entered: _e, claimed: _c, ...j }) => j);
   return {
     stages: order
       .filter((s) => stays.has(s))
@@ -166,13 +227,14 @@ export function stats(entries: JournalEntry[]): Stats {
         const total = ms.reduce((a, b) => a + b, 0);
         return { stage, stays: ms.length, total_ms: total, mean_ms: Math.round(total / ms.length), max_ms: Math.max(...ms) };
       }),
-    jobs: [...jobs.values()].sort((a, b) => a.issue - b.issue).map(({ entered: _e, claimed: _c, ...j }) => j),
+    jobs: jobStats,
     merges: [...merges].sort(([a], [b]) => a.localeCompare(b)).map(([d, m]) => ({ day: d, ...m })),
     tokens: {
       stages: order.filter((st) => byStage.has(st)).map((st) => byStage.get(st)!),
       models: [...byModel.values()].sort((a, b) => b.tokens - a.tokens),
     },
     findings: [...byFinding.values()].sort((a, b) => a.reviewer.localeCompare(b.reviewer) || (a.severity === b.severity ? 0 : a.severity === 'must' ? -1 : 1)),
+    ...(fixes ? { outcomes: outcomes(entries, jobStats, fixes) } : {}),
   };
 }
 
@@ -242,6 +304,26 @@ export function describeStats(s: Stats): string {
         ).map((l) => `  ${l}`)
       : ['  none yet']),
   );
+  if (s.outcomes) {
+    const o = s.outcomes;
+    const rule = 'fixed later: reverted, or a later issue or PR says Fixes/Follow-up to';
+    const section = (title: string, countHead: string, rows: OutcomeRow[] | undefined) => {
+      out.push('', `Merged jobs by ${title} (${rule})`);
+      if (!rows) out.push(`  could not look for later fixes: ${(o as { error: string }).error}`);
+      else if (!rows.length) out.push('  none yet');
+      else
+        out.push(
+          ...table(
+            [countHead, 'merged', 'fixed later', 'clean', 'clean share'],
+            rows.map((r) => [String(r.count), String(r.merged), String(r.fixed_later), String(r.merged - r.fixed_later), `${Math.round((100 * (r.merged - r.fixed_later)) / r.merged)}%`]),
+            [0, 1, 2, 3, 4],
+          ).map((l) => `  ${l}`),
+        );
+    };
+    const ok = 'error' in o ? undefined : o;
+    section('review rounds', 'review rounds', ok?.by_review_rounds);
+    section('gate runs', 'gate runs', ok?.by_gate_runs);
+  }
   out.push('', 'Merges per day');
   out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));
   return out.join('\n');
