@@ -761,6 +761,158 @@ rows.push(
   },
 );
 
+const withShould = (should: 'comment' | 'fix' | 'file', limit = 2) => config({ review: { should }, limits: { gate_attempts: 3, review_rounds: limit, stop_on_repeated_must: false } });
+const fixCfg = withShould('fix');
+const fileCfg = withShould('file');
+const approveWith = (...findings: (typeof shouldFinding)[]): ReviewResult => ({ verdict: 'approve', findings });
+const codeApproves = (...findings: (typeof shouldFinding)[]): Event => ({ type: 'review', results: { code: approveWith(...findings) } });
+const keptUx = { reviewer: 'ux', ...shouldFinding };
+const longLine = 'x'.repeat(150);
+const followUpBody = (loc: string, summary: string) => `Follow-up to #7 (PR #1): the \`code\` reviewer approved with this \`should\` finding, which the change went ahead without.\n\n${loc}${summary}`;
+
+rows.push(
+  {
+    name: 'review.should comment: blocking approve with a should finding → ready-to-merge, pr-comment then pr-ready',
+    config: withShould('comment'),
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves(shouldFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j) => assert.equal(j.review.shouldReturned, undefined),
+  },
+  {
+    name: 'review.should fix: approve with a should finding → build once, draft PR, should feedback',
+    config: fixCfg,
+    from: inReview({ pending: ['code'] }),
+    event: { ...codeApproves(shouldFinding), head: 'h1' } as Event,
+    to: 'build',
+    effects: ['pr-comment'],
+    check: (j) => {
+      assert.equal(j.counters.review_rounds, 1);
+      assert.deepEqual(j.feedback, { kind: 'review', should: true, findings: [keptCode] });
+      assert.deepEqual(j.review.answering, { findings: [keptCode], head: 'h1' });
+      assert.equal(j.review.shouldReturned, true);
+      assert.deepEqual(j.review.verdicts, { code: 'approve' });
+      assert.deepEqual(j.review.posted, { code: [shouldFinding] });
+    },
+  },
+  {
+    name: 'review.should fix: approve with no findings → ready-to-merge',
+    config: fixCfg,
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves(),
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+  },
+  {
+    name: 'review.should fix: approve with should findings after a should return → ready-to-merge',
+    config: fixCfg,
+    from: inReview({ pending: ['code'], shouldReturned: true }),
+    event: codeApproves(shouldFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+  },
+  {
+    name: 'review.should fix: approve with should findings when the return would reach the rounds limit → ready-to-merge, not needs-human',
+    config: fixCfg,
+    from: { ...inReview({ pending: ['code'] }), counters: { gate_attempts: 0, review_rounds: 1 } },
+    event: codeApproves(shouldFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+  },
+  {
+    name: 'review.should fix: approve with should findings at limit 1 → ready-to-merge',
+    config: withShould('fix', 1),
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves(shouldFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+  },
+  {
+    name: "review.should fix: another approver's kept finding with this round's rerun approving clean → build with that finding",
+    config: fixCfg,
+    from: inReview({ pending: ['code'], findings: [keptUx], verdicts: { code: 'changes', ux: 'approve' } }),
+    event: { type: 'review', results: { code: approve } },
+    to: 'build',
+    effects: [],
+    check: (j) => assert.deepEqual(j.feedback, { kind: 'review', should: true, findings: [keptUx] }),
+  },
+  {
+    name: 'review.should fix: a blocking changes → build with all findings, no should flag',
+    config: fixCfg,
+    from: inReview(),
+    event: { type: 'review', results: { code: changes, ux: approveWith(newFinding) } },
+    to: 'build',
+    effects: ['pr-comment'],
+    check: (j) => {
+      assert.equal(j.review.shouldReturned, undefined);
+      assert.deepEqual(j.feedback, { kind: 'review', findings: [{ reviewer: 'code', ...changes.findings[0]! }, { reviewer: 'ux', ...newFinding }] });
+    },
+  },
+  {
+    name: 'review.should file: two should findings → two file-issue effects after pr-ready, recorded as filed',
+    config: fileCfg,
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves(shouldFinding, newFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready', 'file-issue', 'file-issue'],
+    check: (j, e) => {
+      assert.deepEqual(e[2], { type: 'file-issue', reviewer: 'code', title: 'rename', body: followUpBody('`a.ts:3`\n\n', 'rename') });
+      assert.deepEqual(e[3], { type: 'file-issue', reviewer: 'code', title: 'extract', body: followUpBody('`b.ts:9`\n\n', 'extract') });
+      assert.deepEqual(j.review.filed, { code: [keptCode, { reviewer: 'code', ...newFinding }] });
+    },
+  },
+  {
+    name: 'review.should file: the same findings on a later approving round → nothing filed again',
+    config: fileCfg,
+    from: inReview({ pending: ['code'], posted: { code: [shouldFinding] }, filed: { code: [{ ...shouldFinding, line: 4 }] } }),
+    event: codeApproves(shouldFinding),
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.equal(j.review.filed!.code!.length, 1),
+  },
+  {
+    name: 'review.should file: a finding without a file → body without the location line',
+    config: fileCfg,
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves({ ...shouldFinding, file: '', line: 0, summary: 'general\nmore' }),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready', 'file-issue'],
+    check: (_j, e) => assert.deepEqual(e[2], { type: 'file-issue', reviewer: 'code', title: 'general', body: followUpBody('', 'general\nmore') }),
+  },
+  {
+    name: 'review.should file: a finding with a file but no line → location without the line',
+    config: fileCfg,
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves({ ...shouldFinding, line: 0 }),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready', 'file-issue'],
+    check: (_j, e) => assert.equal((e[2] as { body: string }).body, followUpBody('`a.ts`\n\n', 'rename')),
+  },
+  {
+    name: 'review.should file: a 150-character summary line → title cut to 100 with an ellipsis',
+    config: fileCfg,
+    from: inReview({ pending: ['code'] }),
+    event: codeApproves({ ...shouldFinding, summary: longLine }),
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready', 'file-issue'],
+    check: (_j, e) => {
+      const { title, body } = e[2] as { title: string; body: string };
+      assert.equal(title, `${'x'.repeat(99)}…`);
+      assert.equal(title.length, 100);
+      assert.ok(body.endsWith(longLine));
+    },
+  },
+  {
+    name: 'review.should file: the gate pass of an unchanged rebase → ready-to-merge, no file-issue',
+    config: fileCfg,
+    from: job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, feedback: { kind: 'rebased', from: 'abc123' }, review: { verdicts: { code: 'approve' }, pending: null, findings: [keptCode] } }),
+    event: { type: 'gate', pass: true, log: '', unchanged: true },
+    to: 'ready-to-merge',
+    effects: ['push'],
+  },
+);
+
 describe('transition', () => {
   for (const row of rows) {
     it(row.name, () => {

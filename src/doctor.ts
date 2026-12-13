@@ -200,10 +200,10 @@ export async function doctor(root: string): Promise<Check[]> {
   checks.push(...env.checks);
   if (!env.ghReady) return checks;
 
-  const board = await resolveBoard(source);
+  const board = await resolveBoard(source, config.review.should === 'file');
   if (board.ids) {
     writeBoardCache(root, board.ids);
-    checks.push({ name: 'board', ok: true, detail: `project ${source.owner}/${source.number}, field "${source.status_field}", every status maps to an option` });
+    checks.push({ name: 'board', ok: true, detail: `project ${source.owner}/${source.number}, field "${source.status_field}", every status maps to an option${config.review.should === 'file' ? ' and backlog too' : ''}` });
   } else {
     checks.push(...board.problems.map((p) => ({ name: 'board', ok: false, detail: p })));
   }

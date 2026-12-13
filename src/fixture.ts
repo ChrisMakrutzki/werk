@@ -1,6 +1,7 @@
 // Fakes backed by a fixture directory, for tests and dry walks:
 //   issues/<n>.json   {title, body, author, labels, comments, status, open?, sticky?}
 //                     open defaults to true; false is a closed issue, which `ready()` skips
+//                     fileIssue writes issues with status null, `backlog: true`, author werk and `created` now: on the board, but never ready
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.status  the branch's changes with status, one `A|M|D <path>` per line (none when missing)
@@ -30,6 +31,7 @@ interface IssueFile extends Omit<Issue, 'number' | 'open'> {
   open?: boolean;
   sticky?: string;
   created?: string;
+  backlog?: true;
 }
 
 function readJson<T>(path: string): T {
@@ -76,7 +78,7 @@ export class FixtureSource implements Source {
     return all.filter((i) => i.open).map((i) => ({ number: i.number, title: i.title, status: i.status }));
   }
   async get(n: number): Promise<Issue> {
-    const { sticky: _, open, ...i } = this.read(n);
+    const { sticky: _, backlog: _b, open, ...i } = this.read(n);
     return { ...i, open: open ?? true, number: n };
   }
   async setStatus(n: number, status: Status): Promise<void> {
@@ -84,6 +86,17 @@ export class FixtureSource implements Source {
   }
   async comment(n: number, body: string): Promise<void> {
     this.update(n, (i) => i.comments.push({ author: 'werk', body }));
+  }
+  async fileIssue(title: string, body: string): Promise<number> {
+    let highest = 0;
+    for (const sub of ['issues', 'prs']) {
+      const dir = join(this.dir, sub);
+      if (existsSync(dir)) for (const f of readdirSync(dir)) if (f.endsWith('.json')) highest = Math.max(highest, Number(f.slice(0, -5)) || 0);
+    }
+    const n = highest + 1;
+    mkdirSync(join(this.dir, 'issues'), { recursive: true });
+    writeJson(this.path(n), { title, body, author: 'werk', labels: [], comments: [], status: null, backlog: true, created: new Date().toISOString() });
+    return n;
   }
   async upsertSticky(n: number, body: string): Promise<void> {
     this.update(n, (i) => (i.sticky = body));

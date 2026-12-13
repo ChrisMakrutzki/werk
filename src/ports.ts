@@ -12,6 +12,8 @@ export interface Source {
   comment(n: number, body: string): Promise<void>;
   /** The one werk comment, found by a hidden marker. */
   upsertSticky(n: number, body: string): Promise<void>;
+  /** Opens an issue in the repo and adds it to the board with the backlog status (`source.backlog`); returns its number. */
+  fileIssue(title: string, body: string): Promise<number>;
   /** Issues and pull requests of the repo, open or closed, created at or after `since` (an ISO time): number, creation time and body. */
   mentions(since: string): Promise<{ number: number; created: string; body: string }[]>;
 }

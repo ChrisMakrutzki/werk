@@ -108,6 +108,8 @@ const Source = z.discriminatedUnion('kind', [
       owner: z.string().min(1),
       number: z.number().int().positive(),
       status_field: z.string().default('Status'),
+      /** The status option filed follow-up issues get (`review.should = "file"`); never the ready or approved option. */
+      backlog: z.string().min(1).optional(),
       status: z.object(Object.fromEntries(STATUSES.map((s) => [s, z.string().min(1)])) as Record<(typeof STATUSES)[number], z.ZodString>).strict(),
     })
     .strict(),
@@ -144,6 +146,13 @@ export const Config = z
       .prefault({}),
     limits: z
       .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2), awaiting_review: z.number().int().positive().optional(), stop_on_repeated_must: z.boolean().default(false) })
+      .strict()
+      .prefault({}),
+    review: z
+      .object({
+        /** What happens to the `should` findings of approving blocking reviewers: comment on the PR only, send the job back to build once to fix them, or file one follow-up issue each. */
+        should: z.enum(['comment', 'fix', 'file']).default('comment'),
+      })
       .strict()
       .prefault({}),
     spec: z.object({ approval: z.enum(['none', 'human']).default('none') }).strict().prefault({}),
@@ -193,6 +202,17 @@ export const Config = z
         if (p !== undefined && !has(p)) ctx.addIssue({ code: 'custom', path: ['reviewers', i, key], message: `no agent profile named "${p}"` });
       }
     });
+    if (c.source.kind === 'github-project') {
+      const { backlog, status } = c.source;
+      if (backlog === undefined && c.review.should === 'file') {
+        ctx.addIssue({ code: 'custom', path: ['source', 'backlog'], message: '"review.should = \"file\"" needs "source.backlog", the status option filed follow-up issues get' });
+      }
+      if (backlog !== undefined) {
+        for (const key of ['ready', 'approved'] as const) {
+          if (backlog === status[key]) ctx.addIssue({ code: 'custom', path: ['source', 'backlog'], message: `"backlog" must not be the "${key}" option ("${backlog}"): werk would ${key === 'ready' ? 'claim its own follow-ups' : 'treat them as approved specs'}` });
+        }
+      }
+    }
     if (!names.has('code')) ctx.addIssue({ code: 'custom', path: ['reviewers'], message: 'a reviewer named "code" is required; it always runs' });
   });
 export type Config = z.infer<typeof Config>;
