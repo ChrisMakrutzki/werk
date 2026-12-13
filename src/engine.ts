@@ -17,7 +17,7 @@ import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
-import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, statusFor } from './types.js';
+import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
 /** A problem with the request or the agent's result: exit 2, state unchanged. */
 export class UsageError extends Error {}
@@ -298,6 +298,22 @@ function issueData(issue: Issue): string {
   return data('issue', `${head}\n\n${issue.body}`) + (comments ? `\n\nComments on the issue:\n\n${comments}` : '');
 }
 
+/** The intake prompt's list of other open issues and werk's jobs, as one data tag. */
+export function othersData(issue: number, open: { number: number; title: string; status: Status | null }[], jobs: Job[], claimedTitle: (n: number) => string | undefined): string {
+  const lines: string[] = [];
+  for (const o of open) {
+    if (o.number === issue || o.status === 'done' || o.status === 'rejected') continue;
+    lines.push(`#${o.number} [${o.status ?? '-'}] ${o.title}`);
+  }
+  const titles = new Map(open.map((o) => [o.number, o.title]));
+  for (const j of jobs) {
+    if (j.issue === issue || j.stage === 'done' || j.stage === 'rejected' || j.stage === 'ready') continue;
+    const title = titles.get(j.issue) ?? claimedTitle(j.issue) ?? '(title unknown)';
+    lines.push(`#${j.issue} ${title} — stage ${j.stage}${j.branch ? `, branch ${j.branch}` : ''}${j.pr ? `, PR #${j.pr.number}${j.prText?.pr_title ? ` "${j.prText.pr_title}"` : ''}` : ''}`);
+  }
+  return data('open-issues', lines.length ? lines.join('\n') : '(none)');
+}
+
 function skillsLine(skills: string[]): string {
   return skills.length ? `Use these skills: ${skills.map((s) => `\`${s}\``).join(', ')}.` : '';
 }
@@ -411,7 +427,13 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   };
   vars.gate = config.gate.command;
   if (stage !== 'build') vars.base = await ctx.forge.diffBase();
-  if (stage === 'intake') vars.flags = intakeFlagsLine(config);
+  if (stage === 'intake') {
+    vars.flags = intakeFlagsLine(config);
+    const open = await ctx.source.open();
+    const claimed = new Map<number, string>();
+    for (const e of ctx.journal.read()) if (e.kind === 'claimed') claimed.set(e.issue, e.title);
+    vars.others = othersData(n, open, store.all(), (i) => claimed.get(i));
+  }
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
     vars.branch = job.branch ?? '';
