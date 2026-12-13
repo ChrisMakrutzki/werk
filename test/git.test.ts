@@ -181,6 +181,23 @@ describe('GitHubForge changedRanges and head', () => {
     assert.ok(!ranges.some((r) => r.file === 'added.txt' || r.file === 'moved.txt'));
   });
 
+  it('reads the path only from the diff header, not from deleted lines that start with "-- "', async () => {
+    const wt = scenario('ranges-comment', () => {});
+    const lines = ['-- x', ...Array.from({ length: 10 }, (_, i) => `l${i + 2}`), '-- /dev/null', ...Array.from({ length: 10 }, (_, i) => `l${i + 13}`)];
+    commit(wt, 'q.sql', lines.join('\n') + '\n', 'q');
+    const before = git(wt, 'rev-parse', 'HEAD');
+    const next = lines.slice(1).map((l) => (l === 'l5' ? 'five' : l)).filter((l) => l !== '-- /dev/null');
+    next[next.length - 2] = 'late';
+    commit(wt, 'q.sql', next.join('\n') + '\n', 'change');
+    const ranges = await forge.changedRanges(wt, before);
+    assert.deepEqual(ranges, [
+      { file: 'q.sql', start: 1, end: 1 },
+      { file: 'q.sql', start: 5, end: 5 },
+      { file: 'q.sql', start: 12, end: 12 },
+      { file: 'q.sql', start: 21, end: 21 },
+    ]);
+  });
+
   it('throws when git fails', async () => {
     const wt = scenario('ranges-bad', () => {});
     await assert.rejects(forge.changedRanges(wt, 'deadbeefdeadbeef'));

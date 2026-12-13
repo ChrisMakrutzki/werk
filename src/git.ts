@@ -120,13 +120,22 @@ export class GitHubForge implements Forge {
     const out = await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD');
     const ranges: { file: string; start: number; end: number }[] = [];
     let file: string | null = null;
+    // Only the `--- ` line of a file's header names its path; inside a hunk a deleted `-- ...` line prints the same way.
+    let inHeader = false;
     for (const line of out.split('\n')) {
-      if (line.startsWith('--- ')) {
+      if (line.startsWith('diff --git ')) {
+        inHeader = true;
+        file = null;
+        continue;
+      }
+      if (inHeader && line.startsWith('--- ')) {
         file = line === '--- /dev/null' ? null : line.replace(/^--- a\//, '').replace(/\t.*$/, '');
         continue;
       }
       const m = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
-      if (!m || file === null) continue;
+      if (!m) continue;
+      inHeader = false;
+      if (file === null) continue;
       const start = Number(m[1]);
       const len = m[2] === undefined ? 1 : Number(m[2]);
       ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });
