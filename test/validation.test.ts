@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, flagCheck, nodeCheck } from '../src/doctor.js';
+import { conventionsCheck, doctor, flagCheck, mutationCheck, nodeCheck } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
@@ -127,11 +127,11 @@ describe('config', () => {
       assert.deepEqual([v.repro, v.timeout], [undefined, undefined]);
     });
     it('parses its keys', () => {
-      assert.deepEqual(config({ verify: { tests: ['t/**'], repro: 'npm test', timeout: '10m' } }).verify, { tests: ['t/**'], repro: 'npm test', timeout: 600e3 });
+      assert.deepEqual(config({ verify: { tests: ['t/**'], repro: 'npm test', mutation: 'npx stryker {out}', timeout: '10m' } }).verify, { tests: ['t/**'], repro: 'npm test', mutation: 'npx stryker {out}', timeout: 600e3 });
     });
     it('rejects a timeout that is not a duration, and an unknown key', () => {
       assert.throws(() => config({ verify: { timeout: 'ten minutes' } }), /verify\.timeout/);
-      assert.throws(() => config({ verify: { mutation: 'x' } }), /verify/);
+      assert.throws(() => config({ verify: { nope: 'x' } }), /verify/);
     });
   });
 
@@ -456,6 +456,26 @@ describe('doctor with verify.repro', () => {
     assert.match(c.detail, /no-such-prog-xyz is not on PATH/);
     assert.match(c.detail, /unknown placeholder \{nope\}/);
     assert.doesNotMatch(c.detail, /placeholder[^;]*\{files\},/);
+  });
+});
+
+describe('mutationCheck', () => {
+  const check = (mutation?: string) => mutationCheck(config(mutation === undefined ? {} : { verify: { mutation } }), process.cwd());
+  it('returns nothing while verify.mutation is unset', () => {
+    assert.deepEqual(check(), []);
+  });
+  it('accepts a command on PATH that uses {out}', () => {
+    const [c] = check('sh -c true {files} {ranges} {out}');
+    assert.equal(c!.name, 'verify mutation');
+    assert.equal(c!.ok, true);
+  });
+  it('flags an unknown placeholder, a missing {out} and a program not on PATH', () => {
+    const [c] = check('no-such-prog-xyz {nope} {files}');
+    assert.equal(c!.ok, false);
+    assert.match(c!.detail, /no-such-prog-xyz is not on PATH/);
+    assert.match(c!.detail, /unknown placeholder \{nope\} \(use \{files\}, \{ranges\}, \{out\}\)/);
+    assert.match(c!.detail, /does not use \{out\}: werk reads the result from it/);
+    assert.doesNotMatch(c!.detail, /placeholder \{files\}/);
   });
 });
 

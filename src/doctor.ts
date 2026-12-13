@@ -103,6 +103,19 @@ export function reproCheck(config: Config, root: string): Check[] {
   return [problems.length ? { name: 'verify repro', ok: false, detail: problems.join('; ') } : { name: 'verify repro', ok: true, detail: repro }];
 }
 
+/** `verify.mutation`: its program is executable, it uses only known placeholders, and it reads the result from {out}. */
+export function mutationCheck(config: Config, root: string): Check[] {
+  const { mutation } = config.verify;
+  if (mutation === undefined) return [];
+  const problems: string[] = [];
+  const word = firstWord(mutation);
+  if (!executable(word, root)) problems.push(`${word} is not on PATH or not an executable file in ${root}`);
+  const used = [...new Set([...mutation.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!))];
+  for (const p of used.filter((p) => !['files', 'ranges', 'out'].includes(p))) problems.push(`unknown placeholder {${p}} (use {files}, {ranges}, {out})`);
+  if (!used.includes('out')) problems.push('does not use {out}: werk reads the result from it');
+  return [problems.length ? { name: 'verify mutation', ok: false, detail: problems.join('; ') } : { name: 'verify mutation', ok: true, detail: mutation }];
+}
+
 export function flagCheck(config: Config): Check {
   const flags = reviewerFlags(config);
   if (!flags.length) return { name: 'flags', ok: true, detail: 'no reviewer uses flags' };
@@ -169,7 +182,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(...reproCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root));
+  checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;
