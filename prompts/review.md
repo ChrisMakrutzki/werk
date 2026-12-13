@@ -21,6 +21,8 @@ Read the surrounding code wherever the diff alone does not show whether the chan
 
 {{skills}}
 
+{{conventions}}
+
 ## Findings
 
 Each problem is one finding with `file`, `line` (in the new version), `severity` and a `summary` a builder can act on without asking.

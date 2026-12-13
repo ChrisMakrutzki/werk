@@ -319,6 +319,17 @@ function skillsLine(skills: string[]): string {
   return skills.length ? `Use these skills: ${skills.map((s) => `\`${s}\``).join(', ')}.` : '';
 }
 
+/** The prompt section naming the project's conventions files; paths only, the agent reads them. '' when none. */
+export function conventionsBlock(paths: string[], role: 'build' | 'review'): string {
+  if (!paths.length) return '';
+  const files = paths.map((p) => `\`${p}\``).join(', ');
+  const rest =
+    role === 'build'
+      ? 'Read them before you change anything, and follow them. The spec decides what to build; these files decide how, unless the spec says otherwise.'
+      : 'Read them before you review, and check the change against them. A finding about a broken convention names the file and the rule it breaks (quoted or closely paraphrased) in its `summary`.';
+  return `## Conventions\n\nThis project writes down its conventions in these files (paths in the worktree): ${files}. ${rest}`;
+}
+
 function tail(text: string, lines: number): string {
   const all = text.split('\n');
   return all.length > lines ? `[… ${all.length - lines} earlier lines cut]\n${all.slice(-lines).join('\n')}` : text;
@@ -407,6 +418,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
           test_changes: testChanges,
           gate: config.gate.command,
           skills: skillsLine(r.skills),
+          conventions: name === 'code' ? conventionsBlock(config.conventions, 'review') : '',
           result_file,
           schema: JSON.stringify(resultJsonSchema('review'), null, 2),
         }),
@@ -453,6 +465,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
     vars.branch = job.branch ?? '';
+    vars.conventions = conventionsBlock(config.conventions, 'build');
     vars.base = await ctx.forge.diffBase();
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);

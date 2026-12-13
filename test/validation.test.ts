@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig, sinceMs } from '../src/config.js';
-import { doctor, flagCheck, nodeCheck } from '../src/doctor.js';
+import { conventionsCheck, doctor, flagCheck, nodeCheck } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
@@ -539,5 +539,42 @@ describe('sinceMs', () => {
     for (const s of ['yesterday', '12:00', '1', 'Dec 12', '2026-12-12T21', '2026-13-01', '2026-12-12  21:04', ' 2026-12-12', '2026-12-12t21:04', '2026-13-40T00:00:00Z', '2026-12-12T25:00:00Z', '']) {
       assert.equal(sinceMs(s, now), null, s);
     }
+  });
+});
+
+describe('conventions', () => {
+  it('defaults to [] and takes a relative path', () => {
+    assert.deepEqual(config().conventions, []);
+    assert.deepEqual(config({ conventions: ['CLAUDE.md'] }).conventions, ['CLAUDE.md']);
+  });
+  it('rejects an absolute path and a .. segment, under conventions', () => {
+    for (const bad of ['/etc/x', '../x', 'a/../x']) {
+      assert.throws(() => config({ conventions: [bad] }), (e) => e instanceof ConfigError && /conventions/.test(e.message));
+    }
+  });
+  describe('doctor check', () => {
+    const tmp = () => mkdtempSync(join(tmpdir(), 'werk-conv-'));
+    it('is ok with no files configured', () => {
+      assert.deepEqual(conventionsCheck(config(), tmp()), { name: 'conventions', ok: true, detail: 'no conventions files' });
+    });
+    it('is ok when every file exists', () => {
+      const r = tmp();
+      writeFileSync(join(r, 'CLAUDE.md'), 'x');
+      const c = conventionsCheck(config({ conventions: ['CLAUDE.md'] }), r);
+      assert.equal(c.ok, true);
+      assert.equal(c.warn, undefined);
+      assert.equal(c.detail, 'CLAUDE.md');
+      rmSync(r, { recursive: true, force: true });
+    });
+    it('warns, naming a missing file', () => {
+      const r = tmp();
+      writeFileSync(join(r, 'CLAUDE.md'), 'x');
+      const c = conventionsCheck(config({ conventions: ['CLAUDE.md', 'docs/STYLE.md'] }), r);
+      assert.equal(c.ok, true);
+      assert.equal(c.warn, true);
+      assert.match(c.detail, /docs\/STYLE\.md/);
+      assert.doesNotMatch(c.detail, /CLAUDE/);
+      rmSync(r, { recursive: true, force: true });
+    });
   });
 });

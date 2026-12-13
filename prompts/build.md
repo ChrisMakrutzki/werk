@@ -14,6 +14,8 @@ The branch starts from `{{base}}` and stays based on it only: never merge, rebas
 
 {{skills}}
 
+{{conventions}}
+
 ## Done
 
 The work is done when:
