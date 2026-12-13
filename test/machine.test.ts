@@ -740,7 +740,9 @@ describe('transition', () => {
       const j = transition({ ...inRound(), counters: { gate_attempts: 0, review_rounds: 2 } }, { type: 'review', results: { code: changes }, head: 'abc' }, cfg).job;
       assert.equal(j.stage, 'needs-human');
       assert.equal(j.review.answering, undefined);
-  
+    });
+  });
+
   describe('limits.stop_on_repeated_must', () => {
     const on = config({ limits: { review_rounds: 5, stop_on_repeated_must: true } });
     const prev = { reviewer: 'code', severity: 'must' as const, file: 'a.ts', line: 10, summary: 'old' };
@@ -801,8 +803,12 @@ describe('transition', () => {
       const j = round(must('a.ts', 12), {}, config({ limits: { review_rounds: 2, stop_on_repeated_must: true } }), 1);
       assert.match(j.reason!, /^reviewer code repeats a must finding/);
     });
-  });
-  });
+
+    it('an approving round clears the unaddressed findings', () => {
+      const j = round(approve);
+      assert.equal(j.stage, 'ready-to-merge');
+      assert.equal(j.review.unaddressed, undefined);
+    });
   });
 
   it('a reviewer that approves after a fix is not rerun', () => {

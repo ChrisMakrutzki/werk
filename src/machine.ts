@@ -282,13 +282,13 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       job.review.pending = null;
       delete job.review.failed;
       delete job.review.rebased;
+      const previous = job.review.unaddressed ?? [];
+      delete job.review.unaddressed;
       if (blocking.every((name) => job.review.verdicts[name] === 'approve')) {
         effects.push({ type: 'pr-ready' });
         job.stage = 'ready-to-merge';
         break;
       }
-      const previous = job.review.unaddressed ?? [];
-      delete job.review.unaddressed;
       job.counters.review_rounds += 1;
       job.feedback = { kind: 'review', findings };
       const repeat = config.limits.stop_on_repeated_must ? repeatedMust(findings, previous) : undefined;
