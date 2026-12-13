@@ -149,3 +149,87 @@ describe('log --stats', () => {
     });
   });
 });
+
+describe('log --stats merged jobs by rounds, and later fixes', () => {
+  const rev = (min: number, issue: number) => tr(min, issue, 'review', 'build', 'review');
+  const gate = (min: number, issue: number) => e(min, issue, { kind: 'gate', pass: true, duration_ms: 1, log: 'g' });
+  const pr = (min: number, issue: number, number: number) => e(min, issue, { kind: 'effect', effect: 'create-pr', pr: { number, url: `u/${number}` } } as JournalEvent);
+  const merged = (min: number, issue: number) => tr(min, issue, 'ready-to-merge', 'done', 'merged');
+  // #1: 1 review round, 1 gate, PR 85. #2: 1 round, 3 gates, PR 86. #3: 2 rounds, 1 gate, PR 87. #4 still in spec, #5 dropped.
+  const journal: JournalEntry[] = [
+    pr(1, 1, 85), gate(2, 1), rev(3, 1), merged(10, 1),
+    pr(1, 2, 86), gate(2, 2), gate(3, 2), gate(4, 2), rev(5, 2), merged(11, 2),
+    pr(1, 3, 87), gate(2, 3), rev(3, 3), rev(4, 3), merged(12, 3),
+    tr(1, 4, 'intake', 'spec', 'intake'),
+    tr(1, 5, 'intake', 'spec', 'intake'),
+    e(2, 5, { kind: 'dropped' } as JournalEvent),
+  ];
+  const none = { reverts: [], mentions: [] };
+  const outcomes = (fixes: Parameters<typeof stats>[1], entries = journal) => {
+    const o = stats(entries, fixes).outcomes as any;
+    assert.ok(!('error' in o));
+    return o;
+  };
+
+  it('groups merged jobs by review rounds and gate runs', () => {
+    const o = outcomes({ ...none, reverts: [{ sha: 'abc', message: 'Revert "Two (#86)"' }] });
+    assert.deepEqual(o.by_review_rounds, [{ count: 1, merged: 2, fixed_later: 1 }, { count: 2, merged: 1, fixed_later: 0 }]);
+    assert.deepEqual(o.by_gate_runs, [{ count: 1, merged: 2, fixed_later: 0 }, { count: 3, merged: 1, fixed_later: 1 }]);
+    assert.deepEqual(o.fixed, [{ issue: 2, pr: 86, by: { kind: 'revert', sha: 'abc' } }]);
+  });
+
+  it('matches reverts on the subject and the PR number', () => {
+    const marked = (message: string) => outcomes({ ...none, reverts: [{ sha: 's', message }] }).fixed.map((f: any) => f.issue);
+    assert.deepEqual(marked('Revert "X (#85)"\n\nbody'), [1]);
+    assert.deepEqual(marked('Revert "X (#850)"'), []);
+    assert.deepEqual(marked('Reverts owner/repo#85'), [1]);
+    assert.deepEqual(marked('Add X (#85)\n\nRevert of nothing'), []);
+    assert.deepEqual(marked('revert "X (#85)"'), []);
+  });
+
+  it('matches follow-ups created after the merge, not the job’s own PR', () => {
+    const marked = (...ms: { number: number; created: string; body: string }[]) => outcomes({ ...none, mentions: ms }).fixed.map((f: any) => [f.issue, f.by.number]);
+    assert.deepEqual(marked({ number: 90, created: at(20), body: 'Fixes #1' }), [[1, 90]]);
+    assert.deepEqual(marked({ number: 91, created: at(20), body: 'a follow up to #87' }), [[3, 91]]);
+    assert.deepEqual(marked({ number: 92, created: at(5), body: 'Fixes #1' }), []);
+    assert.deepEqual(marked({ number: 85, created: at(20), body: 'Fixes #1' }), []);
+    assert.deepEqual(marked({ number: 93, created: at(20), body: 'Closes #1' }), []);
+    assert.deepEqual(marked({ number: 94, created: at(20), body: 'Fixes #10' }), []);
+    assert.deepEqual(marked({ number: 95, created: at(20), body: 'Follow-up to #1.' }), [[1, 95]]);
+  });
+
+  it('counts a job with a revert and a follow-up once', () => {
+    const o = outcomes({ reverts: [{ sha: 's', message: 'Revert "X (#85)"' }], mentions: [{ number: 90, created: at(20), body: 'Fixes #1' }] });
+    assert.equal(o.fixed.length, 1);
+    assert.deepEqual(o.by_review_rounds[0], { count: 1, merged: 2, fixed_later: 1 });
+  });
+
+  it('has no outcomes without lookup data; prints the error under both headings', () => {
+    assert.equal('outcomes' in stats(journal), false);
+    const text = describeStats(stats(journal, { error: 'boom' }));
+    assert.equal(text.match(/^ {2}could not look for later fixes: boom$/gm)?.length, 2);
+    assert.match(text, /^Merged jobs by review rounds \(fixed later: reverted, or a later issue or PR says Fixes\/Follow-up to\)$/m);
+    assert.match(text, /^Merged jobs by gate runs /m);
+    assert.equal(text.replace(/\nMerged jobs by review rounds[\s\S]*?(?=\nMerges per day)/, ''), describeStats(stats(journal)));
+  });
+
+  it('says none yet without merged jobs', () => {
+    const text = describeStats(stats([], none));
+    assert.equal(text.match(/^Merged jobs by .*\n {2}none yet$/gm)?.length, 2);
+  });
+
+  it('prints both tables, between the findings and the merges', () => {
+    const text = describeStats(stats(journal, { ...none, reverts: [{ sha: 'abc', message: 'Revert "Two (#86)"' }] }));
+    assert.match(
+      text,
+      /Merged jobs by review rounds .*\n {2}review rounds  merged  fixed later  clean  clean share\n {14}1       2            1      1          50%\n {14}2       1            0      1         100%\n\nMerged jobs by gate runs .*\n {2}gate runs  merged  fixed later  clean  clean share\n {10}1       2            0      2         100%\n {10}3       1            1      0           0%\n\nMerges per day/,
+    );
+    assert.ok(text.indexOf('Review findings') < text.indexOf('Merged jobs by review rounds'));
+  });
+
+  it('rounds the clean share', () => {
+    const j = [1, 2, 3].flatMap((n) => [rev(n, n), merged(10 + n, n)]);
+    const text = describeStats(stats(j, { ...none, mentions: [{ number: 90, created: at(30), body: 'Fixes #1' }] }));
+    assert.match(text, / {2}1 {7}3 {12}1 {6}2 {10}67%/);
+  });
+});

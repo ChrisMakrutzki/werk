@@ -9,7 +9,7 @@ import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { TransitionError } from './machine.js';
 import { run } from './run.js';
-import { describeStats, stats } from './stats.js';
+import { describeStats, type LaterFixes, stats } from './stats.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
 
@@ -33,7 +33,7 @@ Commands:
   log [<issue>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
                                            --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
-                                           --stats: time per stage, gate runs and review rounds per job, merges per day
+                                           --stats: time per stage, gate runs and review rounds per job, merges per day, merged jobs by rounds and gate runs and whether they needed a later fix
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
   factory [<dir>...] [--print [--width <cols>]]
@@ -225,7 +225,14 @@ async function main(argv: string[]): Promise<number> {
         const from = values.since === undefined ? 0 : cutoffArg(values.since);
         const entries = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
         if (values.stats) {
-          const s = stats(entries);
+          const done = entries.filter((e) => e.kind === 'transition' && e.to === 'done').map((e) => e.at).sort();
+          let fixes: LaterFixes;
+          try {
+            fixes = { reverts: await ctx.forge.reverts(), mentions: done[0] === undefined ? [] : await ctx.source.mentions(done[0]) };
+          } catch (e) {
+            fixes = { error: (e as Error).message };
+          }
+          const s = stats(entries, fixes);
           if (json) console.log(JSON.stringify(s, null, 2));
           else console.log(describeStats(s));
           return 0;

@@ -211,6 +211,20 @@ export class GitHubForge implements Forge {
     }
   }
 
+  async reverts(): Promise<{ sha: string; message: string }[]> {
+    await this.fetchBase();
+    const out = await git(this.root, 'log', await this.base(), '--grep=^Revert', '--format=%H%x00%B%x1e');
+    return out
+      .split('\x1e')
+      .map((r) => r.replace(/^\n/, ''))
+      .filter((r) => r.trim())
+      .map((r) => {
+        const i = r.indexOf('\0');
+        return { sha: r.slice(0, i), message: r.slice(i + 1).trim() };
+      })
+      .filter((c) => c.message.startsWith('Revert'));
+  }
+
   async revs(worktree: string): Promise<{ head: string; base: string }> {
     const branch = await this.defaultBranch();
     const head = (await git(worktree, 'rev-parse', 'HEAD')).trim();

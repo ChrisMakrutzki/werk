@@ -12,6 +12,8 @@ export interface Source {
   comment(n: number, body: string): Promise<void>;
   /** The one werk comment, found by a hidden marker. */
   upsertSticky(n: number, body: string): Promise<void>;
+  /** Issues and pull requests of the repo, open or closed, created at or after `since` (an ISO time): number, creation time and body. */
+  mentions(since: string): Promise<{ number: number; created: string; body: string }[]>;
 }
 
 export interface Worktrees {
@@ -79,6 +81,8 @@ export interface Forge {
   removeBaseCheckout(worktree: string, path: string): Promise<void>;
   /** What branches are compared against, e.g. `origin/main`. */
   diffBase(): Promise<string>;
+  /** Commits on `origin/<default>` whose subject starts with `Revert`, with their full messages, as of a fetch it does first. Git failing throws. */
+  reverts(): Promise<{ sha: string; message: string }[]>;
 }
 
 export const STICKY_MARKER = '<!-- werk:sticky -->';
