@@ -100,7 +100,9 @@ export type Feedback =
   /** The branch holds commits of other unfinished jobs' branches. */
   | { kind: 'carried'; jobs: { issue: number; branch: string }[] }
   /** The check passed, but no test the branch added or changed fails on the base commit. */
-  | { kind: 'repro'; reason: string; log: string };
+  | { kind: 'repro'; reason: string; log: string }
+  /** The check passed, but mutants of the lines the branch changed survived the tests. */
+  | { kind: 'mutation'; survived: { file: string; line: number; description: string }[]; log: string };
 
 export interface Job {
   issue: number;

@@ -135,6 +135,8 @@ export const Config = z
         tests: z.array(z.string()).default(DEFAULT_TEST_GLOBS),
         /** Run on the base commit with the branch's test files in place; unset: no reproduction check. */
         repro: z.string().min(1).optional(),
+        /** Run on a detached checkout of the gated head to mutation-test the changed lines of fix and feature jobs; unset: no mutation testing. */
+        mutation: z.string().min(1).optional(),
         /** Defaults to gate.timeout. */
         timeout: Duration.optional(),
       })

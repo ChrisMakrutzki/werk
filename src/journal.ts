@@ -18,6 +18,7 @@ export type JournalEvent =
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
   | { kind: 'repro'; reproduced: boolean; files: string[]; duration_ms: number; log?: string; reason?: string; timed_out?: true; exit_code?: number; signal?: string; cleanup_error?: string }
+  | { kind: 'mutation'; files: string[]; mutants: number; survived: { file: string; line: number; description: string }[]; duration_ms: number; log?: string; reason?: string; error?: string; timed_out?: true; exit_code?: number; signal?: string; cleanup_error?: string }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'finding'; reviewer: string; severity: 'must' | 'should'; file: string; line: number; summary: string; to: 'builder' | 'pr'; addressed?: boolean }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
@@ -101,6 +102,17 @@ export function describe(e: JournalEntry): string {
         ? `repro: tests fail on the base (${e.timed_out ? 'timed out' : e.exit_code !== undefined ? `exit ${e.exit_code}` : e.signal ? `killed by ${e.signal}` : 'killed'}): ${e.files.join(', ')}`
         : `repro: no test fails without the change: ${e.reason}`;
       break;
+    case 'mutation': {
+      const list = e.survived.map((s) => `${s.file}:${s.line} (${s.description})`).join(', ');
+      what = e.error
+        ? `mutation: failed: ${e.error}`
+        : e.reason
+          ? `mutation: skipped: ${e.reason}`
+          : e.survived.length
+            ? `mutation: ${e.mutants} mutants, ${e.survived.length} survived: ${list}`
+            : `mutation: ${e.mutants} mutants, none survived on the changed lines`;
+      break;
+    }
     case 'checks':
       what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;
       break;

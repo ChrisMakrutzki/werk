@@ -3,7 +3,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, matchesGlob, resolve } from 'node:path';
+import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
 import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
@@ -13,7 +13,7 @@ import { Journal, type JournalEvent } from './journal.js';
 import { type Effect, type Event, isAdvisory, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
-import { parseResult, type ReviewResult, resultJsonSchema } from './results.js';
+import { MutationResult, parseResult, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
@@ -243,7 +243,7 @@ export interface Action {
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | 'repro' | null;
+  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | 'repro' | 'mutation' | null;
   runner: string;
 }
 
@@ -254,6 +254,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
   repro: 'the check passed, but no test you added or changed fails without your change',
+  mutation: 'the check passed, but mutants of lines you changed survived the tests',
   rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
   round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
@@ -360,6 +361,12 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   if (f.kind === 'repro') {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'repro.log')}):\n\n${data('repro-log', tail(f.log, 200))}` : '';
     return `This is a return: the check passed, but werk found no test that fails without your change. ${f.reason}. werk runs \`${ctx.config.verify.repro}\` on the base commit with the branch's test files (\`verify.tests\`) in place and expects it to fail. Add or change a test that fails without your change and passes with it. Do not change the code under test to make that happen.${log}\n\nCommits so far on the branch:\n\n${commits}`;
+  }
+  if (f.kind === 'mutation') {
+    const shown = f.survived.slice(0, 50).map((s) => `- ${s.file}:${s.line}: ${s.description}`);
+    if (f.survived.length > 50) shown.push(`… and ${f.survived.length - 50} more`);
+    const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'mutation.log')}):\n\n${data('mutation-log', tail(f.log, 200))}` : '';
+    return `This is a return: the check passed, but these mutants of lines the branch changed survived the tests. werk runs \`${ctx.config.verify.mutation}\` on the changed lines; each mutant below is a small change to your code that no test noticed:\n\n${data('mutants', shown.join('\n'))}\n\nAdd or tighten tests so each one fails: a test that passes with the mutant does not pin the behaviour. Do not change the code under test just to kill a mutant, unless the mutant shows the code is wrong.${log}\n\nCommits so far on the branch:\n\n${commits}`;
   }
   // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
   if (f.kind === 'rebased') return '';
@@ -863,7 +870,80 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
   return reason === undefined ? undefined : { reason, log: tail(readFileSync(logFile, 'utf8'), 400) };
 }
 
-export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string }> {
+/**
+ * Mutation testing of the lines the branch changed: the project's tool runs on a detached checkout of the gated head and writes
+ * the surviving mutants to a result file. Returns the survivors on the changed lines, why the run failed, or undefined when
+ * nothing survived or there was nothing to run. Journals one `mutation` entry; a git error throws.
+ */
+async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, env: NodeJS.ProcessEnv): Promise<{ survived: MutationResult['survived']; log: string } | { error: string } | undefined> {
+  const n = job.issue;
+  const { verify } = ctx.config;
+  const worktree = job.worktree!;
+  const t0 = Date.now();
+  const ranges = (await ctx.forge.addedRanges(worktree, gated.base)).filter((r) => !verify.tests.some((g) => matchesGlob(r.file, g)));
+  if (!ranges.length) {
+    ctx.journal.append(n, { kind: 'mutation', files: [], mutants: 0, survived: [], duration_ms: Date.now() - t0, reason: 'no changed lines outside test files' });
+    return undefined;
+  }
+  const files = [...new Set(ranges.map((r) => r.file))];
+  const dir = ctx.store.jobDir(n);
+  const rangesFile = join(dir, 'mutation-ranges.txt');
+  const outFile = join(dir, 'mutation.json');
+  const logFile = join(dir, 'mutation.log');
+  writeFileSync(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
+  rmSync(outFile, { force: true });
+  const vars: Record<string, string> = { files: files.map(shellQuote).join(' '), ranges: shellQuote(rangesFile), out: shellQuote(outFile) };
+  const command = verify.mutation!.replace(/\{(files|ranges|out)\}/g, (_m, key: string) => vars[key]!);
+  const path = await ctx.forge.baseCheckout(worktree, gated.head, { write: [], remove: [] });
+  let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
+  let cleanup: string | undefined;
+  try {
+    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...env, WERK_VERIFY: 'mutation' }, 'mutation run');
+  } finally {
+    try {
+      await ctx.forge.removeBaseCheckout(worktree, path);
+    } catch (e) {
+      cleanup = (e as Error).message;
+    }
+  }
+  const shown = (p: string) => relative(ctx.root, p) || p;
+  const exit = result.timedOut ? 'timed out' : result.code !== null ? `exit ${result.code}` : result.signal ? `killed by ${result.signal}` : 'killed';
+  let error: string | undefined;
+  let parsed: MutationResult | undefined;
+  if (result.timedOut) {
+    error = `mutation run timed out after ${(verify.timeout ?? ctx.config.gate.timeout) / 1000}s; see ${shown(logFile)}`;
+  } else if (!existsSync(outFile)) {
+    error = `mutation run wrote no valid result to ${shown(outFile)} (${exit}); see ${shown(logFile)}`;
+  } else {
+    let json: unknown;
+    try {
+      json = JSON.parse(readFileSync(outFile, 'utf8'));
+    } catch {
+      json = undefined;
+    }
+    const r = MutationResult.safeParse(json);
+    if (r.success) parsed = r.data;
+    else error = `mutation run wrote no valid result to ${shown(outFile)} (${exit}); see ${shown(logFile)}`;
+  }
+  const survived = (parsed?.survived ?? []).filter((s) => ranges.some((r) => r.file === s.file && s.line >= r.start && s.line <= r.end)).map((s) => ({ file: s.file, line: s.line, description: s.description }));
+  ctx.journal.append(n, {
+    kind: 'mutation',
+    files,
+    mutants: parsed?.mutants ?? 0,
+    survived,
+    duration_ms: Date.now() - t0,
+    log: logFile,
+    ...(error ? { error } : {}),
+    ...(result.timedOut ? { timed_out: true as const } : {}),
+    ...(!result.timedOut && result.code !== null ? { exit_code: result.code } : {}),
+    ...(!result.timedOut && result.code === null && result.signal ? { signal: result.signal } : {}),
+    ...(cleanup ? { cleanup_error: cleanup } : {}),
+  });
+  if (error) return { error };
+  return survived.length ? { survived, log: tail(readFileSync(logFile, 'utf8'), 400) } : undefined;
+}
+
+export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
   const job = jobOrFail(ctx, n);
   if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
@@ -903,13 +983,23 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     pass && !carried.length && !rebaseKept && ctx.config.verify.repro !== undefined && (job.intake?.type === 'fix' || job.intake?.type === 'feature')
       ? await reproCheck(ctx, job, gated, env)
       : undefined;
+  // Then the tests must pin the change: mutants of the changed lines must not survive them.
+  const mutationRun =
+    pass && !carried.length && !rebaseKept && !repro && ctx.config.verify.mutation !== undefined && (job.intake?.type === 'fix' || job.intake?.type === 'feature')
+      ? await mutationCheck(ctx, job, gated, env)
+      : undefined;
+  const mutation = mutationRun && 'survived' in mutationRun ? mutationRun : undefined;
+  const mutationError = mutationRun && 'error' in mutationRun ? mutationRun.error : undefined;
+  const mutationLine = mutation
+    ? `${mutation.survived.length} mutant${mutation.survived.length === 1 ? '' : 's'} survived on the changed lines: ${mutation.survived.map((s) => `${s.file}:${s.line} (${s.description})`).join(', ')}`
+    : mutationError;
   const log = readFileSync(logFile, 'utf8');
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
     // A pass back into review ends the builds that answer the last round: judge its findings now.
     const answering = current.review.answering;
-    if (pass && !carried.length && !repro && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
+    if (pass && !carried.length && !repro && !mutationRun && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
       if (answering.head) {
         try {
@@ -924,9 +1014,9 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}) });
   });
-  return { issue: n, pass: pass && !carried.length && !repro, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}) };
+  return { issue: n, pass: pass && !carried.length && !repro && !mutationRun, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}), ...(mutationLine !== undefined ? { mutation: mutationLine } : {}) };
 }
 
 const CHECK_LINES = 100;

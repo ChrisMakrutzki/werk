@@ -204,6 +204,40 @@ describe('GitHubForge changedRanges and head', () => {
   });
 });
 
+describe('GitHubForge addedRanges', () => {
+  it('returns the new-side ranges of added lines: a change, an insertion, a new file; none for deletions and deleted files', async () => {
+    const wt = scenario('added-ranges', () => {});
+    const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
+    commit(wt, 'a.txt', nums(30), 'a');
+    commit(wt, 'gone.txt', nums(5), 'gone');
+    const before = git(wt, 'rev-parse', 'HEAD');
+    writeFileSync(join(wt, 'a.txt'), nums(30).replace('\n5\n', '\nfive\n').replace('\n6\n', '\n6\nnew\nnew2\n').replace('\n20\n21\n', '\n'));
+    git(wt, 'rm', '-q', 'gone.txt');
+    commit(wt, 'added.txt', 'x\ny\nz\n', 'added');
+    git(wt, 'add', '-A');
+    git(wt, 'commit', '-q', '-m', 'change');
+    const ranges = await forge.addedRanges(wt, before);
+    assert.deepEqual(ranges, [
+      { file: 'a.txt', start: 5, end: 5 },
+      { file: 'a.txt', start: 7, end: 8 },
+      { file: 'added.txt', start: 1, end: 3 },
+    ]);
+  });
+
+  it('reads the path only from the diff header, not from added lines that start with "++ "', async () => {
+    const wt = scenario('added-ranges-comment', () => {});
+    commit(wt, 'q.txt', 'a\nb\nc\n', 'q');
+    const before = git(wt, 'rev-parse', 'HEAD');
+    commit(wt, 'q.txt', 'a\n++ b/evil\nc\n', 'change');
+    assert.deepEqual(await forge.addedRanges(wt, before), [{ file: 'q.txt', start: 2, end: 2 }]);
+  });
+
+  it('throws when git fails', async () => {
+    const wt = scenario('added-ranges-bad', () => {});
+    await assert.rejects(forge.addedRanges(wt, 'deadbeefdeadbeef'));
+  });
+});
+
 describe('GitHubForge base checkout', () => {
   it('lists the changes with status, without renames', async () => {
     const wt = scenario('status', () => {});
