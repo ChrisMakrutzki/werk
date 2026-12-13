@@ -1105,6 +1105,33 @@ describe('review findings in the journal', () => {
   });
 });
 
+describe('a finding already posted to the PR', () => {
+  it('is not posted or journaled again when the same reviewer approves with it after a conflict', () => {
+    toReview(41, []);
+    const pr = join(fixture(), 'prs', `${ok('status').find((j: any) => j.issue === 41).pr.number}.json`);
+    const finding = { file: 'src/a.ts', line: 4, severity: 'should', summary: 'name it better' };
+    const posted = () => (JSON.parse(readFileSync(pr, 'utf8')).comments ?? []).filter((c: string) => c.includes('name it better'));
+    const stat = () => ok('log', '--stats').findings.find((r: any) => r.reviewer === 'code' && r.severity === 'should')?.findings ?? 0;
+    const before = stat();
+    const [code] = ok('next', '--only', '41');
+    write(code.result_file, { verdict: 'approve', findings: [finding] });
+    assert.equal(ok('report', '41').stage, 'ready-to-merge');
+    write(pr, { ...JSON.parse(readFileSync(pr, 'utf8')), conflicting: true });
+    const [b] = ok('next', '--only', '41');
+    assert.equal(b.return, 'conflict');
+    write(pr, { ...JSON.parse(readFileSync(pr, 'utf8')), conflicting: false });
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '41');
+    assert.equal(ok('gate', '41').stage, 'review');
+    const [again] = ok('next', '--only', '41');
+    write(again.result_file, { verdict: 'approve', findings: [finding] });
+    assert.equal(ok('report', '41').stage, 'ready-to-merge');
+    assert.equal(posted().length, 1);
+    assert.equal((ok('log', '41') as any[]).filter((e) => e.kind === 'finding' && e.to === 'pr').length, 1);
+    assert.equal(stat() - before, 1);
+  });
+});
+
 describe('check reviewers', () => {
   const journal = (n: number) => ok('log', String(n)) as any[];
   let worktree: string;
