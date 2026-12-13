@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string } }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string } }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -162,9 +162,18 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'gate':
-      if (event.pass && event.gated) job.gated = event.gated;
+      if (event.pass && event.gated && !event.repro) job.gated = event.gated;
       else delete job.gated;
-      if (event.pass && event.carried?.length) {
+      if (event.pass && event.repro && !event.carried?.length) {
+        // The check passed, but no test the branch added or changed fails without the change: no push, back to build.
+        job.counters.gate_attempts += 1;
+        job.feedback = { kind: 'repro', reason: event.repro.reason, log: event.repro.log };
+        if (job.counters.gate_attempts >= config.limits.gate_attempts) {
+          needsHuman(job, 'gate', `no test fails without the change: ${event.repro.reason}`);
+        } else {
+          enterBuild(job, effects);
+        }
+      } else if (event.pass && event.carried?.length) {
         // The check passed, but the branch holds other unfinished jobs' commits: no push, back to build.
         job.counters.gate_attempts += 1;
         job.feedback = { kind: 'carried', jobs: event.carried };

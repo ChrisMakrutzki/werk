@@ -91,6 +91,18 @@ export function reviewerCheckCheck(config: Config, root: string): Check {
   return problems.length ? { name: 'reviewer checks', ok: false, detail: problems.join('; ') } : { name: 'reviewer checks', ok: true, detail: checks.map((r) => `${r.name}: ${r.check}`).join('; ') };
 }
 
+/** `verify.repro`: its program is executable and its only placeholder is {files}. */
+export function reproCheck(config: Config, root: string): Check[] {
+  const { repro } = config.verify;
+  if (repro === undefined) return [];
+  const problems: string[] = [];
+  const word = firstWord(repro);
+  if (!executable(word, root)) problems.push(`${word} is not on PATH or not an executable file in ${root}`);
+  const unknown = [...new Set([...repro.matchAll(/\{(\w+)\}/g)].map((m) => m[1]!))].filter((p) => p !== 'files');
+  if (unknown.length) problems.push(`unknown placeholder ${unknown.map((p) => `{${p}}`).join(', ')} (use {files})`);
+  return [problems.length ? { name: 'verify repro', ok: false, detail: problems.join('; ') } : { name: 'verify repro', ok: true, detail: repro }];
+}
+
 export function flagCheck(config: Config): Check {
   const flags = reviewerFlags(config);
   if (!flags.length) return { name: 'flags', ok: true, detail: 'no reviewer uses flags' };
@@ -149,7 +161,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config));
+  checks.push(...reproCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;

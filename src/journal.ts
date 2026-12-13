@@ -17,6 +17,7 @@ export type JournalEvent =
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
+  | { kind: 'repro'; reproduced: boolean; files: string[]; duration_ms: number; log?: string; reason?: string; timed_out?: true; exit_code?: number; cleanup_error?: string }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'finding'; reviewer: string; severity: 'must' | 'should'; file: string; line: number; summary: string; to: 'builder' | 'pr'; addressed?: boolean }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
@@ -94,6 +95,11 @@ export function describe(e: JournalEntry): string {
       break;
     case 'check':
       what = `check (${e.reviewer}) ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
+      break;
+    case 'repro':
+      what = e.reproduced
+        ? `repro: tests fail on the base (${e.timed_out ? 'timed out' : `exit ${e.exit_code}`}): ${e.files.join(', ')}`
+        : `repro: no test fails without the change: ${e.reason}`;
       break;
     case 'checks':
       what = `checks on PR #${e.pr} ${e.state}: ${e.detail}`;

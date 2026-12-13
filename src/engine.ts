@@ -3,7 +3,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, matchesGlob, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
 import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
@@ -243,7 +243,7 @@ export interface Action {
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | null;
+  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | 'repro' | null;
   runner: string;
 }
 
@@ -253,6 +253,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   conflict: 'the pull request conflicts with the base branch and needs a rebase',
   behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
   carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
+  repro: 'the check passed, but no test you added or changed fails without your change',
   rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
   round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
@@ -345,6 +346,10 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const first = f.jobs[0]!;
     return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: write the result file as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
   }
+  if (f.kind === 'repro') {
+    const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'repro.log')}):\n\n${data('repro-log', tail(f.log, 200))}` : '';
+    return `This is a return: the check passed, but werk found no test that fails without your change. ${f.reason}. werk runs \`${ctx.config.verify.repro}\` on the base commit with the branch's test files (\`verify.tests\`) in place and expects it to fail. Add or change a test that fails without your change and passes with it. Do not change the code under test to make that happen.${log}\n\nCommits so far on the branch:\n\n${commits}`;
+  }
   // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
   if (f.kind === 'rebased') return '';
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
@@ -354,6 +359,15 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
 function readSpec(ctx: Ctx, job: Job): string {
   const p = join(ctx.store.jobDir(job.issue), 'spec.md');
   return data('spec', existsSync(p) ? readFileSync(p, 'utf8') : '(no spec)');
+}
+
+/** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none. */
+async function testChangesSection(ctx: Ctx, cwd: string, diffBase: string): Promise<string> {
+  const globs = ctx.config.verify.tests;
+  const changed = (await ctx.forge.changedStatus(cwd, diffBase)).filter((c) => c.status !== 'A' && globs.some((g) => matchesGlob(c.file, g)));
+  if (!changed.length) return '';
+  const list = changed.map((c) => (c.status === 'D' ? `- \`${c.file}\` (deleted)` : `- \`${c.file}\` (modified): \`git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD -- ${shellQuote(c.file)}\``)).join('\n');
+  return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n`;
 }
 
 async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
@@ -370,6 +384,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       const r = config.reviewers.find((x) => x.name === name);
       return r?.check === undefined || !existsSync(store.resultFile(n, 'review', name, job.worktree));
     });
+    const testChanges = todo.some((name) => config.reviewers.find((x) => x.name === name)?.check === undefined) ? await testChangesSection(ctx, cwd, diffBase) : '';
     return todo.map((name): Action => {
       const r = config.reviewers.find((x) => x.name === name);
       if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
@@ -389,6 +404,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
           branch: job.branch ?? '',
           spec: readSpec(ctx, job),
           diff_command: `git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD`,
+          test_changes: testChanges,
           gate: config.gate.command,
           skills: skillsLine(r.skills),
           result_file,
@@ -788,7 +804,53 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
   });
 }
 
-export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[] }> {
+/**
+ * The reproduction check: the branch's test files on the base commit must fail. Returns why they did not, or undefined when
+ * they fail there. Journals one `repro` entry; a git error throws.
+ */
+async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, env: NodeJS.ProcessEnv): Promise<{ reason: string; log: string } | undefined> {
+  const n = job.issue;
+  const { verify } = ctx.config;
+  const worktree = job.worktree!;
+  const t0 = Date.now();
+  const tests = (await ctx.forge.changedStatus(worktree, gated.base)).filter((c) => verify.tests.some((g) => matchesGlob(c.file, g)));
+  const files = tests.filter((c) => c.status !== 'D').map((c) => c.file);
+  if (!files.length) {
+    const reason = `the branch adds or changes no test file (verify.tests: ${verify.tests.join(', ')})`;
+    ctx.journal.append(n, { kind: 'repro', reproduced: false, files: [], duration_ms: Date.now() - t0, reason });
+    return { reason, log: '' };
+  }
+  const logFile = join(ctx.store.jobDir(n), 'repro.log');
+  const command = verify.repro!.replaceAll('{files}', () => files.map(shellQuote).join(' '));
+  const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) });
+  let result: { code: number | null; timedOut: boolean };
+  let cleanup: string | undefined;
+  try {
+    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...env, WERK_VERIFY: 'repro' }, 'reproduction check');
+  } finally {
+    try {
+      await ctx.forge.removeBaseCheckout(worktree, path);
+    } catch (e) {
+      cleanup = (e as Error).message;
+    }
+  }
+  const reproduced = result.code !== 0 || result.timedOut;
+  const reason = reproduced ? undefined : `with the branch's test files on the base commit ${gated.base.slice(0, 7)}, \`${command}\` passed: no test the branch added or changed fails without the change`;
+  ctx.journal.append(n, {
+    kind: 'repro',
+    reproduced,
+    files,
+    duration_ms: Date.now() - t0,
+    log: logFile,
+    ...(reason ? { reason } : {}),
+    ...(result.timedOut ? { timed_out: true as const } : {}),
+    ...(!result.timedOut && result.code !== null ? { exit_code: result.code } : {}),
+    ...(cleanup ? { cleanup_error: cleanup } : {}),
+  });
+  return reason === undefined ? undefined : { reason, log: tail(readFileSync(logFile, 'utf8'), 400) };
+}
+
+export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string }> {
   const job = jobOrFail(ctx, n);
   if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
@@ -822,13 +884,19 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     ...(timedOut ? { timed_out: true } : {}),
     ...(carried.length ? { carried: carried.map((c) => c.issue) } : {}),
   });
+  // Then the tests must show the change: the branch's test files fail on the base commit.
+  const rebaseKept = unchanged === true && job.feedback?.kind === 'rebased';
+  const repro =
+    pass && !carried.length && !rebaseKept && ctx.config.verify.repro !== undefined && (job.intake?.type === 'fix' || job.intake?.type === 'feature')
+      ? await reproCheck(ctx, job, gated, env)
+      : undefined;
   const log = readFileSync(logFile, 'utf8');
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
     // A pass back into review ends the builds that answer the last round: judge its findings now.
     const answering = current.review.answering;
-    if (pass && !carried.length && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
+    if (pass && !carried.length && !repro && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
       if (answering.head) {
         try {
@@ -843,9 +911,9 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}) });
   });
-  return { issue: n, pass: pass && !carried.length, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}) };
+  return { issue: n, pass: pass && !carried.length && !repro, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}) };
 }
 
 const CHECK_LINES = 100;
