@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string } }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -162,6 +162,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'gate':
+      if (event.pass && event.gated) job.gated = event.gated;
+      else delete job.gated;
       if (event.pass && event.carried?.length) {
         // The check passed, but the branch holds other unfinished jobs' commits: no push, back to build.
         job.counters.gate_attempts += 1;

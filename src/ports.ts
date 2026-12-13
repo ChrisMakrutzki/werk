@@ -59,6 +59,10 @@ export interface Forge {
   carriedBranches(worktree: string, branches: string[]): Promise<string[]>;
   /** Fetches the base from origin, then true when the branch in `worktree` contains `origin/<default>`. Git failing throws. */
   containsBase(worktree: string): Promise<boolean>;
+  /** `HEAD` of the worktree and `merge-base HEAD origin/<default>` (the newest base commit HEAD contains), as of the last fetch; fetches nothing. Git failing throws. */
+  revs(worktree: string): Promise<{ head: string; base: string }>;
+  /** Fetches `origin/<default>`, then returns its tip. Git failing throws. */
+  baseTip(worktree: string): Promise<string>;
   /** Rebases the branch in `worktree` onto `origin/<default>`. Returns the head from before; null when the rebase failed, after aborting it so the worktree is as it was. */
   rebaseOntoBase(worktree: string): Promise<{ from: string } | null>;
   /** True when the zero-context diffs `<merge-base of from and the base>..<from>` and `<base>..HEAD` (the branch's own added and removed lines before and after the rebase) are equal and not empty, ignoring `@@` and `index` lines; a git error is false. */
