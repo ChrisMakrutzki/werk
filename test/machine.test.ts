@@ -704,7 +704,69 @@ describe('transition', () => {
       const j = transition({ ...inRound(), counters: { gate_attempts: 0, review_rounds: 2 } }, { type: 'review', results: { code: changes }, head: 'abc' }, cfg).job;
       assert.equal(j.stage, 'needs-human');
       assert.equal(j.review.answering, undefined);
+  
+  describe('limits.stop_on_repeated_must', () => {
+    const on = config({ limits: { review_rounds: 5, stop_on_repeated_must: true } });
+    const prev = { reviewer: 'code', severity: 'must' as const, file: 'a.ts', line: 10, summary: 'old' };
+    const must = (file: string, line: number, severity: 'must' | 'should' = 'must') => ({ verdict: 'changes' as const, findings: [{ file, line, severity, summary: 'off by one\nmore' }] });
+    const round = (result: ReviewResult, over: Partial<Job['review']> = {}, cfg_ = on, rounds = 0, who = 'code') =>
+      transition({ ...job('review', { worktree: '/w', review: { verdicts: {}, pending: [who], unaddressed: [prev], ...over } }), counters: { gate_attempts: 0, review_rounds: rounds } }, { type: 'review', results: { [who]: result }, head: 'abc' }, cfg_).job;
+
+    it('a gate pass into review stores the unaddressed findings; without them the field is undefined', () => {
+      const gated = job('gate', { worktree: '/w', review: { verdicts: {}, pending: null, answering: { findings: [] } } });
+      assert.deepEqual(transition(gated, { type: 'gate', pass: true, log: '', unaddressed: [prev] }, on).job.review.unaddressed, [prev]);
+      assert.equal(transition(gated, { type: 'gate', pass: true, log: '' }, on).job.review.unaddressed, undefined);
     });
+
+    it('a repeat stops the job with a reason naming the finding', () => {
+      const j = round(must('a.ts', 12));
+      assert.equal(j.stage, 'needs-human');
+      assert.equal(j.left, 'review');
+      assert.equal(j.reason, 'reviewer code repeats a must finding the build did not address: a.ts:12 off by one');
+      assert.deepEqual(j.review.pending, ['code']);
+      assert.equal(j.review.answering, undefined);
+      assert.equal(j.review.unaddressed, undefined);
+      assert.equal(j.counters.review_rounds, 1);
+    });
+
+    const cases: [string, ReviewResult, Partial<Job['review']>][] = [
+      ['a line outside the window', must('a.ts', 14), {}],
+      ['a different file', must('b.ts', 10), {}],
+      ['a should finding', must('a.ts', 10, 'should'), {}],
+      ['nothing unaddressed', must('a.ts', 10), { unaddressed: [] }],
+      ['no unaddressed field', must('a.ts', 10), { unaddressed: undefined }],
+      ['P whole-file, F on a line', must('a.ts', 5), { unaddressed: [{ ...prev, line: 0 }] }],
+    ];
+    for (const [name, result, over] of cases) {
+      it(`no repeat: ${name}`, () => {
+        const j = round(result, over);
+        assert.equal(j.stage, 'build');
+        assert.ok(j.review.answering);
+        assert.equal(j.review.unaddressed, undefined);
+      });
+    }
+
+    it('no repeat: a different reviewer', () => {
+      const j = round(must('a.ts', 10), { unaddressed: [{ ...prev, reviewer: 'security' }] });
+      assert.equal(j.stage, 'build');
+    });
+
+    it('whole-file findings repeat each other', () => {
+      assert.equal(round(must('a.ts', 0), { unaddressed: [{ ...prev, line: 0 }] }).stage, 'needs-human');
+    });
+
+    it('the key off keeps today\'s behaviour', () => {
+      const j = round(must('a.ts', 12), {}, config({ limits: { review_rounds: 5, stop_on_repeated_must: false } }));
+      assert.equal(j.stage, 'build');
+      assert.equal(j.review.unaddressed, undefined);
+    });
+
+    it('the repeat reason wins over the rounds limit', () => {
+      const j = round(must('a.ts', 12), {}, config({ limits: { review_rounds: 2, stop_on_repeated_must: true } }), 1);
+      assert.match(j.reason!, /^reviewer code repeats a must finding/);
+    });
+  });
+  });
   });
 
   it('a reviewer that approves after a fix is not rerun', () => {

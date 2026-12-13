@@ -143,7 +143,7 @@ export const Config = z
       .strict()
       .prefault({}),
     limits: z
-      .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2), awaiting_review: z.number().int().positive().optional() })
+      .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2), awaiting_review: z.number().int().positive().optional(), stop_on_repeated_must: z.boolean().default(false) })
       .strict()
       .prefault({}),
     spec: z.object({ approval: z.enum(['none', 'human']).default('none') }).strict().prefault({}),

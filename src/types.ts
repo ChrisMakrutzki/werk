@@ -136,6 +136,8 @@ export interface Job {
     findings?: (ReviewFinding & { reviewer: string })[];
     /** Findings sent to the builder by the latest round, judged when the job next passes the gate into review; `head` is the branch head the reviewers saw. */
     answering?: { head?: string; findings: (ReviewFinding & { reviewer: string })[] };
+    /** `must` findings of the previous round that the build did not address; set on the gate pass into review, cleared when the round completes. */
+    unaddressed?: (ReviewFinding & { reviewer: string })[];
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

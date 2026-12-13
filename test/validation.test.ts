@@ -14,7 +14,7 @@ import { BASE_CONFIG, config } from './helpers.js';
 describe('config', () => {
   it('fills defaults', () => {
     const c = parseConfig({ ...BASE_CONFIG, limits: undefined });
-    assert.deepEqual(c.limits, { gate_attempts: 3, review_rounds: 2 });
+    assert.deepEqual(c.limits, { gate_attempts: 3, review_rounds: 2, stop_on_repeated_must: false });
     assert.equal(c.spec.approval, 'none');
     assert.equal(c.merge.auto, 'never');
     assert.equal(c.gate.timeout, 20 * 60e3);
