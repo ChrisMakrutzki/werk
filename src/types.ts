@@ -130,6 +130,8 @@ export interface Job {
     pending: string[] | null;
     /** Advisory reviewers reported failed in the current round; cleared when the round completes. */
     failed?: string[];
+    /** Reviewers whose results the last closed round used; replaced when a round closes, cleared when the next opens. A late report for one of them is counted, not rejected. */
+    counted?: string[];
     /** The current round follows werk's own rebase of the branch, not a builder turn; cleared when the round completes. */
     rebased?: boolean;
     /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder. */

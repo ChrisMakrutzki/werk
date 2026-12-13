@@ -241,6 +241,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
         job.stage = 'review';
         delete job.review.failed;
+        delete job.review.counted;
         delete job.review.answering;
         if (event.unaddressed?.length) job.review.unaddressed = event.unaddressed;
         else delete job.review.unaddressed;
@@ -298,6 +299,9 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         (job.review.posted ??= {})[name] = [...(job.review.posted[name] ?? []), ...fresh];
         effects.push(reviewComment(name, { ...event.results[name]!, findings: fresh }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
       }
+      const counted = pending.filter((name) => event.results[name]);
+      if (counted.length) job.review.counted = counted;
+      else delete job.review.counted;
       job.review.pending = null;
       delete job.review.failed;
       delete job.review.rebased;
