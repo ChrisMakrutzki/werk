@@ -22,7 +22,7 @@ A **job** is one issue on its way through the pipeline: one worktree, one branch
 
 | Stage | Who | Then |
 |---|---|---|
-| `intake` | agent | `accept` → `spec` · `needs-info` → question posted on the issue, wait · `reject` → reason posted, end |
+| `intake` | agent | `accept` → `spec` · `needs-info` → question posted on the issue, wait · `reject` (spam, out of scope, or a duplicate of a listed open issue or werk job, message `Duplicate of #N`) → reason posted, end |
 | `spec` | agent | spec posted on the issue → `spec-review` when `spec.approval = "human"`, else `build` |
 | `spec-review` | person | card moved to the approved status → `build` |
 | `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
@@ -304,7 +304,7 @@ A review round reported without `--reviewer` carries none. `werk log` shows it o
 
 ### Prompts
 
-One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list. `intake.md` and `spec.md` take `{{base}}` (`origin/<base>`, which `werk next` fetched; the agent reads code there, since the main checkout may lag); a project copy without `{{base}}` gets no hint.
+One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list. `intake.md` also takes `{{others}}`: the other open board issues (not done or rejected) and werk's in-flight jobs with their branches and PRs, so intake can reject a duplicate; a project copy without `{{others}}` gets no list. `intake.md` and `spec.md` take `{{base}}` (`origin/<base>`, which `werk next` fetched; the agent reads code there, since the main checkout may lag); a project copy without `{{base}}` gets no hint.
 
 ### Reviewer lanes
 

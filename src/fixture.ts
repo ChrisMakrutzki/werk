@@ -58,6 +58,16 @@ export class FixtureSource implements Source {
     const all = await Promise.all(ns.map((n) => this.get(n)));
     return all.filter((i) => i.open && i.status === 'ready');
   }
+  async open(): Promise<{ number: number; title: string; status: Status | null }[]> {
+    const dir = join(this.dir, 'issues');
+    if (!existsSync(dir)) return [];
+    const ns = readdirSync(dir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => Number(f.slice(0, -5)))
+      .sort((a, b) => a - b);
+    const all = await Promise.all(ns.map((n) => this.get(n)));
+    return all.filter((i) => i.open).map((i) => ({ number: i.number, title: i.title, status: i.status }));
+  }
   async get(n: number): Promise<Issue> {
     const { sticky: _, open, ...i } = this.read(n);
     return { ...i, open: open ?? true, number: n };

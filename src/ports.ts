@@ -5,6 +5,8 @@ import type { Issue, Status } from './types.js';
 export interface Source {
   /** Items in the ready status, board order. */
   ready(): Promise<Issue[]>;
+  /** Open issues on the board in this repo, any status, by number. */
+  open(): Promise<{ number: number; title: string; status: Status | null }[]>;
   get(n: number): Promise<Issue>;
   setStatus(n: number, status: Status): Promise<void>;
   comment(n: number, body: string): Promise<void>;

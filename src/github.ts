@@ -79,7 +79,7 @@ const ISSUE_QUERY = `query($owner:String!,$name:String!,$n:Int!,$field:String!){
 
 const ITEMS_QUERY = `query($id:ID!,$field:String!,$after:String){node(id:$id){... on ProjectV2{items(first:100,after:$after){
   pageInfo{hasNextPage endCursor}
-  nodes{id fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}} content{... on Issue{number state repository{nameWithOwner}}}}
+  nodes{id fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}} content{... on Issue{number title state repository{nameWithOwner}}}}
 }}}}`;
 
 interface IssueNode {
@@ -97,7 +97,7 @@ interface ItemsPage {
   node: {
     items: {
       pageInfo: { hasNextPage: boolean; endCursor: string | null };
-      nodes: { id: string; fieldValueByName: { name: string } | null; content: { number?: number; state?: string; repository?: { nameWithOwner: string } } | null }[];
+      nodes: { id: string; fieldValueByName: { name: string } | null; content: { number?: number; title?: string; state?: string; repository?: { nameWithOwner: string } } | null }[];
     };
   };
 }
@@ -141,11 +141,12 @@ export class GitHubSource implements Source {
     return matches.find((s) => s === 'ready' || s === 'approved') ?? matches[0] ?? null;
   }
 
-  async ready(): Promise<Issue[]> {
+  /** Open issues of this repo on the board, in board order, with their werk status. */
+  private async items(): Promise<{ number: number; title: string; status: Status | null }[]> {
     const { projectId } = await this.board();
     const { owner, name } = await this.repoName();
     const repo = `${owner}/${name}`;
-    const ready: number[] = [];
+    const found: { number: number; title: string; status: Status | null }[] = [];
     let after: string | null = null;
     for (;;) {
       const page: ItemsPage = await graphql<ItemsPage>(ITEMS_QUERY, { id: projectId, field: this.cfg.status_field, after });
@@ -153,12 +154,21 @@ export class GitHubSource implements Source {
         const c = item.content;
         if (c?.number === undefined || c.state !== 'OPEN' || c.repository?.nameWithOwner !== repo) continue;
         this.itemIds.set(c.number, item.id);
-        if (this.toStatus(item.fieldValueByName?.name) === 'ready') ready.push(c.number);
+        found.push({ number: c.number, title: c.title ?? '', status: this.toStatus(item.fieldValueByName?.name) });
       }
       if (!page.node.items.pageInfo.hasNextPage) break;
       after = page.node.items.pageInfo.endCursor;
     }
-    return Promise.all(ready.map((n) => this.get(n)));
+    return found;
+  }
+
+  async ready(): Promise<Issue[]> {
+    const ready = (await this.items()).filter((i) => i.status === 'ready');
+    return Promise.all(ready.map((i) => this.get(i.number)));
+  }
+
+  async open(): Promise<{ number: number; title: string; status: Status | null }[]> {
+    return (await this.items()).sort((a, b) => a.number - b.number);
   }
 
   async get(n: number): Promise<Issue> {
