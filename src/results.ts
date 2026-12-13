@@ -76,6 +76,13 @@ export const ReviewResult = z
   });
 export type ReviewResult = z.infer<typeof ReviewResult>;
 
+/** What a project's mutation command writes to `{out}`; extra properties are allowed. */
+export const MutationResult = z.object({
+  mutants: z.number().int().nonnegative(),
+  survived: z.array(z.object({ file: z.string(), line: z.number().int().positive(), description: z.string().min(1) })),
+});
+export type MutationResult = z.infer<typeof MutationResult>;
+
 export const RESULT_SCHEMAS = {
   intake: IntakeResult,
   spec: SpecResult,

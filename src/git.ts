@@ -117,28 +117,45 @@ export class GitHubForge implements Forge {
   }
 
   async changedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]> {
+    return this.diffRanges(worktree, from, 'old');
+  }
+
+  async addedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]> {
+    return this.diffRanges(worktree, from, 'new');
+  }
+
+  /** The hunk ranges of `git diff -U0 --no-renames <from> HEAD` on one side; an empty new-side hunk yields nothing. */
+  private async diffRanges(worktree: string, from: string, side: 'old' | 'new'): Promise<{ file: string; start: number; end: number }[]> {
     const out = await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD');
     const ranges: { file: string; start: number; end: number }[] = [];
     let file: string | null = null;
-    // Only the `--- ` line of a file's header names its path; inside a hunk a deleted `-- ...` line prints the same way.
+    // Only the `--- ` (old) or `+++ ` (new) line of a file's header names its path; inside a hunk a changed `-- ...` or `++ ...` line prints the same way.
     let inHeader = false;
+    const mark = side === 'old' ? '--- ' : '+++ ';
+    const none = side === 'old' ? '--- /dev/null' : '+++ /dev/null';
+    const prefix = side === 'old' ? /^--- a\// : /^\+\+\+ b\//;
+    const header = side === 'old' ? /^@@ -(\d+)(?:,(\d+))? / : /^@@ -\S+ \+(\d+)(?:,(\d+))? /;
     for (const line of out.split('\n')) {
       if (line.startsWith('diff --git ')) {
         inHeader = true;
         file = null;
         continue;
       }
-      if (inHeader && line.startsWith('--- ')) {
-        file = line === '--- /dev/null' ? null : line.replace(/^--- a\//, '').replace(/\t.*$/, '');
+      if (inHeader && line.startsWith(mark)) {
+        file = line === none ? null : line.replace(prefix, '').replace(/\t.*$/, '');
         continue;
       }
-      const m = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
+      const m = header.exec(line);
       if (!m) continue;
       inHeader = false;
       if (file === null) continue;
       const start = Number(m[1]);
       const len = m[2] === undefined ? 1 : Number(m[2]);
-      ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });
+      if (side === 'new') {
+        if (len > 0) ranges.push({ file, start, end: start + len - 1 });
+      } else {
+        ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });
+      }
     }
     return ranges;
   }
