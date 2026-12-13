@@ -40,6 +40,11 @@ rejected = "Rejected"
 command = ""                         # the project's checks, run in the worktree; exit 0 passes
 timeout = "20m"                      # WERK_ISSUE is set while it runs
 
+[verify]                             # optional: evidence that the tests catch the change (fix and feature jobs)
+# tests = ["**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/test_*.*", "**/__tests__/**", "test/**", "tests/**"]   # globs for test files; these are the defaults
+# repro = "[ -d node_modules ] || npm ci --silent; npm test"   # run on the base commit with the branch's test files in place; it must fail there. {files}: those test files. Unset: no reproduction check
+# timeout = "10m"                    # default: gate.timeout; WERK_ISSUE and WERK_VERIFY=repro are set while it runs
+
 [limits]
 gate_attempts = 3                    # failed gates before needs-human
 review_rounds = 2                    # review rounds asking for changes before needs-human

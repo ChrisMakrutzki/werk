@@ -1,11 +1,23 @@
 // Real git, worktree and pull-request adapters.
 
-import { existsSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { type ExecError, run, runJson } from './exec.js';
 import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 
 const git = (cwd: string, ...args: string[]) => run('git', ['-C', cwd, ...args]);
+
+/** A file's bytes at HEAD: `git show` as a buffer, so binary files survive. */
+function showHead(cwd: string, file: string): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    execFile('git', ['-C', cwd, 'show', `HEAD:${file}`], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) reject(new Error(`git show HEAD:${file} failed: ${stderr.toString().trim() || err.message}`));
+      else resolve(stdout);
+    });
+  });
+}
 
 /** Pull requests via gh, branches via git. `root` is the main checkout. */
 export class GitHubForge implements Forge {
@@ -142,6 +154,45 @@ export class GitHubForge implements Forge {
       if (theirs.some((sha) => mine.has(sha))) carried.push(branch);
     }
     return carried;
+  }
+
+  async changedStatus(worktree: string, base: string): Promise<{ status: 'A' | 'M' | 'D'; file: string }[]> {
+    const out = await git(worktree, 'diff', '--name-status', '--no-renames', '-z', `${base}...HEAD`);
+    const parts = out.split('\0');
+    const files: { status: 'A' | 'M' | 'D'; file: string }[] = [];
+    for (let i = 0; i + 1 < parts.length; i += 2) {
+      const status = parts[i]!.charAt(0);
+      // Without renames, a type change or a copy is still a change to an existing file.
+      files.push({ status: status === 'A' || status === 'D' ? status : 'M', file: parts[i + 1]! });
+    }
+    return files;
+  }
+
+  async baseCheckout(worktree: string, base: string, overlay: { write: string[]; remove: string[] }): Promise<string> {
+    const path = mkdtempSync(join(tmpdir(), 'werk-base-'));
+    try {
+      await git(worktree, 'worktree', 'add', '--detach', '--quiet', path, base);
+      for (const file of overlay.write) {
+        const target = join(path, file);
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, await showHead(worktree, file));
+      }
+      for (const file of overlay.remove) rmSync(join(path, file), { force: true });
+      return path;
+    } catch (e) {
+      await this.removeBaseCheckout(worktree, path).catch(() => undefined);
+      throw e;
+    }
+  }
+
+  async removeBaseCheckout(worktree: string, path: string): Promise<void> {
+    try {
+      await git(worktree, 'worktree', 'remove', '--force', path);
+    } finally {
+      // A checkout git never registered (the add failed) is only a directory.
+      rmSync(path, { recursive: true, force: true });
+      await git(worktree, 'worktree', 'prune').catch(() => undefined);
+    }
   }
 
   async fetchBase(): Promise<void> {

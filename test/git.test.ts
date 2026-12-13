@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -184,5 +184,64 @@ describe('GitHubForge changedRanges and head', () => {
   it('throws when git fails', async () => {
     const wt = scenario('ranges-bad', () => {});
     await assert.rejects(forge.changedRanges(wt, 'deadbeefdeadbeef'));
+  });
+});
+
+describe('GitHubForge base checkout', () => {
+  it('lists the changes with status, without renames', async () => {
+    const wt = scenario('status', () => {});
+    mkdirSync(join(wt, 'test'));
+    commit(wt, 'test/new.test.ts', 'n\n', 'add');
+    git(wt, 'rm', '-q', 'feature.txt');
+    git(wt, 'commit', '-q', '-m', 'rm');
+    const got = await forge.changedStatus(wt, 'origin/main');
+    assert.deepEqual(
+      got.sort((a, b) => a.file.localeCompare(b.file)),
+      [
+        { status: 'D', file: 'feature.txt' },
+        { status: 'A', file: 'test/new.test.ts' },
+      ],
+    );
+  });
+
+  it('checks out the base with the branch\'s tests over it, and removes it', async () => {
+    const wt = scenario('checkout', () => {});
+    const base = git(wt, 'rev-parse', 'origin/main');
+    // On the base: a.test.ts (v1) and b.test.ts; the branch changes a, deletes b, adds c and changes feature code.
+    git(wt, 'checkout', '-q', 'main');
+    mkdirSync(join(wt, 'test'));
+    commit(wt, 'test/a.test.ts', 'v1\n', 'a');
+    commit(wt, 'test/b.test.ts', 'b\n', 'b');
+    git(wt, 'push', '-q', 'origin', 'main');
+    git(wt, 'fetch', '-q', 'origin', 'main');
+    const tip = git(wt, 'rev-parse', 'origin/main');
+    assert.notEqual(tip, base);
+    git(wt, 'checkout', '-q', '-b', 'branch2');
+    commit(wt, 'test/a.test.ts', 'v2\n', 'a2');
+    git(wt, 'rm', '-q', 'test/b.test.ts');
+    mkdirSync(join(wt, 'test', 'deep'));
+    commit(wt, 'test/deep/c.test.ts', 'c\n', 'c');
+    commit(wt, 'src.ts', 'code\n', 'code');
+
+    const path = await forge.baseCheckout(wt, tip, { write: ['test/a.test.ts', 'test/deep/c.test.ts'], remove: ['test/b.test.ts'] });
+    try {
+      assert.ok(!path.startsWith(wt), 'outside the job worktree');
+      assert.equal(git(path, 'rev-parse', 'HEAD'), tip);
+      assert.equal(readFileSync(join(path, 'test/a.test.ts'), 'utf8'), 'v2\n');
+      assert.equal(readFileSync(join(path, 'test/deep/c.test.ts'), 'utf8'), 'c\n');
+      assert.equal(existsSync(join(path, 'test/b.test.ts')), false);
+      assert.equal(existsSync(join(path, 'src.ts')), false, 'nothing else from the branch');
+    } finally {
+      await forge.removeBaseCheckout(wt, path);
+    }
+    assert.equal(existsSync(path), false);
+    assert.equal(git(wt, 'worktree', 'list').includes(path), false);
+  });
+
+  it('removes what it made and throws when the base is unknown', async () => {
+    const wt = scenario('checkout-bad', () => {});
+    const before = git(wt, 'worktree', 'list');
+    await assert.rejects(forge.baseCheckout(wt, 'deadbeefdeadbeef', { write: [], remove: [] }));
+    assert.equal(git(wt, 'worktree', 'list'), before);
   });
 });

@@ -98,7 +98,9 @@ export type Feedback =
   /** werk rebased the branch onto the moved base itself; `from` is the head before the rebase. */
   | { kind: 'rebased'; from: string }
   /** The branch holds commits of other unfinished jobs' branches. */
-  | { kind: 'carried'; jobs: { issue: number; branch: string }[] };
+  | { kind: 'carried'; jobs: { issue: number; branch: string }[] }
+  /** The check passed, but no test the branch added or changed fails on the base commit. */
+  | { kind: 'repro'; reason: string; log: string };
 
 export interface Job {
   issue: number;

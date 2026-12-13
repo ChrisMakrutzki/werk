@@ -67,6 +67,9 @@ const Flag = z.unknown().transform((v, ctx): { name: string; when?: string } => 
   return z.NEVER;
 });
 
+/** Globs (repo-relative) of the files that count as tests. */
+export const DEFAULT_TEST_GLOBS = ['**/*.test.*', '**/*.spec.*', '**/*_test.*', '**/test_*.*', '**/__tests__/**', 'test/**', 'tests/**'];
+
 const Reviewer = z
   .object({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'reviewer name must be lowercase letters, digits and dashes'),
@@ -120,6 +123,16 @@ export const Config = z
     agents: z.record(z.string(), Profile),
     source: Source,
     gate: z.object({ command: z.string().min(1), timeout: Duration.default(20 * 60e3) }).strict(),
+    verify: z
+      .object({
+        tests: z.array(z.string()).default(DEFAULT_TEST_GLOBS),
+        /** Run on the base commit with the branch's test files in place; unset: no reproduction check. */
+        repro: z.string().min(1).optional(),
+        /** Defaults to gate.timeout. */
+        timeout: Duration.optional(),
+      })
+      .strict()
+      .prefault({}),
     limits: z
       .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2), awaiting_review: z.number().int().positive().optional() })
       .strict()
