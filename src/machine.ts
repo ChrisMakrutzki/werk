@@ -25,6 +25,16 @@ export type Event =
 export const FINDING_WINDOW = 3;
 
 /** The first finding of this round that repeats an unaddressed `must` of the previous round: same reviewer, same file, same line window. */
+function sameSpot(a: { line: number }, b: { line: number }): boolean {
+  return a.line <= 0 || b.line <= 0 ? a.line <= 0 && b.line <= 0 : Math.abs(a.line - b.line) <= FINDING_WINDOW;
+}
+
+/** The findings of `reviewer` that match none werk already posted to the PR for this job: same file, line window and first summary line. */
+export function unposted(job: Job, reviewer: string, findings: ReviewFinding[]): ReviewFinding[] {
+  const posted = job.review.posted?.[reviewer] ?? [];
+  return findings.filter((f) => !posted.some((p) => p.file === f.file && sameSpot(f, p) && p.summary.split('\n')[0] === f.summary.split('\n')[0]));
+}
+
 export function repeatedMust(findings: (ReviewFinding & { reviewer: string })[], unaddressed: (ReviewFinding & { reviewer: string })[]) {
   return findings.find(
     (f) =>
@@ -34,7 +44,7 @@ export function repeatedMust(findings: (ReviewFinding & { reviewer: string })[],
         (p) =>
           p.reviewer === f.reviewer &&
           p.file === f.file &&
-          (f.line <= 0 || p.line <= 0 ? f.line <= 0 && p.line <= 0 : Math.abs(f.line - p.line) <= FINDING_WINDOW),
+          sameSpot(f, p),
       ),
   );
 }
@@ -252,6 +262,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       const missing = pending.filter((name) => !event.results[name] && !(isAdvisory(config, name) && failed.includes(name)));
       if (missing.length) throw new TransitionError(`review results missing for: ${missing.join(', ')}`);
       const blocking = pending.filter((name) => !isAdvisory(config, name));
+      // What was posted before this round: every finding of the round is compared against it, not against the round's own.
+      const before = { ...job, review: { ...job.review, posted: { ...job.review.posted } } };
       const findings: Extract<Feedback, { kind: 'review' }>['findings'] = [];
       for (const name of blocking) {
         const r = event.results[name]!;
@@ -271,13 +283,20 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       for (const { name } of config.reviewers) {
         const r = event.results[name];
         if (!pending.includes(name) || !r || !r.findings.length) continue;
-        if (isAdvisory(config, name)) effects.push(advisoryComment(name, r));
-        else if (r.verdict === 'approve') effects.push(approvalComment(name, r));
+        if (!isAdvisory(config, name) && r.verdict !== 'approve') continue;
+        const fresh = unposted(before, name, r.findings);
+        if (!fresh.length) continue;
+        const shown = { ...r, findings: fresh };
+        effects.push(isAdvisory(config, name) ? advisoryComment(name, shown) : approvalComment(name, shown));
+        (job.review.posted ??= {})[name] = [...(job.review.posted[name] ?? []), ...fresh];
       }
       for (const { name } of config.reviewers) {
         const outside = event.outside?.[name];
         if (!pending.includes(name) || isAdvisory(config, name) || !outside?.length) continue;
-        effects.push(reviewComment(name, { ...event.results[name]!, findings: outside }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
+        const fresh = unposted(before, name, outside);
+        if (!fresh.length) continue;
+        (job.review.posted ??= {})[name] = [...(job.review.posted[name] ?? []), ...fresh];
+        effects.push(reviewComment(name, { ...event.results[name]!, findings: fresh }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
       }
       job.review.pending = null;
       delete job.review.failed;

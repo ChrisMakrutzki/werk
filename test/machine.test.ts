@@ -610,6 +610,75 @@ const keptCode = { reviewer: 'code', ...shouldFinding };
 const inReview = (over: Partial<Job['review']> = {}) =>
   job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'], ...over } });
 
+const postedRow = { ...shouldFinding, line: 5, summary: 'rename\nsecond line' };
+const newFinding = { file: 'b.ts', line: 9, severity: 'should' as const, summary: 'extract' };
+const reposted = (over: Partial<typeof shouldFinding>, posted = [postedRow]): Row => ({
+  name: `blocking approve with ${JSON.stringify(over)} against a posted finding → posted again`,
+  from: inReview({ pending: ['code'], posted: { code: posted } }),
+  event: { type: 'review', results: { code: { verdict: 'approve', findings: [{ ...shouldFinding, ...over }] } } },
+  to: 'ready-to-merge',
+  effects: ['pr-comment', 'pr-ready'],
+  check: (j) => assert.equal(j.review.posted!.code!.length, 2),
+});
+
+rows.push(
+  {
+    name: 'blocking approve repeating a posted finding → no comment, posted unchanged, finding kept for status',
+    from: inReview({ pending: ['code'], posted: { code: [postedRow] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding] } } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => {
+      assert.deepEqual(j.review.posted, { code: [postedRow] });
+      assert.deepEqual(j.review.findings, [keptCode]);
+    },
+  },
+  {
+    name: 'blocking approve with a posted and a new finding → comment lists only the new one, both posted',
+    from: inReview({ pending: ['code'], posted: { code: [postedRow] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding, newFinding] } } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j, e) => {
+      assert.deepEqual(e[0], { type: 'pr-comment', reviewer: 'code', verdict: 'approve', findings: 1, body: '**werk** · review `code`: approve\n\n- [should] b.ts:9: extract' });
+      assert.deepEqual(j.review.posted, { code: [postedRow, newFinding] });
+    },
+  },
+  {
+    name: 'blocking approve with findings and nothing posted → comment, findings recorded as posted',
+    from: inReview({ pending: ['code'] }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding] } } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j) => assert.deepEqual(j.review.posted, { code: [shouldFinding] }),
+  },
+  {
+    name: 'advisory reviewer repeating a posted finding → no comment',
+    from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'perf'], posted: { perf: [postedRow] } } }),
+    event: { type: 'review', results: { code: approve, perf: { verdict: 'approve', findings: [shouldFinding] } } },
+    config: advCfg,
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+  },
+  {
+    name: 'outside finding repeating a posted one → no outside comment',
+    from: inReview({ pending: ['code'], posted: { code: [postedRow] } }),
+    event: { type: 'review', results: { code: approve }, outside: { code: [shouldFinding] } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+  },
+  {
+    name: 'a finding posted by another reviewer does not match',
+    from: inReview({ pending: ['code'], posted: { ux: [postedRow] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [shouldFinding] } } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+  },
+  reposted({ line: 9 }),
+  reposted({ file: 'other.ts' }),
+  reposted({ summary: 'different' }),
+);
+
 rows.push(
   {
     name: 'blocking approve with a should finding, other approves clean → ready-to-merge, finding kept on the job',
