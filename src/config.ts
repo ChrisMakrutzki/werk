@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { z } from 'zod';
 import { STATUSES } from './types.js';
@@ -120,6 +120,13 @@ export const Config = z
     concurrency: z.number().int().positive().default(3),
     runner: z.enum(['auto', 'pal', 'plain']).default('auto'),
     branch: z.string().default('{type}/{slug}-#{issue}'),
+    conventions: z
+      .array(
+        z.string().min(1).refine((p) => !isAbsolute(p) && !/^[a-zA-Z]:/.test(p) && !p.split(/[\\/]/).includes('..'), {
+          message: 'a path inside the repo, relative to its root',
+        }),
+      )
+      .default([]),
     agents: z.record(z.string(), Profile),
     source: Source,
     gate: z.object({ command: z.string().min(1), timeout: Duration.default(20 * 60e3) }).strict(),

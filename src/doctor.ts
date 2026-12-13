@@ -1,6 +1,6 @@
 // werk doctor: every precondition, each failure named.
 
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { type Config, ConfigError, loadConfig } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
@@ -112,6 +112,14 @@ export function flagCheck(config: Config): Check {
   return { name: 'flags', ok: true, warn: true, detail };
 }
 
+/** Warns about conventions files missing from the main checkout; they may arrive later, so it never fails. */
+export function conventionsCheck(config: Config, root: string): Check {
+  if (!config.conventions.length) return { name: 'conventions', ok: true, detail: 'no conventions files' };
+  const missing = config.conventions.filter((p) => !existsSync(join(root, p)));
+  if (!missing.length) return { name: 'conventions', ok: true, detail: config.conventions.join(', ') };
+  return { name: 'conventions', ok: true, warn: true, detail: `not found in ${root}: ${missing.join(', ')}` };
+}
+
 async function ignoredCheck(root: string): Promise<Check> {
   const notIgnored: string[] = [];
   for (const p of ['.werk/state/', '.werk/config.local.toml']) {
@@ -161,7 +169,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(...reproCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config));
+  checks.push(...reproCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;

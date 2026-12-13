@@ -4,6 +4,7 @@
 concurrency = 3                      # jobs working at once
 runner = "auto"                      # auto | pal | plain
 branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
+conventions = ["CLAUDE.md"]          # files the builder and code reviewer read first
 
 # Agent profiles, named by role. Each has exactly one of:
 #   model   = passed untouched to the driver, which starts its own subagent with it

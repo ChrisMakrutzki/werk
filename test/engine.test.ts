@@ -128,6 +128,45 @@ describe('intake prompt: other open issues and jobs', () => {
   });
 });
 
+describe('conventions in prompts', () => {
+  const over = { conventions: ['CLAUDE.md', 'docs/STYLE.md'] };
+  const prompts = async (cfg: Record<string, unknown>) => {
+    writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready' }));
+    writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
+    const ctx: Ctx = makeCtx(root, config({ ...cfg, reviewers: [{ name: 'code', agent: 'fast' }, { name: 'ux', agent: 'fast' }] }));
+    const wt = join(root, 'wt-#7');
+    mkdirSync(wt, { recursive: true });
+    const job: Job = { ...newJob(7), stage: 'build', branch: 'fix/x-#7', worktree: wt, prText: { pr_title: 'T', pr_body: 'B' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } };
+    ctx.store.save(job);
+    const build = readFileSync((await next(ctx, 7))[0]!.prompt_file!, 'utf8');
+    ctx.store.save({ ...job, stage: 'review', review: { ...job.review, pending: ['code', 'ux'] } });
+    const review = Object.fromEntries((await next(ctx, 7)).map((a) => [a.reviewer!, readFileSync(a.prompt_file!, 'utf8')]));
+    return { build, code: review.code!, ux: review.ux! };
+  };
+
+  it('lists the files in the build prompt and the code reviewer prompt, in order', async () => {
+    const p = await prompts(over);
+    for (const text of [p.build, p.code]) {
+      assert.match(text, /## Conventions/);
+      assert.ok(text.indexOf('`CLAUDE.md`') < text.indexOf('`docs/STYLE.md`'));
+      assert.ok(text.indexOf('`CLAUDE.md`') > 0);
+    }
+    assert.match(p.build, /Read them before you change anything, and follow them/);
+    assert.match(p.code, /Read them before you review/);
+    assert.match(p.code, /names the file and the rule it breaks/);
+  });
+
+  it('leaves other agent reviewers alone', async () => {
+    const p = await prompts(over);
+    assert.doesNotMatch(p.ux, /## Conventions|CLAUDE\.md/);
+  });
+
+  it('leaves every prompt without a trace when none are configured', async () => {
+    const p = await prompts({});
+    for (const text of [p.build, p.code, p.ux]) assert.doesNotMatch(text, /## Conventions|CLAUDE\.md/);
+  });
+});
+
 describe('one auto-merge per next pass', () => {
   it('a second matching job stays in ready-to-merge and merges on the next pass', async () => {
     writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
