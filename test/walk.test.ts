@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../src/engine.js';
+import { newJob } from '../src/types.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 
@@ -1507,5 +1508,41 @@ describe('needs-human resume', () => {
     const [b] = ok('next', '--only', '30');
     assert.equal(b.result_file, a.result_file);
     assert.equal(ok('report', '30').stage, 'gate');
+  });
+});
+
+describe('limits.awaiting_review', () => {
+  let outer: string;
+  const text = (...args: string[]) => spawnSync(process.execPath, [CLI, '-C', root, ...args], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } }).stdout;
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-cap-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), `${CONFIG}\n[limits]\nawaiting_review = 2\n`);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'prs'), { recursive: true });
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    for (const n of [12, 15]) {
+      addIssue(n, 'ready_to_merge');
+      write(join(fixture(), 'prs', `${n}00.json`), { number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'pending' });
+      write(join(root, '.werk', 'state', `${n}.json`), {
+        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: join(fixture(), 'worktrees', `w-#${n}`), pr: { number: n * 100, url: 'u' },
+        intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'high', flags: [] },
+      });
+    }
+    addIssue(20, 'ready');
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('holds the claim, says so in status and the log, and keeps status --json an array', () => {
+    ok('next');
+    assert.equal(issue(20).status, 'ready');
+    assert.ok(Array.isArray(ok('status')));
+    assert.match(text('status').trimEnd(), /\nclaiming paused: 2 PRs wait for a person \(#12, #15\), limits\.awaiting_review = 2$/);
+    assert.match(text('log', '20'), /waiting on #12, #15: limits\.awaiting_review \(2\) reached, PRs wait for a person/);
   });
 });
