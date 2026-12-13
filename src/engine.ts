@@ -835,7 +835,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
   const logFile = join(ctx.store.jobDir(n), 'repro.log');
   const command = verify.repro!.replaceAll('{files}', () => files.map(shellQuote).join(' '));
   const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) });
-  let result: { code: number | null; timedOut: boolean };
+  let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
   try {
     result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...env, WERK_VERIFY: 'repro' }, 'reproduction check');
@@ -857,6 +857,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
     ...(reason ? { reason } : {}),
     ...(result.timedOut ? { timed_out: true as const } : {}),
     ...(!result.timedOut && result.code !== null ? { exit_code: result.code } : {}),
+    ...(!result.timedOut && result.code === null && result.signal ? { signal: result.signal } : {}),
     ...(cleanup ? { cleanup_error: cleanup } : {}),
   });
   return reason === undefined ? undefined : { reason, log: tail(readFileSync(logFile, 'utf8'), 400) };
