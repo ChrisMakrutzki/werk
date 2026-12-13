@@ -10,10 +10,10 @@ import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { Journal, type JournalEvent } from './journal.js';
-import { type Effect, type Event, isAdvisory, transition } from './machine.js';
+import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
-import { MutationResult, parseResult, type ReviewResult, resultJsonSchema } from './results.js';
+import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
@@ -999,6 +999,7 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
     // A pass back into review ends the builds that answer the last round: judge its findings now.
     const answering = current.review.answering;
+    const unaddressed: (ReviewFinding & { reviewer: string })[] = [];
     if (pass && !carried.length && !repro && !mutationRun && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
       if (answering.head) {
@@ -1010,11 +1011,12 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
       }
       for (const f of answering.findings) {
         const addressed = findingAddressed(f, ranges);
+        if (f.severity === 'must' && addressed === false) unaddressed.push(f);
         ctx.journal.append(n, { ...findingEntry(f.reviewer, f, 'builder'), ...(addressed === undefined ? {} : { addressed }) });
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}) });
   });
   return { issue: n, pass: pass && !carried.length && !repro && !mutationRun, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}), ...(mutationLine !== undefined ? { mutation: mutationLine } : {}) };
 }
@@ -1161,7 +1163,6 @@ export function status(ctx: Ctx, all = false, since?: number) {
   }));
 }
 
-const FINDING_WINDOW = 3;
 type Range = { file: string; start: number; end: number };
 
 /** Whether the build's diff touched a finding's lines: true or false; undefined when it cannot be told (no file, or no ranges because git failed or no head was kept). */

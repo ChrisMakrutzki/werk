@@ -2,7 +2,7 @@
 // The caller performs the effects; nothing here touches the world.
 
 import type { Config } from './config.js';
-import type { BuildResult, IntakeResult, ReviewResult, SpecResult } from './results.js';
+import type { BuildResult, IntakeResult, ReviewFinding, ReviewResult, SpecResult } from './results.js';
 import type { Feedback, Job, Stage } from './types.js';
 
 export type Event =
@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -20,6 +20,24 @@ export type Event =
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
   | { type: 'resume' };
+
+/** A finding counts as addressed when a build hunk lies within this many lines of it. */
+export const FINDING_WINDOW = 3;
+
+/** The first finding of this round that repeats an unaddressed `must` of the previous round: same reviewer, same file, same line window. */
+export function repeatedMust(findings: (ReviewFinding & { reviewer: string })[], unaddressed: (ReviewFinding & { reviewer: string })[]) {
+  return findings.find(
+    (f) =>
+      f.severity === 'must' &&
+      f.file !== '' &&
+      unaddressed.some(
+        (p) =>
+          p.reviewer === f.reviewer &&
+          p.file === f.file &&
+          (f.line <= 0 || p.line <= 0 ? f.line <= 0 && p.line <= 0 : Math.abs(f.line - p.line) <= FINDING_WINDOW),
+      ),
+  );
+}
 
 export type Effect =
   | { type: 'comment'; body: string }
@@ -214,6 +232,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.stage = 'review';
         delete job.review.failed;
         delete job.review.answering;
+        if (event.unaddressed?.length) job.review.unaddressed = event.unaddressed;
+        else delete job.review.unaddressed;
         job.review.pending = rerunReviewers(job, config) ?? (afterConflict ? ['code'] : null);
       } else {
         job.counters.gate_attempts += 1;
@@ -262,9 +282,15 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.stage = 'ready-to-merge';
         break;
       }
+      const previous = job.review.unaddressed ?? [];
+      delete job.review.unaddressed;
       job.counters.review_rounds += 1;
       job.feedback = { kind: 'review', findings };
-      if (job.counters.review_rounds >= config.limits.review_rounds) {
+      const repeat = config.limits.stop_on_repeated_must ? repeatedMust(findings, previous) : undefined;
+      if (repeat) {
+        job.review.pending = rerunReviewers(job, config);
+        needsHuman(job, 'review', `reviewer ${repeat.reviewer} repeats a must finding the build did not address: ${repeat.file}:${repeat.line} ${repeat.summary.split('\n')[0]}`);
+      } else if (job.counters.review_rounds >= config.limits.review_rounds) {
         // Keep the reviewers to rerun so resume returns to the same review.
         job.review.pending = rerunReviewers(job, config);
         needsHuman(job, 'review', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);

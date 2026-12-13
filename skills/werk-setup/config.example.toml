@@ -50,6 +50,7 @@ timeout = "20m"                      # WERK_ISSUE is set while it runs
 [limits]
 gate_attempts = 3                    # failed gates before needs-human
 review_rounds = 2                    # review rounds asking for changes before needs-human
+stop_on_repeated_must = false       # true: a must finding repeated after a build that did not address it → needs-human at once
 # awaiting_review = 5  # PRs waiting for a person to merge before werk claims no more issues; unset = no cap
 
 [spec]

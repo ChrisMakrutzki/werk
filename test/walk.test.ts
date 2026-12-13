@@ -1923,3 +1923,53 @@ describe('limits.awaiting_review', () => {
     assert.match(text('log', '20'), /waiting on #12, #15: limits\.awaiting_review \(2\) reached, PRs wait for a person/);
   });
 });
+
+describe('limits.stop_on_repeated_must', () => {
+  let outer: string;
+  const state = (n: number) => JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8'));
+  const finding = (line: number) => ({ verdict: 'changes', findings: [{ file: 'a.ts', line, severity: 'must', summary: `bug at ${line}\nmore` }] });
+  const reviewRound = (n: number, result: unknown) => {
+    const [a] = ok('next', '--only', String(n));
+    write(a.result_file, result);
+    return ok('report', String(n), '--reviewer', 'code');
+  };
+  const build = (n: number, ranges: string) => {
+    const [b] = ok('next', '--only', String(n));
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', String(n));
+    writeFileSync(join(fixture(), 'ranges', `${n}.txt`), ranges);
+    return ok('gate', String(n)).stage;
+  };
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-repeat-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), `${CONFIG}\n[limits]\nreview_rounds = 5\nstop_on_repeated_must = true\n`);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'ranges'), { recursive: true });
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('stops on a must the build did not address, naming it, and judges nothing for that round', () => {
+    toReview(60, []);
+    assert.equal(reviewRound(60, finding(10)).stage, 'build');
+    assert.equal(build(60, 'b.ts:1-2\n'), 'review');
+    assert.equal(reviewRound(60, finding(11)).stage, 'needs-human');
+    assert.equal(state(60).reason, 'reviewer code repeats a must finding the build did not address: a.ts:11 bug at 11');
+    assert.equal(state(60).review.unaddressed, undefined);
+    assert.equal(state(60).review.answering, undefined);
+    const builder = (ok('log', '60') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder');
+    assert.deepEqual(builder.map((e) => [e.line, e.addressed]), [[10, false]]);
+  });
+
+  it('goes back to build when the build addressed the finding', () => {
+    toReview(61, []);
+    assert.equal(reviewRound(61, finding(10)).stage, 'build');
+    assert.equal(build(61, 'a.ts:9-11\n'), 'review');
+    assert.equal(reviewRound(61, finding(11)).stage, 'build');
+  });
+});
