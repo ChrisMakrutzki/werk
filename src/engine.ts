@@ -740,6 +740,27 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     store.save(job);
     return { issue: n, stage: job.stage, waiting_for: missing };
   }
+  // Only findings on lines the branch changed can block: a blocking reviewer's others go to the PR as notes.
+  const outside: Record<string, ReviewFinding[]> = {};
+  if (job.worktree && pending.some((name) => results[name] && !isAdvisory(ctx.config, name))) {
+    let ranges: Range[] | null = null;
+    try {
+      ranges = await ctx.forge.diffRanges(job.worktree);
+    } catch {
+      // Without ranges nothing is split: every finding counts as in the diff.
+    }
+    if (ranges) {
+      for (const name of pending) {
+        const r = results[name];
+        if (!r || isAdvisory(ctx.config, name)) continue;
+        const inside = r.findings.filter((f) => findingAddressed(f, ranges) !== false);
+        if (inside.length === r.findings.length) continue;
+        outside[name] = r.findings.filter((f) => !inside.includes(f));
+        results[name] = { ...r, verdict: inside.some((f) => f.severity === 'must') ? 'changes' : 'approve', findings: inside };
+        for (const f of outside[name]!) ctx.journal.append(n, { ...findingEntry(name, f, 'pr'), outside_diff: true });
+      }
+    }
+  }
   // Findings that go only to the PR: an advisory reviewer's, and a blocking approve's.
   for (const { name } of ctx.config.reviewers) {
     const r = results[name];
@@ -747,7 +768,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     if (isAdvisory(ctx.config, name) || r.verdict === 'approve') for (const f of r.findings) ctx.journal.append(n, findingEntry(name, f, 'pr'));
   }
   const head = job.worktree ? await ctx.forge.head(job.worktree) : undefined;
-  const after = await advance(ctx, job, { type: 'review', results, failed, ...(head ? { head } : {}) });
+  const after = await advance(ctx, job, { type: 'review', results, failed, ...(Object.keys(outside).length ? { outside } : {}), ...(head ? { head } : {}) });
   return { issue: n, stage: after.stage };
 }
 

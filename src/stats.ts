@@ -80,6 +80,8 @@ export interface FindingStat {
   not_addressed: number;
   /** Not judged: findings that went only to the PR, or whose lines could not be compared. */
   unknown: number;
+  /** Findings of a blocking reviewer outside the branch's diff, posted on the PR without blocking; also counted in `findings` and `unknown`. */
+  outside_diff: number;
 }
 
 function day(iso: string): string {
@@ -180,8 +182,9 @@ export function stats(entries: JournalEntry[], fixes?: LaterFixes): Stats {
         break;
       case 'finding': {
         const key = `${e.reviewer}|${e.severity}`;
-        const f = byFinding.get(key) ?? { reviewer: e.reviewer, severity: e.severity, findings: 0, addressed: 0, not_addressed: 0, unknown: 0 };
+        const f = byFinding.get(key) ?? { reviewer: e.reviewer, severity: e.severity, findings: 0, addressed: 0, not_addressed: 0, unknown: 0, outside_diff: 0 };
         f.findings++;
+        if (e.outside_diff) f.outside_diff++;
         if (e.addressed === true) f.addressed++;
         else if (e.addressed === false) f.not_addressed++;
         else f.unknown++;
@@ -295,12 +298,12 @@ export function describeStats(s: Stats): string {
   out.push(
     ...(s.findings.length
       ? table(
-          ['reviewer', 'severity', 'findings', 'addressed', 'not addressed', 'unknown', 'share'],
+          ['reviewer', 'severity', 'findings', 'addressed', 'not addressed', 'unknown', 'outside diff', 'share'],
           s.findings.map((f) => {
             const judged = f.addressed + f.not_addressed;
-            return [f.reviewer, f.severity, String(f.findings), String(f.addressed), String(f.not_addressed), String(f.unknown), judged ? `${Math.round((100 * f.addressed) / judged)}%` : ''];
+            return [f.reviewer, f.severity, String(f.findings), String(f.addressed), String(f.not_addressed), String(f.unknown), String(f.outside_diff), judged ? `${Math.round((100 * f.addressed) / judged)}%` : ''];
           }),
-          [2, 3, 4, 5, 6],
+          [2, 3, 4, 5, 6, 7],
         ).map((l) => `  ${l}`)
       : ['  none yet']),
   );

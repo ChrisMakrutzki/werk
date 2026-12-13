@@ -29,6 +29,8 @@ Each problem is one finding with `file`, `line` (in the new version), `severity`
 - `must`: the change is wrong, unsafe, or misses the spec; it cannot merge as is.
 - `should`: worth fixing, not blocking.
 
+`file` and `line` must point at a line the branch changed (within a few lines). A problem the change causes elsewhere is pointed at the changed line that causes it. A finding on any other line is posted on the PR as a note and does not block, however severe.
+
 The verdict is `changes` when there is at least one `must` finding, else `approve`. The review is done when every changed file has been read against your focus.
 
 ## Result

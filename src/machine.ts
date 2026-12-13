@@ -12,7 +12,7 @@ export type Event =
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
   | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[] }
-  | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string }
+  | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string; /** Findings of blocking reviewers outside the branch's diff: on the PR only, never blocking. */ outside?: Record<string, ReviewFinding[]> }
   | { type: 'merged' }
   | { type: 'conflict' }
   | { type: 'behind'; /** werk rebased the branch cleanly itself; `from` is the head before. */ rebased?: { from: string } }
@@ -273,6 +273,11 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         if (!pending.includes(name) || !r || !r.findings.length) continue;
         if (isAdvisory(config, name)) effects.push(advisoryComment(name, r));
         else if (r.verdict === 'approve') effects.push(approvalComment(name, r));
+      }
+      for (const { name } of config.reviewers) {
+        const outside = event.outside?.[name];
+        if (!pending.includes(name) || isAdvisory(config, name) || !outside?.length) continue;
+        effects.push(reviewComment(name, { ...event.results[name]!, findings: outside }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
       }
       job.review.pending = null;
       delete job.review.failed;
