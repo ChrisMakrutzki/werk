@@ -24,7 +24,7 @@ export type Event =
 /** A finding counts as addressed when a build hunk lies within this many lines of it. */
 export const FINDING_WINDOW = 3;
 
-/** The first finding of this round that repeats an unaddressed `must` of the previous round: same reviewer, same file, same line window. */
+/** Two findings are at the same spot when their lines lie within `FINDING_WINDOW` of each other, or when both have no line (line <= 0). */
 function sameSpot(a: { line: number }, b: { line: number }): boolean {
   return a.line <= 0 || b.line <= 0 ? a.line <= 0 && b.line <= 0 : Math.abs(a.line - b.line) <= FINDING_WINDOW;
 }
@@ -35,6 +35,7 @@ export function unposted(job: Job, reviewer: string, findings: ReviewFinding[]):
   return findings.filter((f) => !posted.some((p) => p.file === f.file && sameSpot(f, p) && p.summary.split('\n')[0] === f.summary.split('\n')[0]));
 }
 
+/** The first finding of this round that repeats an unaddressed `must` of the previous round: same reviewer, same file, same line window. */
 export function repeatedMust(findings: (ReviewFinding & { reviewer: string })[], unaddressed: (ReviewFinding & { reviewer: string })[]) {
   return findings.find(
     (f) =>
