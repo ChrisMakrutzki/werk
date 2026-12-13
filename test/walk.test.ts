@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { after, before, describe, it } from 'node:test';
+import { after, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../src/engine.js';
 
@@ -67,6 +67,11 @@ flags = ["slow"]
 
 let root: string;
 const fixture = () => join(root, 'fixture');
+/** What a gate that passed on the fixture's current base would have recorded for issue `n`. */
+const gatedFor = (n: number) => {
+  const base = join(fixture(), 'base');
+  return { head: `fixture-head-${n}`, base: existsSync(base) ? readFileSync(base, 'utf8').trim() : 'fixture-base' };
+};
 let specFetches = 0;
 const fetches = () => (existsSync(join(fixture(), 'fetches.log')) ? readFileSync(join(fixture(), 'fetches.log'), 'utf8').split('\n').length - 1 : 0);
 
@@ -499,9 +504,9 @@ describe('waiting and limits', () => {
   it('merge.auto = always merges a ready PR once its checks pass, and stops on failing checks', () => {
     const state = join(root, '.werk', 'state');
     const ready = (n: number, pr: number, risk: 'low' | 'high' = 'low') => {
-      mkdirSync(join(fixture(), 'worktrees', `w${n}`), { recursive: true });
+      mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
       write(join(state, `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w${n}`),
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n),
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk, flags: [] },
         pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -529,7 +534,9 @@ describe('waiting and limits', () => {
       );
       assert.deepEqual(ok('log', '20').filter((e: any) => e.kind === 'effect').map((e: any) => e.effect), ['merge', 'remove-worktree']);
       assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')).state, 'merged');
-      assert.ok(!existsSync(join(fixture(), 'worktrees', 'w20')));
+      assert.ok(!existsSync(join(fixture(), 'worktrees', 'w#20')));
+      // The merge moved the base, so the other branches read as behind; these jobs test other things.
+      rmSync(join(fixture(), 'behind'), { recursive: true, force: true });
       ok('next', '--only', '21');
       const j21 = ok('status').find((j: any) => j.issue === 21);
       assert.equal(j21.stage, 'needs-human');
@@ -556,6 +563,8 @@ describe('waiting and limits', () => {
       assert.equal(j23.waiting_on, 'person');
       assert.equal(all.find((j: any) => j.issue === 24).stage, 'done');
     } finally {
+      // A person merges #23; it stays out of later unscoped passes.
+      ok('drop', '23');
       rmSync(join(root, '.werk', 'config.local.toml'));
     }
   });
@@ -608,6 +617,109 @@ describe('waiting and limits', () => {
       rmSync(join(root, '.werk', 'config.local.toml'));
       ok('drop', '60');
     }
+  });
+
+  describe('gated commit and base before an auto-merge', () => {
+    const prs = join(fixture(), 'prs');
+    const setupJob = (n: number, gated: unknown) => {
+      const wt = join(fixture(), 'worktrees', `w#${n}`);
+      mkdirSync(wt, { recursive: true });
+      write(join(root, '.werk', 'state', `${n}.json`), {
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt, ...(gated ? { gated } : {}),
+        intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+        pr: { number: 7000 + n, url: `fixture://pr/${7000 + n}` }, prText: { pr_title: 'T', pr_body: 'B.' }, counters: { gate_attempts: 0, review_rounds: 0 },
+        review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+      });
+      addIssue(n, 'ready_to_merge');
+      write(join(fixture(), 'prs', `${7000 + n}.json`), { number: 7000 + n, branch: `fix/w-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' });
+    };
+    const prState = (n: number) => JSON.parse(readFileSync(join(prs, `${7000 + n}.json`), 'utf8')).state;
+    const stage = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).stage;
+    const transitions = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'transition').map((e) => `${e.from} > ${e.to} on ${e.event}`);
+    const reset = (...ns: number[]) => {
+      rmSync(join(root, '.werk', 'config.local.toml'), { force: true });
+      rmSync(join(fixture(), 'base'), { force: true });
+      rmSync(join(fixture(), 'behind'), { recursive: true, force: true });
+      rmSync(join(fixture(), 'heads'), { recursive: true, force: true });
+      for (const n of ns) ok('drop', String(n));
+    };
+    beforeEach(() => writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n'));
+
+    it('two gated jobs: one next merges one, the other is rebased and gated, then merges', () => {
+      // Nothing else is claimed by the unscoped pass.
+      addIssue(10, 'in_progress');
+      setupJob(70, gatedFor(70));
+      setupJob(71, gatedFor(71));
+      try {
+        ok('next');
+        const merged = [70, 71].filter((n) => prState(n) === 'merged');
+        assert.equal(merged.length, 1);
+        const other = merged[0] === 70 ? 71 : 70;
+        assert.equal(stage(other), 'gate');
+        assert.ok(transitions(other).includes('ready-to-merge > gate on behind'));
+        assert.equal(prState(other), 'open');
+        assert.equal(ok('gate', String(other)).stage, 'ready-to-merge');
+        ok('next');
+        assert.equal(prState(other), 'merged');
+        assert.equal(stage(other), 'done');
+      } finally {
+        reset(70, 71);
+      }
+    });
+
+    it('a gated head that differs from HEAD is not merged: gate, then merge', () => {
+      setupJob(72, gatedFor(72));
+      mkdirSync(join(fixture(), 'heads'), { recursive: true });
+      writeFileSync(join(fixture(), 'heads', '72'), 'someone-committed\n');
+      try {
+        ok('next', '--only', '72');
+        assert.equal(prState(72), 'open');
+        assert.equal(stage(72), 'gate');
+        assert.ok(transitions(72).includes('ready-to-merge > gate on behind'));
+        assert.equal(ok('gate', '72').stage, 'ready-to-merge');
+        assert.deepEqual(JSON.parse(readFileSync(join(root, '.werk', 'state', '72.json'), 'utf8')).gated.head, readFileSync(join(fixture(), 'heads', '72'), 'utf8').trim());
+        ok('next', '--only', '72');
+        assert.equal(prState(72), 'merged');
+      } finally {
+        reset(72);
+      }
+    });
+
+    it('a ready-to-merge job without a gated record goes to gate, not done', () => {
+      setupJob(73, undefined);
+      try {
+        ok('next', '--only', '73');
+        assert.equal(prState(73), 'open');
+        assert.equal(stage(73), 'gate');
+      } finally {
+        reset(73);
+      }
+    });
+
+    it('a gate that ran on an older base than the tip is not merged', () => {
+      setupJob(74, { head: 'fixture-head-74', base: 'fixture-base-old' });
+      try {
+        ok('next', '--only', '74');
+        assert.equal(prState(74), 'open');
+        assert.equal(stage(74), 'gate');
+      } finally {
+        reset(74);
+      }
+    });
+
+    it('merge.auto = never makes no fetch and no check', () => {
+      setupJob(75, undefined);
+      writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "never"\n');
+      try {
+        const before = fetches();
+        ok('next', '--only', '75');
+        assert.equal(fetches(), before);
+        assert.equal(stage(75), 'ready-to-merge');
+        assert.ok(!(ok('log', '75') as any[]).some((e) => e.kind === 'checks'));
+      } finally {
+        reset(75);
+      }
+    });
   });
 
   describe('automatic rebase when behind', () => {

@@ -115,6 +115,8 @@ export interface Job {
   pr?: { number: number; url: string };
   prText?: { pr_title: string; pr_body: string };
   counters: { gate_attempts: number; review_rounds: number };
+  /** What the last passing gate checked: the worktree's HEAD, and the newest base commit that HEAD contains. Cleared by a failing gate. Auto-merge needs it to equal the current HEAD and the current base tip. */
+  gated?: { head: string; base: string };
   /** Material for the next build: the failing gate log or the review findings. */
   feedback?: Feedback;
   review: {

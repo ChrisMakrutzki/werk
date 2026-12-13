@@ -48,7 +48,7 @@ review_rounds = 2                    # review rounds asking for changes before n
 approval = "none"                    # none | human: wait for the card in approved
 
 [merge]
-auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve, the branch contains origin/<base> and CI passes;
+auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve, CI passes and the gate passed on the branch's HEAD at the current origin/<base> (else it rebases and gates again), one PR per `werk next` pass;
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
 

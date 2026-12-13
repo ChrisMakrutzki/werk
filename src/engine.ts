@@ -464,6 +464,8 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   const { store, source, forge, config } = ctx;
   const mine = (n: number) => only === undefined || n === only;
 
+  // One auto-merge per pass: the next job sees the base the merge produced.
+  let merged = false;
   // Reconcile waiting jobs with the board and with PR states.
   for (const job of store.all().filter((j) => mine(j.issue))) {
     if (job.stage === 'spec-review') {
@@ -487,7 +489,14 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
         }
         // The job's last transition is when it reached ready-to-merge (or was resumed there).
         const waited = Date.now() - Date.parse(job.updated ?? new Date().toISOString());
-        if (checks.state === 'passing') event = { type: 'auto-merge' };
+        if (checks.state === 'passing') {
+          // Merge only the commit the gate passed on, at the base tip as it is now.
+          const tip = await forge.baseTip(job.worktree ?? '');
+          const { head } = await forge.revs(job.worktree ?? '');
+          if (job.gated && job.gated.head === head && job.gated.base === tip) {
+            if (!merged) event = { type: 'auto-merge' };
+          } else event = { type: 'behind' };
+        }
         else if (checks.state === 'failing') event = { type: 'checks-failed', detail: checks.detail };
         else if (waited > config.merge.checks_timeout) {
           event = { type: 'checks-failed', detail: `${checks.detail} after ${Math.round(waited / 60e3)} minutes, longer than merge.checks_timeout` };
@@ -505,6 +514,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
             if (rebased) ev = { type: 'behind', rebased };
           }
           await advance(ctx, current, ev);
+          if (ev.type === 'auto-merge') merged = true;
         });
       }
     }
@@ -754,6 +764,8 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
   const env = { ...process.env, WERK_ISSUE: String(n) };
   ctx.journal.append(n, { kind: 'started', stage: 'gate', command: ctx.config.gate.command });
+  // What the gate checks: HEAD as it is before the command runs, and the base it contains.
+  const gated = await ctx.forge.revs(job.worktree);
   const t0 = Date.now();
   const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, env);
   const pass = code === 0 && !timedOut;
@@ -799,7 +811,7 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}) });
   });
   return { issue: n, pass: pass && !carried.length, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}) };
 }
@@ -903,7 +915,7 @@ export function waitingFor(job: Job, config: Config): string | null {
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
-      return werkMerges(job, config) ? 'the branch to contain the base and the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
+      return werkMerges(job, config) ? 'the gate to have passed on the branch at the current base, and the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':

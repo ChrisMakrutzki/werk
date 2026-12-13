@@ -69,6 +69,30 @@ describe('GitHubForge rebase', () => {
   });
 });
 
+describe('GitHubForge revs and baseTip', () => {
+  it('revs returns HEAD and the merge-base; with origin moved, base is the old fork point', async () => {
+    const wt = scenario('revs', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    const fork = git(wt, 'rev-parse', 'HEAD~1');
+    const tip = git(wt, 'rev-parse', 'origin/main');
+    const revs = await forge.revs(wt);
+    assert.equal(revs.head, git(wt, 'rev-parse', 'HEAD'));
+    assert.equal(revs.base, fork);
+    assert.notEqual(revs.base, tip);
+  });
+
+  it('baseTip fetches, then returns the moved tip', async () => {
+    const wt = scenario('tip', () => undefined);
+    const origin = join(dir, 'tip-origin.git');
+    const seed = join(dir, 'tip-seed');
+    commit(seed, 'later.txt', 'y\n', 'moves origin');
+    git(seed, 'push', '-q', origin, 'main');
+    const moved = git(seed, 'rev-parse', 'HEAD');
+    assert.notEqual(git(wt, 'rev-parse', 'origin/main'), moved, 'not fetched yet');
+    assert.equal(await forge.baseTip(wt), moved);
+    assert.equal(git(wt, 'rev-parse', 'origin/main'), moved);
+  });
+});
+
 describe('GitHubForge patchUnchanged', () => {
   it('is true after a rebase over unrelated base commits', async () => {
     const wt = scenario('same', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));

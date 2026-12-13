@@ -6,7 +6,9 @@
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   ranges/<issue>.txt  old-side line ranges the build changed since the reviewed head, one `path:start-end` per line (none when missing); `head` is always `fixture-head`
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
-//   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it
+//   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it; a merge writes it for every other open branch
+//   base  the base tip (default fixture-base); a merge advances it
+//   heads/<issue>  the branch's HEAD (default fixture-head-<issue>); a rebase changes it to fixture-head-<issue>-rebased-<tip>
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
 //   range-diff-changed/<issue>  marker: the patch differs after the rebase
 //   worktrees/<branch>/  created worktrees
@@ -141,6 +143,17 @@ export class FixtureForge implements Forge {
   }
   async merge(pr: number): Promise<void> {
     writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), state: 'merged' });
+    // The base moves: every other open branch is now behind it.
+    const merged = /#(\d+)$/.exec(readJson<PrFile>(this.prPath(pr)).branch)?.[1];
+    writeFileSync(join(this.dir, 'base'), `fixture-base-after-${pr}\n`);
+    const wt = join(this.dir, 'worktrees');
+    if (existsSync(wt)) {
+      mkdirSync(join(this.dir, 'behind'), { recursive: true });
+      for (const d of readdirSync(wt)) {
+        const m = /#(\d+)$/.exec(d);
+        if (m && m[1] !== merged) writeFileSync(join(this.dir, 'behind', m[1]!), '');
+      }
+    }
   }
   async prState(pr: number): Promise<PrState> {
     const p = readJson<PrFile>(this.prPath(pr));
@@ -182,11 +195,34 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     return !(m && existsSync(join(this.dir, 'behind', m[1]!)));
   }
+  private tip(): string {
+    const p = join(this.dir, 'base');
+    return existsSync(p) ? readFileSync(p, 'utf8').trim() : 'fixture-base';
+  }
+  private headOf(issue: string): string {
+    const p = join(this.dir, 'heads', issue);
+    return existsSync(p) ? readFileSync(p, 'utf8').trim() : `fixture-head-${issue}`;
+  }
+  async revs(worktree: string): Promise<{ head: string; base: string }> {
+    const m = /#(\d+)$/.exec(worktree);
+    const issue = m?.[1] ?? '0';
+    // A branch that is behind contains an older base commit than the tip.
+    return { head: this.headOf(issue), base: existsSync(join(this.dir, 'behind', issue)) ? 'fixture-base-old' : this.tip() };
+  }
+  async baseTip(): Promise<string> {
+    await this.fetchBase();
+    return this.tip();
+  }
   async rebaseOntoBase(worktree: string): Promise<{ from: string } | null> {
     const m = /#(\d+)$/.exec(worktree);
     if (m && existsSync(join(this.dir, 'rebase-conflict', m[1]!))) return null;
-    if (m) rmSync(join(this.dir, 'behind', m[1]!), { force: true });
-    return { from: 'fixture-pre-rebase' };
+    const from = m ? this.headOf(m[1]!) : 'fixture-pre-rebase';
+    if (m) {
+      rmSync(join(this.dir, 'behind', m[1]!), { force: true });
+      mkdirSync(join(this.dir, 'heads'), { recursive: true });
+      writeFileSync(join(this.dir, 'heads', m[1]!), `fixture-head-${m[1]}-rebased-${this.tip()}\n`);
+    }
+    return { from };
   }
   async patchUnchanged(worktree: string): Promise<boolean> {
     const m = /#(\d+)$/.exec(worktree);
