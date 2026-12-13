@@ -118,7 +118,7 @@ function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): 
     }
     if (!by) {
       const refs = [j.issue, ...(pr === null ? [] : [pr])].map((n) => `#${n}(?!\\d)`).join('|');
-      const re = new RegExp(`(?:follow[- ]up to|fixes) (?:${refs})`, 'i');
+      const re = new RegExp(`\\b(?:follow[- ]up to|fixes) (?:${refs})`, 'i');
       const m = fixes.mentions.find((x) => x.number !== pr && Date.parse(x.created) > Date.parse(at) && re.test(x.body));
       if (m) by = { kind: 'follow-up', number: m.number };
     }
