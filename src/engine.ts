@@ -524,6 +524,8 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
 
   // One auto-merge per pass: the next job sees the base the merge produced.
   let merged = false;
+  // Behind jobs wait for the end of the pass: one is rebased and gated at a time, after this pass's merge.
+  const behind: Job[] = [];
   // Reconcile waiting jobs with the board and with PR states.
   for (const job of store.all().filter((j) => mine(j.issue))) {
     if (job.stage === 'spec-review') {
@@ -538,7 +540,10 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await forge.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
-      if (!event && werkMerges(job, config) && !(await forge.containsBase(job.worktree ?? ''))) event = { type: 'behind' };
+      if (!event && werkMerges(job, config) && !(await forge.containsBase(job.worktree ?? ''))) {
+        behind.push(job);
+        continue;
+      }
       if (!event && werkMerges(job, config)) {
         const checks = await forge.checks(job.pr.number);
         const seen = ctx.journal.last(job.issue, 'checks');
@@ -553,7 +558,10 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
           const { head } = await forge.revs(job.worktree ?? '');
           if (job.gated && job.gated.head === head && job.gated.base === tip) {
             if (!merged) event = { type: 'auto-merge' };
-          } else event = { type: 'behind' };
+          } else {
+            behind.push(job);
+            continue;
+          }
         } else if (checks.state === 'failing') event = { type: 'checks-failed', detail: checks.detail };
         else if (waited > config.merge.checks_timeout) {
           event = { type: 'checks-failed', detail: `${checks.detail} after ${Math.round(waited / 60e3)} minutes, longer than merge.checks_timeout` };
@@ -563,18 +571,24 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
         const e = event;
         await store.withLock(job.issue, async () => {
           const current = store.get(job.issue)!;
-          let ev = e;
-          if (e.type === 'behind') {
-            // werk rebases itself; the builder is only needed when that fails.
-            if (current.stage !== 'ready-to-merge' || !current.worktree) return;
-            const rebased = await forge.rebaseOntoBase(current.worktree);
-            if (rebased) ev = { type: 'behind', rebased };
-          }
-          await advance(ctx, current, ev);
-          if (ev.type === 'auto-merge') merged = true;
+          await advance(ctx, current, e);
+          if (e.type === 'auto-merge') merged = true;
         });
       }
     }
+  }
+
+  // The job waiting longest goes first, and none while another is in the gate after a behind return.
+  const gating = store.all().some((j) => j.stage === 'gate' && (j.feedback?.kind === 'rebased' || j.feedback?.kind === 'behind'));
+  const first = gating ? undefined : behind.sort((a, b) => (a.updated ?? '').localeCompare(b.updated ?? '') || a.issue - b.issue)[0];
+  if (first) {
+    await store.withLock(first.issue, async () => {
+      const current = store.get(first.issue)!;
+      // werk rebases itself; the builder is only needed when that fails.
+      if (current.stage !== 'ready-to-merge' || !current.worktree) return;
+      const rebased = await forge.rebaseOntoBase(current.worktree);
+      await advance(ctx, current, rebased ? { type: 'behind', rebased } : { type: 'behind' });
+    });
   }
 
   // Claim ready issues up to the free slots. A finished job whose issue is ready again starts over.
