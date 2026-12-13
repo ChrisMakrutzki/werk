@@ -14,8 +14,7 @@ See the change with:
 
 Read the surrounding code wherever the diff alone does not show whether the change is right. The project's check `{{gate}}` has passed on this branch; a change the check requires (a changelog entry, generated files) is in scope even when the spec does not name it.
 
-{{test_changes}}
-## Focus
+{{test_changes}}## Focus
 
 {{focus}}
 
