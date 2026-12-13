@@ -1,11 +1,11 @@
 // Reviewer-trigger wiring in advance: what is fetched for routing, and only when some reviewer needs it.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { advance, findingAddressed, makeCtx, type Ctx } from '../src/engine.js';
+import { advance, findingAddressed, makeCtx, next, type Ctx } from '../src/engine.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
 
@@ -88,5 +88,34 @@ describe('findingAddressed', () => {
   it('is unknown without a file or without ranges', () => {
     assert.equal(findingAddressed(f('', 0), ranges), undefined);
     assert.equal(findingAddressed(f('a.ts', 11), null), undefined);
+  });
+});
+
+describe('one auto-merge per next pass', () => {
+  it('a second matching job stays in ready-to-merge and merges on the next pass', async () => {
+    writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
+    mkdirSync(join(root, 'fixture', 'prs'), { recursive: true });
+    const ctx: Ctx = makeCtx(root, config({ merge: { auto: 'always' } }));
+    // A forge whose merge does not move the base, so both jobs keep matching their gate.
+    ctx.forge.merge = async (pr) => {
+      const p = join(root, 'fixture', 'prs', `${pr}.json`);
+      writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' }));
+    };
+    for (const n of [7, 8]) {
+      const wt = join(root, 'fixture', 'worktrees', `w-#${n}`);
+      mkdirSync(wt, { recursive: true });
+      writeFileSync(join(root, 'fixture', 'issues', `${n}.json`), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
+      writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' }));
+      ctx.store.save({
+        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
+        gated: { head: `fixture-head-${n}`, base: 'tip' },
+        intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] },
+      });
+    }
+    await next(ctx);
+    assert.equal(ctx.store.get(7)!.stage, 'done');
+    assert.equal(ctx.store.get(8)!.stage, 'ready-to-merge', 'no second merge in the same pass');
+    await next(ctx);
+    assert.equal(ctx.store.get(8)!.stage, 'done');
   });
 });

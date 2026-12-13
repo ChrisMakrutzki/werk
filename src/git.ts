@@ -160,6 +160,19 @@ export class GitHubForge implements Forge {
     }
   }
 
+  async revs(worktree: string): Promise<{ head: string; base: string }> {
+    const branch = await this.defaultBranch();
+    const head = (await git(worktree, 'rev-parse', 'HEAD')).trim();
+    const base = (await git(worktree, 'merge-base', 'HEAD', `origin/${branch}`)).trim();
+    return { head, base };
+  }
+
+  async baseTip(worktree: string): Promise<string> {
+    const branch = await this.defaultBranch();
+    await git(worktree, 'fetch', '--quiet', 'origin', branch);
+    return (await git(worktree, 'rev-parse', `origin/${branch}`)).trim();
+  }
+
   async rebaseOntoBase(worktree: string): Promise<{ from: string } | null> {
     const from = (await git(worktree, 'rev-parse', 'HEAD')).trim();
     try {
