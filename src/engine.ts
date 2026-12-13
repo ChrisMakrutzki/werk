@@ -253,13 +253,13 @@ export interface Action {
 }
 
 const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
-  gate: 'your work failed the check',
-  review: 'reviewers asked for changes, or for their should findings to be fixed',
-  conflict: 'the pull request conflicts with the base branch and needs a rebase',
-  behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again',
-  carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them',
-  repro: 'the check passed, but no test you added or changed fails without your change',
-  mutation: 'the check passed, but mutants of lines you changed survived the tests',
+  gate: 'your work failed the check; werk removed your previous result file, so write it again when you are done',
+  review: 'reviewers asked for changes, or for their should findings to be fixed; werk removed your previous result file, so write it again when you are done',
+  conflict: 'the pull request conflicts with the base branch and needs a rebase; werk removed your previous result file, so write it again when you are done',
+  behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again; werk removed your previous result file, so write it again when you are done',
+  carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them; werk removed your previous result file, so write it again when you are done',
+  repro: 'the check passed, but no test you added or changed fails without your change; werk removed your previous result file, so write it again when you are done',
+  mutation: 'the check passed, but mutants of lines you changed survived the tests; werk removed your previous result file, so write it again when you are done',
   rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
   round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
@@ -351,17 +351,17 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   }
   if (f.kind === 'conflict') {
     const base = await ctx.forge.diffBase();
-    return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: write the result file as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
+    return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'behind') {
     const base = await ctx.forge.diffBase();
-    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: write the result file as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
+    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'carried') {
     const base = await ctx.forge.diffBase();
     const jobs = f.jobs.map((c) => `- #${c.issue} (\`${c.branch}\`)`).join('\n');
     const first = f.jobs[0]!;
-    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: write the result file as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
+    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
   }
   if (f.kind === 'repro') {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'repro.log')}):\n\n${data('repro-log', tail(f.log, 200))}` : '';
