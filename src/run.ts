@@ -400,7 +400,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       try {
         const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(pal ? { session: pal } : {}) });
         markHandled(a);
-        say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        if (out.counted) say(`#${a.issue} ${label(a)}: already counted with the round, now ${out.stage}`);
+        else say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
       } catch (e) {
         if (e instanceof UsageError) {
           // Our own file is valid; another reviewer's is not, or the job moved on. Their handling decides.

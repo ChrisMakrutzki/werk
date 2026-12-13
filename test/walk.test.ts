@@ -1081,6 +1081,63 @@ function toReview(n: number, flags: string[]): string {
   return build.worktree;
 }
 
+describe('a late reviewer report', () => {
+  let saved: string;
+  before(() => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-late-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    addIssue(7, 'ready');
+    writeFileSync(join(fixture(), 'changed', '7.txt'), 'src/ui/button.tsx\n');
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  it('counts a reviewer whose result the closing report already used, once', () => {
+    let [a] = ok('next');
+    write(a.result_file, { verdict: 'accept', type: 'feature', slug: 'dark-mode', risk: 'low', flags: [] });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { spec_markdown: '# Spec' });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    ok('report', '7');
+    assert.equal(ok('gate', '7').stage, 'review');
+    const [code, ux] = ok('next');
+    assert.deepEqual([code.reviewer, ux.reviewer], ['code', 'ux']);
+    ok('started', '7', '--reviewer', 'code');
+    ok('started', '7', '--reviewer', 'ux');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    write(ux.result_file, { verdict: 'approve', session: 'rev-ux', findings: [] });
+    assert.equal(ok('report', '7', '--reviewer', 'code').stage, 'ready-to-merge');
+    const state = join(root, '.werk', 'state', '7.json');
+    const entries = () => (ok('log', '7') as any[]).length;
+    const before = entries();
+    const late = ok('report', '7', '--reviewer', 'ux', '--tokens', '500');
+    assert.equal(late.counted, true);
+    assert.equal(late.stage, 'ready-to-merge');
+    assert.equal(JSON.parse(readFileSync(state, 'utf8')).stage, 'ready-to-merge');
+    const reports = (ok('log', '7') as any[]).filter((e) => e.kind === 'report' && e.reviewer === 'ux');
+    assert.equal(reports.length, 1);
+    assert.deepEqual(
+      [reports[0].valid, reports[0].counted, reports[0].session, reports[0].usage],
+      [true, true, 'rev-ux', { tokens: 500, source: 'driver' }],
+    );
+    assert.equal(entries(), before + 1);
+    const again = werk('report', '7', '--reviewer', 'ux');
+    assert.equal(again.code, 2);
+    assert.match(again.out.error, /there is no result to report/);
+    assert.equal(entries(), before + 1, 'nothing new is journaled');
+    assert.equal(werk('report', '7', '--reviewer', 'security').code, 2);
+  });
+});
+
 describe('review findings in the journal', () => {
   const entries = () => ok('log', '40') as any[];
   const kinds = () => entries().map((e) => (e.kind === 'transition' ? `${e.from} > ${e.to}` : e.kind === 'finding' ? `finding ${e.reviewer} ${e.to}` : e.kind));

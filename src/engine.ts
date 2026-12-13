@@ -660,6 +660,8 @@ export interface ReportOutcome {
   issue: number;
   stage: Stage;
   waiting_for?: string[];
+  /** A reviewer's report for a result the closing round already used. */
+  counted?: true;
 }
 
 function jobOrFail(ctx: Ctx, n: number): Job {
@@ -786,6 +788,22 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
   return { issue: n, stage: after.stage };
 }
 
+/** A late report for a reviewer whose result the closed round already used: journal its run, change nothing else. */
+function reportCounted(ctx: Ctx, job: Job, opts: ReportOptions, reviewer: string): ReportOutcome {
+  const n = job.issue;
+  const file = ctx.store.resultFile(n, 'review', reviewer, job.worktree);
+  const r = existsSync(file) ? readResult(file, 'review') : undefined;
+  const session = opts.session ?? (r?.ok ? r.value.session : undefined) ?? job.sessions[`review:${reviewer}`];
+  const usage = runUsage(ctx, job, 'review', { ...opts, reviewer }, session);
+  ctx.journal.append(n, { kind: 'report', stage: 'review', reviewer, ...(session ? { session } : {}), valid: true, counted: true, ...(usage ? { usage } : {}) });
+  const left = (job.review.counted ?? []).filter((name) => name !== reviewer);
+  if (left.length) job.review.counted = left;
+  else delete job.review.counted;
+  if (opts.session) job.sessions[`review:${reviewer}`] = opts.session;
+  ctx.store.save(job);
+  return { issue: n, stage: job.stage, counted: true };
+}
+
 export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
@@ -825,8 +843,12 @@ export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<
       return { issue: n, stage: after.stage };
     }
 
+    const isCheck = opts.reviewer !== undefined && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined;
+    const late = opts.reviewer !== undefined && !opts.failed && !isCheck && (job.review.counted ?? []).includes(opts.reviewer) && !(job.stage === 'review' && (job.review.pending ?? []).includes(opts.reviewer));
+    if (late) return reportCounted(ctx, job, opts, opts.reviewer!);
+
     if (job.stage === 'review') {
-      if (opts.reviewer && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined) throw new UsageError(checkReviewerMessage(opts.reviewer));
+      if (isCheck) throw new UsageError(checkReviewerMessage(opts.reviewer!));
       return reportReview(ctx, job, opts, false);
     }
 

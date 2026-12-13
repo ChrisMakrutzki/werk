@@ -263,6 +263,31 @@ const rows: Row[] = [
     effects: ['pr-ready'],
   },
   {
+    name: 'review all approve → counted holds both reviewers',
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: { type: 'review', results: { code: approve, ux: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.deepEqual(j.review.counted, ['code', 'ux']),
+  },
+  {
+    name: 'review with an advisory reviewer reported failed → it is not counted',
+    config: advCfg,
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'perf'] } }),
+    event: { type: 'review', results: { code: approve }, failed: ['perf'] },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.deepEqual(j.review.counted, ['code']),
+  },
+  {
+    name: 'gate pass into review clears counted',
+    from: job('gate', { worktree: '/w', review: { verdicts: {}, pending: null, counted: ['code'] } }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'create-pr'],
+    check: (j) => assert.equal(j.review.counted, undefined),
+  },
+  {
     name: 'review any changes → build with merged findings',
     from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
     event: {
