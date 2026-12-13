@@ -547,8 +547,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
           if (job.gated && job.gated.head === head && job.gated.base === tip) {
             if (!merged) event = { type: 'auto-merge' };
           } else event = { type: 'behind' };
-        }
-        else if (checks.state === 'failing') event = { type: 'checks-failed', detail: checks.detail };
+        } else if (checks.state === 'failing') event = { type: 'checks-failed', detail: checks.detail };
         else if (waited > config.merge.checks_timeout) {
           event = { type: 'checks-failed', detail: `${checks.detail} after ${Math.round(waited / 60e3)} minutes, longer than merge.checks_timeout` };
         }
