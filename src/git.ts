@@ -100,6 +100,28 @@ export class GitHubForge implements Forge {
     return total;
   }
 
+  async head(worktree: string): Promise<string> {
+    return (await git(worktree, 'rev-parse', 'HEAD')).trim();
+  }
+
+  async changedRanges(worktree: string, from: string): Promise<{ file: string; start: number; end: number }[]> {
+    const out = await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', from, 'HEAD');
+    const ranges: { file: string; start: number; end: number }[] = [];
+    let file: string | null = null;
+    for (const line of out.split('\n')) {
+      if (line.startsWith('--- ')) {
+        file = line === '--- /dev/null' ? null : line.replace(/^--- a\//, '').replace(/\t.*$/, '');
+        continue;
+      }
+      const m = /^@@ -(\d+)(?:,(\d+))? /.exec(line);
+      if (!m || file === null) continue;
+      const start = Number(m[1]);
+      const len = m[2] === undefined ? 1 : Number(m[2]);
+      ranges.push({ file, start, end: len === 0 ? start : start + len - 1 });
+    }
+    return ranges;
+  }
+
   async log(worktree: string): Promise<string> {
     return (await git(worktree, 'log', '--oneline', `${await this.base()}..HEAD`)).trim();
   }

@@ -12,7 +12,7 @@ export type Event =
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
   | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean }
-  | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[] }
+  | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string }
   | { type: 'merged' }
   | { type: 'conflict' }
   | { type: 'behind'; /** werk rebased the branch cleanly itself; `from` is the head before. */ rebased?: { from: string } }
@@ -190,6 +190,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
         job.stage = 'review';
         delete job.review.failed;
+        delete job.review.answering;
         job.review.pending = rerunReviewers(job, config) ?? (afterConflict ? ['code'] : null);
       } else {
         job.counters.gate_attempts += 1;
@@ -245,6 +246,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.review.pending = rerunReviewers(job, config);
         needsHuman(job, 'review', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);
       } else {
+        job.review.answering = { findings, ...(event.head ? { head: event.head } : {}) };
         enterBuild(job, effects);
       }
       break;

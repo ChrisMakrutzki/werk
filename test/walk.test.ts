@@ -389,7 +389,10 @@ describe('walk from ready to done', () => {
       'review > build on review',
       'report build valid',
       'build > gate on build',
-      ...gatePass,
+      'started gate test ! -e fail && echo all good',
+      'gate pass',
+      'finding',
+      'effect push',
       'effect update-pr #1000',
       'gate > review on gate [code]',
       'report review/code valid',
@@ -883,6 +886,80 @@ function toReview(n: number, flags: string[]): string {
   return build.worktree;
 }
 
+describe('review findings in the journal', () => {
+  const entries = () => ok('log', '40') as any[];
+  const kinds = () => entries().map((e) => (e.kind === 'transition' ? `${e.from} > ${e.to}` : e.kind === 'finding' ? `finding ${e.reviewer} ${e.to}` : e.kind));
+  let worktree: string;
+
+  let before: any[];
+
+  it('a round with changes and an advisory check leaves the advisory finding on the PR, before the transition', () => {
+    before = ok('log', '--stats').findings;
+    worktree = toReview(40, ['adv']);
+    const actions = ok('next', '--only', '40');
+    assert.deepEqual(actions.map((a: any) => a.reviewer), ['code', 'lint']);
+    const lint = werk('check', '40', '--reviewer', 'lint');
+    assert.equal(lint.code, 1);
+    write(actions[0].result_file, {
+      verdict: 'changes',
+      findings: [
+        { file: 'a.ts', line: 10, severity: 'must', summary: 'off by one\nmore detail' },
+        { file: 'b.ts', line: 40, severity: 'should', summary: 'rename this' },
+      ],
+    });
+    assert.equal(ok('report', '40', '--reviewer', 'code').stage, 'build');
+    const all = entries();
+    const pr = all.filter((e) => e.kind === 'finding');
+    assert.equal(pr.length, 1);
+    assert.deepEqual([pr[0].reviewer, pr[0].file, pr[0].to, 'addressed' in pr[0]], ['lint', '', 'pr', false]);
+    assert.ok(pr[0].summary.length <= 200 && !pr[0].summary.includes('\n'));
+    assert.ok(kinds().lastIndexOf('finding lint pr') < kinds().lastIndexOf('review > build'));
+  });
+
+  it('the builder findings are judged at the gate pass, after the gate entry and before the transition', () => {
+    mkdirSync(join(fixture(), 'ranges'), { recursive: true });
+    writeFileSync(join(fixture(), 'ranges', '40.txt'), 'a.ts:9-11\n');
+    const [b] = ok('next', '--only', '40');
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '40');
+    assert.equal(entries().filter((e) => e.kind === 'finding' && e.to === 'builder').length, 0, 'not judged at the build report');
+    assert.equal(ok('gate', '40').stage, 'review');
+    const k = kinds();
+    const builder = entries().filter((e) => e.kind === 'finding' && e.to === 'builder');
+    assert.deepEqual(builder.map((e) => [e.reviewer, e.severity, e.file, e.line, e.addressed]), [
+      ['code', 'must', 'a.ts', 10, true],
+      ['code', 'should', 'b.ts', 40, false],
+    ]);
+    assert.equal(builder[0].summary, 'off by one');
+    const gate = k.lastIndexOf('gate');
+    assert.deepEqual(k.slice(gate, gate + 3), ['gate', 'finding code builder', 'finding code builder']);
+    assert.ok(k.lastIndexOf('finding code builder') < k.lastIndexOf('gate > review'));
+    assert.equal(JSON.parse(readFileSync(join(root, '.werk', 'state', '40.json'), 'utf8')).review.answering, undefined);
+  });
+
+  it('werk log prints the outcomes and --stats the table', () => {
+    const [code] = ok('next', '--only', '40');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    ok('report', '40', '--reviewer', 'code');
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'log', '40'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /finding \[must\] a\.ts:10 \(code\): off by one → addressed$/m);
+    assert.match(text, /finding \[should\] b\.ts:40 \(code\): rename this → not addressed$/m);
+    assert.match(text, /finding \[must\] \(lint\): .* → on the PR$/m);
+    const stats = spawnSync(process.execPath, [CLI, '-C', root, 'log', '--stats'], { encoding: 'utf8' }).stdout;
+    assert.match(stats, /^Review findings \(addressed: the next build changed the finding's lines\)$/m);
+    const delta = (reviewer: string, severity: string) => {
+      const find = (rows: any[]) => rows.find((r) => r.reviewer === reviewer && r.severity === severity) ?? { findings: 0, addressed: 0, not_addressed: 0, unknown: 0 };
+      const [a, b] = [find(before), find(ok('log', '--stats').findings)];
+      return [b.findings - a.findings, b.addressed - a.addressed, b.not_addressed - a.not_addressed, b.unknown - a.unknown];
+    };
+    assert.deepEqual(delta('code', 'must'), [1, 1, 0, 0]);
+    assert.deepEqual(delta('code', 'should'), [1, 0, 1, 0]);
+    assert.deepEqual(delta('lint', 'must'), [1, 0, 0, 1]);
+    assert.match(stats, /^ {2}code +must +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
+    assert.match(stats, /^ {2}code +should +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
+  });
+});
+
 describe('check reviewers', () => {
   const journal = (n: number) => ok('log', String(n)) as any[];
   let worktree: string;
@@ -972,9 +1049,10 @@ describe('check reviewers', () => {
     const entries = journal(30).filter((e) => e.reviewer === 'axe');
     assert.deepEqual(
       entries.map((e) => e.kind),
-      ['started', 'check', 'report', 'started', 'check', 'report'],
+      ['started', 'check', 'report', 'finding', 'started', 'check', 'report'],
     );
-    const [started, failed, reported, , passed] = entries;
+    const [started, failed, reported, finding, , passed] = entries;
+    assert.deepEqual([finding.severity, finding.file, finding.to, 'addressed' in finding], ['must', '', 'builder', false], 'a check finding has no file to compare: not judged');
     assert.deepEqual([started.stage, started.command, started.profile, started.model], ['review', "test ! -e axe-fail || { echo 'button has no label' {pr_url}; exit 4; }", undefined, undefined]);
     assert.deepEqual([failed.pass, failed.exit_code, failed.timed_out], [false, 4, undefined]);
     assert.equal(typeof failed.duration_ms, 'number');
