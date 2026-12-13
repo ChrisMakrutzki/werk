@@ -372,13 +372,13 @@ function readSpec(ctx: Ctx, job: Job): string {
   return data('spec', existsSync(p) ? readFileSync(p, 'utf8') : '(no spec)');
 }
 
-/** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none. */
+/** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading. */
 async function testChangesSection(ctx: Ctx, cwd: string, diffBase: string): Promise<string> {
   const globs = ctx.config.verify.tests;
   const changed = (await ctx.forge.changedStatus(cwd, diffBase)).filter((c) => c.status !== 'A' && globs.some((g) => matchesGlob(c.file, g)));
   if (!changed.length) return '';
   const list = changed.map((c) => (c.status === 'D' ? `- \`${c.file}\` (deleted)` : `- \`${c.file}\` (modified): \`git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD -- ${shellQuote(c.file)}\``)).join('\n');
-  return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n`;
+  return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n\n`;
 }
 
 async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
