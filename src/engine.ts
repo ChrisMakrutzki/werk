@@ -551,6 +551,16 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
     const restart = !existing || existing.stage === 'done' || existing.stage === 'rejected';
     if (!restart && existing.stage !== 'needs-info') continue;
     if (!(await dependenciesMet(ctx, issue))) continue;
+    const cap = config.limits.awaiting_review;
+    if (cap !== undefined) {
+      const counted = awaitingReview(ctx);
+      if (counted.length >= cap) {
+        const last = ctx.journal.read().findLast((e) => e.issue === issue.number);
+        const same = last?.kind === 'waiting' && last.on.join() === counted.join() && last.awaiting_review === cap;
+        if (!same) ctx.journal.append(issue.number, { kind: 'waiting', on: counted, awaiting_review: cap });
+        break;
+      }
+    }
     await store.withLock(issue.number, async () => {
       if (restart) store.remove(issue.number);
       ctx.journal.append(issue.number, { kind: 'claimed', title: issue.title });
@@ -592,7 +602,7 @@ async function dependenciesMet(ctx: Ctx, issue: Issue): Promise<boolean> {
   if (!unmet.length) return true;
   const error = errors.length ? errors.join('; ') : undefined;
   const last = ctx.journal.read().findLast((e) => e.issue === issue.number);
-  const same = last?.kind === 'waiting' && last.on.join() === unmet.join() && last.error === error;
+  const same = last?.kind === 'waiting' && last.on.join() === unmet.join() && last.error === error && last.awaiting_review === undefined;
   if (!same) ctx.journal.append(issue.number, { kind: 'waiting', on: unmet, ...(error ? { error } : {}) });
   return false;
 }
@@ -908,6 +918,15 @@ export async function check(ctx: Ctx, n: number, reviewerName: string | undefine
 /** Whether werk merges this job's PR itself: always, or low-risk and intake rated it low. */
 export function werkMerges(job: Job, config: Config): boolean {
   return config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && job.intake?.risk === 'low');
+}
+
+/** Issue numbers (ascending) of the jobs in `ready-to-merge` that werk will not merge itself: they wait for a person. */
+export function awaitingReview(ctx: Ctx): number[] {
+  return ctx.store
+    .all()
+    .filter((j) => j.stage === 'ready-to-merge' && !werkMerges(j, ctx.config))
+    .map((j) => j.issue)
+    .sort((a, b) => a - b);
 }
 
 /** What a job waits on, for a driver to act on: its own work, the gate, CI checks (then werk merges), or a person. */

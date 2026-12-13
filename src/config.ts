@@ -121,7 +121,7 @@ export const Config = z
     source: Source,
     gate: z.object({ command: z.string().min(1), timeout: Duration.default(20 * 60e3) }).strict(),
     limits: z
-      .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2) })
+      .object({ gate_attempts: z.number().int().positive().default(3), review_rounds: z.number().int().positive().default(2), awaiting_review: z.number().int().positive().optional() })
       .strict()
       .prefault({}),
     spec: z.object({ approval: z.enum(['none', 'human']).default('none') }).strict().prefault({}),

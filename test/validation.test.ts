@@ -21,6 +21,12 @@ describe('config', () => {
     assert.equal(c.runner, 'auto');
   });
 
+  it('limits.awaiting_review is optional and a positive integer', () => {
+    assert.equal(parseConfig(BASE_CONFIG).limits.awaiting_review, undefined);
+    assert.equal(config({ limits: { awaiting_review: 3 } }).limits.awaiting_review, 3);
+    for (const bad of [0, -1, 1.5]) assert.throws(() => config({ limits: { awaiting_review: bad } }), ConfigError);
+  });
+
   it('parses durations', () => {
     assert.equal(config({ gate: { command: 'x', timeout: '90s' } }).gate.timeout, 90e3);
     assert.throws(() => config({ gate: { command: 'x', timeout: '20 minutes' } }), ConfigError);
