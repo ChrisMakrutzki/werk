@@ -92,7 +92,8 @@ export interface Issue {
 
 export type Feedback =
   | { kind: 'gate'; log: string }
-  | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[] }
+  /** Reviewers asked for changes; with `should`, they approved and the project fixes their `should` findings before merging (`review.should = "fix"`). */
+  | { kind: 'review'; findings: (ReviewFinding & { reviewer: string })[]; should?: true }
   | { kind: 'conflict' }
   | { kind: 'behind' }
   /** werk rebased the branch onto the moved base itself; `from` is the head before the rebase. */
@@ -142,6 +143,10 @@ export interface Job {
     unaddressed?: (ReviewFinding & { reviewer: string })[];
     /** Findings werk posted to the PR per reviewer; kept for the job's life so a later round does not post or journal them again. */
     posted?: Record<string, ReviewFinding[]>;
+    /** The job went back to build once for its approving reviewers' `should` findings (`review.should = "fix"`); kept for the job's life so it cannot return again. */
+    shouldReturned?: true;
+    /** Findings werk filed as follow-up issues per reviewer (`review.should = "file"`); kept for the job's life so a later round does not file them again. */
+    filed?: Record<string, ReviewFinding[]>;
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

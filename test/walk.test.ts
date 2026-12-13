@@ -1081,6 +1081,79 @@ function toReview(n: number, flags: string[]): string {
   return build.worktree;
 }
 
+describe('review.should', () => {
+  let saved: string;
+  const finding = { file: 'src/a.ts', line: 4, severity: 'should', summary: 'name it better' };
+  const setup = (should: 'fix' | 'file') => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), `werk-walk-should-${should}-`));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), `${CONFIG}\n[review]\nshould = "${should}"\n`);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+  };
+  const teardown = () => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  };
+  const reviewOnce = (verdictFindings: unknown[]) => {
+    const [code] = ok('next');
+    write(code.result_file, { verdict: 'approve', findings: verdictFindings });
+    return ok('report', '7', '--reviewer', 'code');
+  };
+
+  describe('"file"', () => {
+    before(() => setup('file'));
+    after(teardown);
+
+    it('files the finding as a follow-up issue before the merge and keeps #7 out of "fixed later"', () => {
+      toReview(7, []);
+      assert.equal(reviewOnce([finding]).stage, 'ready-to-merge');
+      const filed = (ok('log', '7') as any[]).findLast((e) => e.kind === 'effect' && e.effect === 'file-issue');
+      assert.equal(filed.reviewer, 'code');
+      const created = issue(filed.filed);
+      assert.equal(created.status, null);
+      assert.equal(created.backlog, true);
+      assert.equal(created.title, 'name it better');
+      assert.match(created.body, /Follow-up to #7 \(PR #1000\)/);
+      assert.match(created.body, /`src\/a\.ts:4`/);
+      assert.equal(ok('status')[0].stage, 'ready-to-merge');
+      assert.match(spawnSync(process.execPath, [CLI, '-C', root, 'log', '7'], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } }).stdout, new RegExp(`file-issue #${filed.filed} \\(code\\)`));
+      const p = join(fixture(), 'prs', '1000.json');
+      write(p, { ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' });
+      ok('next');
+      assert.equal(ok('status', '--all')[0].stage, 'done');
+      assert.deepEqual(ok('log', '--stats').outcomes.fixed, []);
+    });
+  });
+
+  describe('"fix"', () => {
+    before(() => setup('fix'));
+    after(teardown);
+
+    it('returns an approve with a should finding to build once, then reaches ready-to-merge', () => {
+      toReview(7, []);
+      assert.equal(reviewOnce([finding]).stage, 'build');
+      const [build] = ok('next');
+      assert.equal(build.stage, 'build');
+      assert.equal(build.return, 'review');
+      const prompt = readFileSync(build.prompt_file, 'utf8');
+      assert.match(prompt, /the reviewers approved, and this project fixes their `should` findings before merging \(`review\.should = "fix"`\)/);
+      assert.match(prompt, /\[should\] src\/a\.ts:4 \(code\): name it better/);
+      assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '1000.json'), 'utf8')).draft, true);
+      write(build.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+      ok('report', '7');
+      assert.equal(ok('gate', '7').stage, 'review');
+      assert.equal(reviewOnce([finding]).stage, 'ready-to-merge');
+      assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '1000.json'), 'utf8')).draft, false);
+      const judged = (ok('log', '7') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder');
+      assert.equal(judged.length, 1);
+      assert.equal(judged[0].summary, 'name it better');
+      assert.equal(typeof judged[0].addressed, 'boolean');
+    });
+  });
+});
+
 describe('a late reviewer report', () => {
   let saved: string;
   before(() => {
