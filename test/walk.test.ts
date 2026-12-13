@@ -1621,12 +1621,18 @@ describe('reproduction check', () => {
       assert.equal(prompt.includes('test/c.test.ts'), false);
       assert.equal(prompt.includes('src/app.ts'), false);
       assert.ok(prompt.indexOf('## Changes to existing tests') < prompt.indexOf('## Focus'));
+      assert.ok(prompt.includes('does not name it.\n\n## Changes to existing tests'));
+      assert.match(prompt, /\(deleted\)\n\n## Focus/);
+      assert.doesNotMatch(prompt, /\n\n\n## Focus/);
     });
 
     it('has no such section without those files', () => {
       writeFileSync(join(root, '.werk', 'config.toml'), WIDE);
       status(99, ['A test/c.test.ts', 'M src/app.ts']);
-      assert.equal(reviewPrompt(99).includes('Changes to existing tests'), false);
+      const prompt = reviewPrompt(99);
+      assert.equal(prompt.includes('Changes to existing tests'), false);
+      assert.ok(prompt.includes('does not name it.\n\n## Focus'));
+      assert.doesNotMatch(prompt, /\n\n\n## Focus/);
     });
   });
 });
