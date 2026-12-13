@@ -22,9 +22,11 @@ export function render(template: string, vars: Record<string, string>): string {
   return template.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? '');
 }
 
-/** Wraps untrusted text in a tag. Closing tags inside are defused so the data cannot end its own wrapper. */
+/** Wraps untrusted text in a tag. Closing tags inside, in any letter case and with whitespace around the slash, name or bracket, are defused so the data cannot end its own wrapper. */
 export function data(tag: string, text: string): string {
-  const safe = text.replaceAll(`</${tag}>`, `<\\/${tag}>`);
+  const escaped = tag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const closing = new RegExp(`<\\s*/\\s*${escaped}\\s*>`, 'gi');
+  const safe = text.replace(closing, () => `<\\/${tag}>`);
   return `<${tag}>\n${safe}\n</${tag}>`;
 }
 
