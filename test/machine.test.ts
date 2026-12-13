@@ -565,6 +565,48 @@ describe('transition', () => {
     assert.equal(j.stage, 'needs-human');
   });
 
+  describe('review.answering', () => {
+    const two = [
+      { file: 'a.ts', line: 10, severity: 'must' as const, summary: 'bug' },
+      { file: 'b.ts', line: 40, severity: 'should' as const, summary: 'name' },
+    ];
+    const inRound = () => job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code'] } });
+    const tagged = two.map((f) => ({ ...f, reviewer: 'code' }));
+    const answered = () => transition(inRound(), { type: 'review', results: { code: { verdict: 'changes', findings: two } }, head: 'abc' }, cfg).job;
+    const built = () => transition(answered(), { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+
+    it('a changes round remembers its builder findings and the head', () => {
+      const j = answered();
+      assert.equal(j.stage, 'build');
+      assert.deepEqual(j.review.answering, { head: 'abc', findings: tagged });
+      assert.deepEqual((j.feedback as { findings: unknown }).findings, tagged);
+    });
+
+    it('without a head, only the findings', () => {
+      const j = transition(inRound(), { type: 'review', results: { code: changes } }, cfg).job;
+      assert.deepEqual(Object.keys(j.review.answering!), ['findings']);
+    });
+
+    it('a gate pass into review forgets them', () => {
+      const j = transition(built(), { type: 'gate', pass: true, log: '' }, cfg).job;
+      assert.equal(j.stage, 'review');
+      assert.equal(j.review.answering, undefined);
+    });
+
+    it('a gate fail and a carried pass keep them', () => {
+      const failed = transition(built(), { type: 'gate', pass: false, log: 'x' }, cfg).job;
+      assert.deepEqual(failed.review.answering, { head: 'abc', findings: tagged });
+      const carried = transition(built(), { type: 'gate', pass: true, log: '', carried: [{ issue: 9, branch: 'b' }] }, cfg).job;
+      assert.deepEqual(carried.review.answering, { head: 'abc', findings: tagged });
+    });
+
+    it('a round at the review limit sets none', () => {
+      const j = transition({ ...inRound(), counters: { gate_attempts: 0, review_rounds: 2 } }, { type: 'review', results: { code: changes }, head: 'abc' }, cfg).job;
+      assert.equal(j.stage, 'needs-human');
+      assert.equal(j.review.answering, undefined);
+    });
+  });
+
   it('a reviewer that approves after a fix is not rerun', () => {
     let j = job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code', 'ux'] } });
     j = transition(j, { type: 'review', results: { code: changes, ux: changes } }, config({ limits: { review_rounds: 5 } })).job;

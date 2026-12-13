@@ -50,6 +50,18 @@ export interface Stats {
   merges: { day: string; by_person: number; by_werk: number }[];
   /** Tokens per stage, in the stages' order, and per model (or command), most first. */
   tokens: { stages: TokenStat[]; models: TokenStat[] };
+  /** Review findings per reviewer and severity, by what became of them. */
+  findings: FindingStat[];
+}
+
+export interface FindingStat {
+  reviewer: string;
+  severity: 'must' | 'should';
+  findings: number;
+  addressed: number;
+  not_addressed: number;
+  /** Not judged: findings that went only to the PR, or whose lines could not be compared. */
+  unknown: number;
 }
 
 function day(iso: string): string {
@@ -72,6 +84,7 @@ export function stats(entries: JournalEntry[]): Stats {
   const merges = new Map<string, { by_person: number; by_werk: number }>();
   const byStage = new Map<string, TokenStat>();
   const byModel = new Map<string, TokenStat>();
+  const byFinding = new Map<string, FindingStat>();
   /** What each running agent was started with, for reports whose usage names no model. */
   const startedWith = new Map<string, string>();
   const add = (into: Map<string, TokenStat>, key: string, u: { tokens: number; output?: number; cost_usd?: number }) => {
@@ -105,6 +118,16 @@ export function stats(entries: JournalEntry[]): Stats {
         j.gate_runs++;
         if (!e.pass) j.gate_failures++;
         break;
+      case 'finding': {
+        const key = `${e.reviewer}|${e.severity}`;
+        const f = byFinding.get(key) ?? { reviewer: e.reviewer, severity: e.severity, findings: 0, addressed: 0, not_addressed: 0, unknown: 0 };
+        f.findings++;
+        if (e.addressed === true) f.addressed++;
+        else if (e.addressed === false) f.not_addressed++;
+        else f.unknown++;
+        byFinding.set(key, f);
+        break;
+      }
       case 'dropped':
         j.stage = null;
         j.entered = null;
@@ -149,6 +172,7 @@ export function stats(entries: JournalEntry[]): Stats {
       stages: order.filter((st) => byStage.has(st)).map((st) => byStage.get(st)!),
       models: [...byModel.values()].sort((a, b) => b.tokens - a.tokens),
     },
+    findings: [...byFinding.values()].sort((a, b) => a.reviewer.localeCompare(b.reviewer) || (a.severity === b.severity ? 0 : a.severity === 'must' ? -1 : 1)),
   };
 }
 
@@ -205,6 +229,19 @@ export function describeStats(s: Stats): string {
     out.push('', 'Tokens per model');
     out.push(...tokenTable('model', s.tokens.models));
   }
+  out.push('', "Review findings (addressed: the next build changed the finding's lines)");
+  out.push(
+    ...(s.findings.length
+      ? table(
+          ['reviewer', 'severity', 'findings', 'addressed', 'not addressed', 'unknown', 'share'],
+          s.findings.map((f) => {
+            const judged = f.addressed + f.not_addressed;
+            return [f.reviewer, f.severity, String(f.findings), String(f.addressed), String(f.not_addressed), String(f.unknown), judged ? `${Math.round((100 * f.addressed) / judged)}%` : ''];
+          }),
+          [2, 3, 4, 5, 6],
+        ).map((l) => `  ${l}`)
+      : ['  none yet']),
+  );
   out.push('', 'Merges per day');
   out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));
   return out.join('\n');

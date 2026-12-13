@@ -128,6 +128,8 @@ export interface Job {
     rebased?: boolean;
     /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder. */
     findings?: (ReviewFinding & { reviewer: string })[];
+    /** Findings sent to the builder by the latest round, judged when the job next passes the gate into review; `head` is the branch head the reviewers saw. */
+    answering?: { head?: string; findings: (ReviewFinding & { reviewer: string })[] };
   };
   /** Session handles by key: a stage name, or `review:<reviewer>`. */
   sessions: Record<string, string>;

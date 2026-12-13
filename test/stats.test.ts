@@ -111,4 +111,41 @@ describe('log --stats', () => {
     const t = stats([e(0, 5, { kind: 'waiting', on: [4] }), e(1, 5, { kind: 'waiting', on: [4], error: 'x' })]);
     assert.deepEqual(t.jobs, []);
   });
+
+  describe('review findings', () => {
+    const f = (min: number, issue: number, reviewer: string, severity: 'must' | 'should', to: 'builder' | 'pr', addressed?: boolean) =>
+      e(min, issue, { kind: 'finding', reviewer, severity, file: 'a.ts', line: 1, summary: 's', to, ...(addressed === undefined ? {} : { addressed }) });
+    const t = stats([
+      f(1, 1, 'ux', 'must', 'builder', true),
+      f(2, 1, 'code', 'should', 'builder', false),
+      f(3, 1, 'code', 'must', 'builder', true),
+      f(4, 2, 'code', 'must', 'builder', false),
+      f(5, 2, 'code', 'must', 'pr'),
+      f(6, 2, 'code', 'must', 'builder'),
+      f(7, 2, 'lint', 'should', 'pr'),
+    ]);
+
+    it('counts per reviewer and severity, sorted by reviewer then must before should', () => {
+      assert.deepEqual(t.findings, [
+        { reviewer: 'code', severity: 'must', findings: 4, addressed: 1, not_addressed: 1, unknown: 2 },
+        { reviewer: 'code', severity: 'should', findings: 1, addressed: 0, not_addressed: 1, unknown: 0 },
+        { reviewer: 'lint', severity: 'should', findings: 1, addressed: 0, not_addressed: 0, unknown: 1 },
+        { reviewer: 'ux', severity: 'must', findings: 1, addressed: 1, not_addressed: 0, unknown: 0 },
+      ]);
+    });
+
+    it('prints the table with right-aligned numbers and an empty share when nothing was judged', () => {
+      const text = describeStats(t);
+      assert.match(text, /^Review findings \(addressed: the next build changed the finding's lines\)$/m);
+      assert.match(text, /^ {2}reviewer +severity +findings +addressed +not addressed +unknown +share$/m);
+      assert.match(text, /^ {2}code +must +4 +1 +1 +2 +50%$/m);
+      assert.match(text, /^ {2}code +should +1 +0 +1 +0 +0%$/m);
+      assert.match(text, /^ {2}lint +should +1 +0 +0 +1$/m);
+      assert.ok(text.indexOf('Review findings') > text.indexOf('Tokens per stage') && text.indexOf('Review findings') < text.indexOf('Merges per day'));
+    });
+
+    it('says none yet without finding entries', () => {
+      assert.match(describeStats(stats([])), /^Review findings .*\n {2}none yet$/m);
+    });
+  });
 });

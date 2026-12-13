@@ -663,7 +663,14 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     store.save(job);
     return { issue: n, stage: job.stage, waiting_for: missing };
   }
-  const after = await advance(ctx, job, { type: 'review', results, failed });
+  // Findings that go only to the PR: an advisory reviewer's, and a blocking approve's.
+  for (const { name } of ctx.config.reviewers) {
+    const r = results[name];
+    if (!pending.includes(name) || !r) continue;
+    if (isAdvisory(ctx.config, name) || r.verdict === 'approve') for (const f of r.findings) ctx.journal.append(n, findingEntry(name, f, 'pr'));
+  }
+  const head = job.worktree ? await ctx.forge.head(job.worktree) : undefined;
+  const after = await advance(ctx, job, { type: 'review', results, failed, ...(head ? { head } : {}) });
   return { issue: n, stage: after.stage };
 }
 
@@ -775,6 +782,22 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
+    // A pass back into review ends the builds that answer the last round: judge its findings now.
+    const answering = current.review.answering;
+    if (pass && !carried.length && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
+      let ranges: Range[] | null = null;
+      if (answering.head) {
+        try {
+          ranges = await ctx.forge.changedRanges(job.worktree!, answering.head);
+        } catch {
+          ranges = null;
+        }
+      }
+      for (const f of answering.findings) {
+        const addressed = findingAddressed(f, ranges);
+        ctx.journal.append(n, { ...findingEntry(f.reviewer, f, 'builder'), ...(addressed === undefined ? {} : { addressed }) });
+      }
+    }
     // Keep the feedback compact; the full log stays in gate.log.
     return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}) });
   });
@@ -912,6 +935,21 @@ export function status(ctx: Ctx, all = false, since?: number) {
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
     findings: (j.review.findings ?? []).map(({ reviewer, severity, file, line, summary }) => ({ reviewer, severity, file, line, summary })),
   }));
+}
+
+const FINDING_WINDOW = 3;
+type Range = { file: string; start: number; end: number };
+
+/** Whether the build's diff touched a finding's lines: true or false; undefined when it cannot be told (no file, or no ranges because git failed or no head was kept). */
+export function findingAddressed(finding: { file: string; line: number }, ranges: Range[] | null): boolean | undefined {
+  if (!finding.file || !ranges) return undefined;
+  const inFile = ranges.filter((r) => r.file === finding.file);
+  if (finding.line <= 0) return inFile.length > 0;
+  return inFile.some((r) => r.start - FINDING_WINDOW <= finding.line && finding.line <= r.end + FINDING_WINDOW);
+}
+
+function findingEntry(reviewer: string, f: { severity: 'must' | 'should'; file: string; line: number; summary: string }, to: 'builder' | 'pr') {
+  return { kind: 'finding' as const, reviewer, severity: f.severity, file: f.file, line: f.line, summary: (f.summary.split('\n')[0] ?? '').slice(0, 200), to };
 }
 
 /** One indented line per finding kept on a job, for the status and run summaries. */
