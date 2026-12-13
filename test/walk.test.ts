@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../src/engine.js';
 import { newJob } from '../src/types.js';
@@ -1100,8 +1100,8 @@ describe('review findings in the journal', () => {
     assert.deepEqual(delta('code', 'must'), [1, 1, 0, 0]);
     assert.deepEqual(delta('code', 'should'), [1, 0, 1, 0]);
     assert.deepEqual(delta('lint', 'must'), [1, 0, 0, 1]);
-    assert.match(stats, /^ {2}code +must +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
-    assert.match(stats, /^ {2}code +should +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
+    assert.match(stats, /^ {2}code +must +\d+ +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
+    assert.match(stats, /^ {2}code +should +\d+ +\d+ +\d+ +\d+ +\d+ +\d+%$/m);
   });
 });
 
@@ -1971,5 +1971,97 @@ describe('limits.stop_on_repeated_must', () => {
     assert.equal(reviewRound(61, finding(10)).stage, 'build');
     assert.equal(build(61, 'a.ts:9-11\n'), 'review');
     assert.equal(reviewRound(61, finding(11)).stage, 'build');
+  });
+});
+
+describe('findings outside the diff do not block', () => {
+  const entries = (n: number) => ok('log', String(n)) as any[];
+  const outsideFindings = (n: number) => entries(n).filter((e) => e.kind === 'finding' && e.outside_diff);
+  const prComments = (n: number) => {
+    const pr = ok('status').find((j: any) => j.issue === n).pr.number;
+    return JSON.parse(readFileSync(join(fixture(), 'prs', `${pr}.json`), 'utf8')).comments as string[];
+  };
+  const ranges = (n: number, text: string) => {
+    mkdirSync(join(fixture(), 'diff-ranges'), { recursive: true });
+    writeFileSync(join(fixture(), 'diff-ranges', `${n}.txt`), text);
+  };
+  const review = (n: number, findings: { file: string; line: number; severity: 'must' | 'should'; summary: string }[]) => {
+    const [code] = ok('next', '--only', String(n));
+    write(code.result_file, { verdict: findings.some((f) => f.severity === 'must') ? 'changes' : 'approve', findings });
+    return ok('report', String(n), '--reviewer', 'code');
+  };
+  const state = (n: number) => JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8'));
+  // Jobs count against the concurrency limit until they end.
+  afterEach(() => {
+    for (const n of [90, 91, 92, 93, 94, 95, 96]) if (existsSync(join(root, '.werk', 'state', `${n}.json`))) werk('drop', String(n));
+  });
+
+  it('a must on an unchanged line counts as approve: ready to merge, on the PR with the marker', () => {
+    toReview(90, []);
+    ranges(90, 'a.ts:10-12\n');
+    assert.equal(review(90, [{ file: 'a.ts', line: 40, severity: 'must', summary: 'far away' }]).stage, 'ready-to-merge');
+    assert.deepEqual(prComments(90).filter((c) => c.includes('outside the diff')), ['**werk** · review `code`: outside the diff (does not block)\n\n- [must] a.ts:40: far away']);
+    const f = entries(90).filter((e) => e.kind === 'finding');
+    assert.equal(f.length, 1);
+    assert.deepEqual([f[0].to, f[0].outside_diff, f[0].severity], ['pr', true, 'must']);
+    assert.equal(state(90).review.verdicts.code, 'approve');
+    assert.equal(state(90).review.findings, undefined);
+    assert.match(spawnSync(process.execPath, [CLI, '-C', root, 'log', '90'], { encoding: 'utf8' }).stdout, /a\.ts:40 \(code\): far away → on the PR \(outside the diff\)$/m);
+  });
+
+  it('a file the branch did not touch is outside', () => {
+    toReview(91, []);
+    ranges(91, 'a.ts:10-12\n');
+    assert.equal(review(91, [{ file: 'b.ts', line: 11, severity: 'must', summary: 'other file' }]).stage, 'ready-to-merge');
+    assert.equal(outsideFindings(91).length, 1);
+  });
+
+  it('a must inside a changed hunk still blocks; the outside finding of the same review goes to the PR only', () => {
+    toReview(92, []);
+    ranges(92, 'a.ts:10-12\n');
+    const r = review(92, [
+      { file: 'a.ts', line: 11, severity: 'must', summary: 'in the hunk' },
+      { file: 'a.ts', line: 40, severity: 'must', summary: 'far away' },
+    ]);
+    assert.equal(r.stage, 'build');
+    assert.deepEqual(state(92).feedback.findings.map((f: any) => f.summary), ['in the hunk']);
+    assert.deepEqual(state(92).review.answering.findings.map((f: any) => f.summary), ['in the hunk']);
+    assert.equal(state(92).review.verdicts.code, 'changes');
+    assert.equal(prComments(92).filter((c) => c.includes('outside the diff')).length, 1);
+    assert.match(prComments(92).find((c) => c.includes('outside the diff'))!, /a\.ts:40: far away/);
+    const [build] = ok('next', '--only', '92');
+    const prompt = readFileSync(build.prompt_file, 'utf8');
+    assert.match(prompt, /in the hunk/);
+    assert.doesNotMatch(prompt, /far away/);
+    assert.equal(entries(92).filter((e) => e.kind === 'finding').length, 1, 'the in-diff finding is journaled at the gate pass, the outside one at the report');
+    assert.equal(outsideFindings(92).length, 1);
+  });
+
+  it('three lines of slack count as in the diff, four do not', () => {
+    toReview(93, []);
+    ranges(93, 'a.ts:10-12\n');
+    assert.equal(review(93, [{ file: 'a.ts', line: 15, severity: 'must', summary: 'near' }]).stage, 'build');
+    ok('drop', '93');
+    toReview(94, []);
+    ranges(94, 'a.ts:10-12\n');
+    assert.equal(review(94, [{ file: 'a.ts', line: 16, severity: 'must', summary: 'too far' }]).stage, 'ready-to-merge');
+  });
+
+  it('a check reviewer failure with no file still blocks while ranges are present', () => {
+    toReview(95, ['checks']);
+    writeFileSync(join(ok('status').find((j: any) => j.issue === 95).worktree, 'axe-fail'), '');
+    ranges(95, 'a.ts:10-12\n');
+    const [code] = ok('next', '--only', '95');
+    write(code.result_file, { verdict: 'approve', findings: [] });
+    ok('report', '95', '--reviewer', 'code');
+    assert.equal(werk('check', '95', '--reviewer', 'size').out.stage, 'review');
+    assert.equal(werk('check', '95', '--reviewer', 'axe').out.stage, 'build');
+    assert.equal(outsideFindings(95).length, 0);
+  });
+
+  it('without a diff-ranges file nothing is split', () => {
+    toReview(96, []);
+    assert.equal(review(96, [{ file: 'a.ts', line: 40, severity: 'must', summary: 'anywhere' }]).stage, 'build');
+    assert.equal(outsideFindings(96).length, 0);
   });
 });

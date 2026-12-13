@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 import { data } from '../src/prompts.js';
 
@@ -36,5 +37,13 @@ describe('data', () => {
 
   it('escapes regex metacharacters in the tag', () => {
     assert.equal(data('a.b', '</a.b> </aXb>'), '<a.b>\n<\\/a.b> </aXb>\n</a.b>');
+  });
+});
+
+describe('review prompt', () => {
+  it('tells reviewers that only findings on changed lines block', () => {
+    const text = readFileSync(new URL('../../prompts/review.md', import.meta.url), 'utf8');
+    assert.match(text, /`file` and `line` must point at a line the branch changed \(within a few lines\)/);
+    assert.match(text, /posted on the PR as a note and does not block, however severe/);
   });
 });
