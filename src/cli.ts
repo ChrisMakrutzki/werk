@@ -246,6 +246,13 @@ async function main(argv: string[]): Promise<number> {
         throw new UsageError(`unknown command "${cmd}"\n\n${USAGE}`);
     }
     print(cmd, out, json);
+    if (cmd === 'status' && !json) {
+      const cap = ctx.config.limits.awaiting_review;
+      const counted = engine.awaitingReview(ctx);
+      if (cap !== undefined && counted.length >= cap) {
+        console.log(`claiming paused: ${counted.length} PRs wait for a person (${counted.map((n) => `#${n}`).join(', ')}), limits.awaiting_review = ${cap}`);
+      }
+    }
     return 0;
   } catch (e) {
     const usage = e instanceof UsageError || e instanceof ConfigError || e instanceof TransitionError || String((e as { code?: unknown }).code).startsWith('ERR_PARSE_ARGS');

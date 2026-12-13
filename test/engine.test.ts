@@ -156,3 +156,62 @@ describe('one auto-merge per next pass', () => {
     assert.equal(ctx.store.get(8)!.stage, 'done');
   });
 });
+
+describe('limits.awaiting_review', () => {
+  /** Seeds `ready-to-merge` jobs with open PRs (state per issue) and a ready issue 9. */
+  function seed(over: Record<string, unknown>, jobs: Record<number, { state?: string; risk?: 'low' | 'high' }>) {
+    writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
+    mkdirSync(join(root, 'fixture', 'prs'), { recursive: true });
+    const ctx: Ctx = makeCtx(root, config(over));
+    for (const [k, { state = 'open', risk = 'low' }] of Object.entries(jobs)) {
+      const n = Number(k);
+      const wt = join(root, 'fixture', 'worktrees', `w-#${n}`);
+      mkdirSync(wt, { recursive: true });
+      writeFileSync(join(root, 'fixture', 'issues', `${n}.json`), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
+      writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state, checks: 'pending' }));
+      ctx.store.save({
+        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
+        gated: { head: `fixture-head-${n}`, base: 'tip' },
+        intake: { verdict: 'accept', type: 'fix', slug: 'x', risk, flags: [] },
+      });
+    }
+    writeFileSync(join(root, 'fixture', 'issues', '9.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready' }));
+    return ctx;
+  }
+  const waits = (ctx: Ctx) => ctx.journal.read().filter((e) => e.issue === 9 && e.kind === 'waiting');
+
+  it('claims nothing at the cap and journals the hold once', async () => {
+    const ctx = seed({ limits: { awaiting_review: 2 } }, { 7: {}, 8: {} });
+    await next(ctx);
+    assert.equal(ctx.store.get(9), undefined);
+    assert.equal(ctx.journal.read().some((e) => e.issue === 9 && e.kind === 'claimed'), false);
+    assert.equal(waits(ctx).length, 1);
+    assert.deepEqual({ ...waits(ctx)[0] }, { ...waits(ctx)[0], kind: 'waiting', on: [7, 8], awaiting_review: 2 });
+    await next(ctx);
+    assert.equal(waits(ctx).length, 1);
+  });
+
+  it('a PR merged in the same pass frees its place', async () => {
+    const ctx = seed({ limits: { awaiting_review: 2 } }, { 7: {}, 8: { state: 'merged' } });
+    await next(ctx);
+    assert.ok(ctx.store.get(9));
+  });
+
+  it('does not count a job werk merges itself', async () => {
+    const low = seed({ merge: { auto: 'low-risk' }, limits: { awaiting_review: 1 } }, { 7: { risk: 'low' } });
+    await next(low);
+    assert.ok(low.store.get(9));
+  });
+
+  it('counts a high-risk job under low-risk', async () => {
+    const high = seed({ merge: { auto: 'low-risk' }, limits: { awaiting_review: 1 } }, { 7: { risk: 'high' } });
+    await next(high);
+    assert.equal(high.store.get(9), undefined);
+  });
+
+  it('claims as before without a cap', async () => {
+    const ctx = seed({}, { 7: {}, 8: {} });
+    await next(ctx);
+    assert.ok(ctx.store.get(9));
+  });
+});

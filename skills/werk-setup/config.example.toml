@@ -43,6 +43,7 @@ timeout = "20m"                      # WERK_ISSUE is set while it runs
 [limits]
 gate_attempts = 3                    # failed gates before needs-human
 review_rounds = 2                    # review rounds asking for changes before needs-human
+# awaiting_review = 5  # PRs waiting for a person to merge before werk claims no more issues; unset = no cap
 
 [spec]
 approval = "none"                    # none | human: wait for the card in approved
