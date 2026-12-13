@@ -120,6 +120,21 @@ describe('config', () => {
     });
   });
 
+  describe('verify', () => {
+    it('defaults to the test globs, no reproduction command and the gate timeout', () => {
+      const v = config().verify;
+      assert.deepEqual(v.tests, ['**/*.test.*', '**/*.spec.*', '**/*_test.*', '**/test_*.*', '**/__tests__/**', 'test/**', 'tests/**']);
+      assert.deepEqual([v.repro, v.timeout], [undefined, undefined]);
+    });
+    it('parses its keys', () => {
+      assert.deepEqual(config({ verify: { tests: ['t/**'], repro: 'npm test', timeout: '10m' } }).verify, { tests: ['t/**'], repro: 'npm test', timeout: 600e3 });
+    });
+    it('rejects a timeout that is not a duration, and an unknown key', () => {
+      assert.throws(() => config({ verify: { timeout: 'ten minutes' } }), /verify\.timeout/);
+      assert.throws(() => config({ verify: { mutation: 'x' } }), /verify/);
+    });
+  });
+
   it('rejects unknown keys', () => {
     assert.throws(() => config({ concurency: 2 }), /concurency|Unrecognized/);
   });
@@ -414,6 +429,33 @@ describe('doctor with check reviewers', () => {
     assert.equal(c.ok, false);
     assert.match(c.detail, /reviewer chk0: no-such-prog-xyz is not on PATH/);
     assert.match(c.detail, /reviewer chk1: unknown placeholder \{nope\}/);
+  });
+});
+
+describe('doctor with verify.repro', () => {
+  const run = async (repro?: string) => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+    try {
+      mkdirSync(join(dir, '.werk'));
+      const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+      writeFileSync(join(dir, '.werk', 'config.toml'), base + (repro === undefined ? '' : `[verify]\nrepro = ${JSON.stringify(repro)}\n`));
+      return (await doctor(dir)).find((x) => x.name === 'verify repro');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  it('has no check while repro is unset', async () => {
+    assert.equal(await run(), undefined);
+  });
+  it('accepts a command on PATH with {files}', async () => {
+    assert.equal((await run('sh -c true {files}'))?.ok, true);
+  });
+  it('names a program that is not on PATH and an unknown placeholder', async () => {
+    const c = (await run('no-such-prog-xyz {nope} {files}'))!;
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /no-such-prog-xyz is not on PATH/);
+    assert.match(c.detail, /unknown placeholder \{nope\}/);
+    assert.doesNotMatch(c.detail, /placeholder[^;]*\{files\},/);
   });
 });
 

@@ -1427,6 +1427,188 @@ describe('carried commits', () => {
   });
 });
 
+describe('reproduction check', () => {
+  let outer: string;
+  const pushes = () => (existsSync(join(fixture(), 'pushes.log')) ? readFileSync(join(fixture(), 'pushes.log'), 'utf8') : '');
+  const stage = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).stage;
+  const status = (n: number, lines: string[]) => writeFileSync(join(fixture(), 'changed', `${n}.status`), lines.join('\n') + '\n');
+  // Every job of this describe stays in review, so the slots must not run out.
+  const WIDE = CONFIG.replace('concurrency = 2', 'concurrency = 20');
+  const setRepro = (command: string) => writeFileSync(join(root, '.werk', 'config.toml'), `${WIDE}\n[verify]\nrepro = ${JSON.stringify(command)}\n`);
+  const reproEntries = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'repro');
+  /** Fails on the base unless the walk creates `base-passes` in the fixture. */
+  const REPRO = 'test -e ../../base-passes';
+
+  /** Takes an issue of a type through intake, spec and build to the gate. */
+  function toGate(n: number, type: string) {
+    addIssue(n, 'ready');
+    const [intake] = ok('next', '--only', String(n));
+    write(intake.result_file, { verdict: 'accept', type, slug: `repro-${n}`, risk: 'low', flags: [] });
+    ok('report', String(n));
+    const [spec] = ok('next', '--only', String(n));
+    write(spec.result_file, { spec_markdown: '# Spec' });
+    ok('report', String(n));
+    const [build] = ok('next', '--only', String(n));
+    write(build.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    ok('report', String(n));
+  }
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-repro-'));
+    mkdirSync(join(root, '.werk'));
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+  beforeEach(() => {
+    rmSync(join(fixture(), 'base-passes'), { force: true });
+    setRepro(REPRO);
+  });
+
+  it('goes on to review when the tests fail on the base, and removes the checkout', () => {
+    toGate(90, 'feature');
+    status(90, ['A test/new.test.ts', 'M src/app.ts']);
+    const g = werk('gate', '90');
+    assert.equal(g.code, 0, JSON.stringify(g));
+    assert.equal(g.out.stage, 'review');
+    const [e] = reproEntries(90);
+    assert.equal(e.reproduced, true);
+    assert.deepEqual(e.files, ['test/new.test.ts']);
+    assert.equal(e.exit_code, 1);
+    assert.equal(existsSync(join(fixture(), 'base-checkouts', '90')), false);
+  });
+
+  it('sends the job back to build when the tests pass on the base', () => {
+    toGate(91, 'feature');
+    status(91, ['A test/new.test.ts']);
+    writeFileSync(join(fixture(), 'base-passes'), '');
+    const g = werk('gate', '91');
+    assert.equal(g.code, 1);
+    assert.equal(g.out.pass, false);
+    assert.match(g.out.repro, /passed: no test the branch added or changed fails without the change/);
+    assert.match(g.out.repro, /on the base commit fixture/);
+    assert.equal(g.out.stage, 'build');
+    assert.equal(pushes().includes('repro-91'), false);
+    assert.equal(ok('status').find((j: any) => j.issue === 91).counters.gate_attempts, 1);
+    const [e] = reproEntries(91);
+    assert.equal(e.reproduced, false);
+    assert.deepEqual(e.files, ['test/new.test.ts']);
+    assert.equal(existsSync(join(fixture(), 'base-checkouts', '91')), false);
+    const [a] = ok('next', '--only', '91');
+    assert.equal(a.return, 'repro');
+    const prompt = readFileSync(a.prompt_file, 'utf8');
+    assert.match(prompt, /the check passed, but werk found no test that fails without your change/);
+    assert.ok(prompt.includes(`\`${REPRO}\``));
+    assert.match(prompt, /<repro-log>/);
+    // The next build, with a test that fails on the base, goes through.
+    rmSync(join(fixture(), 'base-passes'));
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    ok('report', '91');
+    assert.equal(ok('gate', '91').stage, 'review');
+  });
+
+  it('sends a fix job that changes no test file back without running the command', () => {
+    toGate(92, 'fix');
+    status(92, ['M src/app.ts', 'D test/gone.test.ts']);
+    const g = werk('gate', '92');
+    assert.equal(g.code, 1);
+    assert.match(g.out.repro, /^the branch adds or changes no test file \(verify\.tests: \*\*\/\*\.test\.\*/);
+    assert.equal(g.out.stage, 'build');
+    const [e] = reproEntries(92);
+    assert.deepEqual([e.reproduced, e.files, e.log], [false, [], undefined]);
+    assert.equal(existsSync(join(fixture(), 'base-checkouts', '92')), false);
+  });
+
+  it('does not check a tech job', () => {
+    setRepro('touch ../../ran-tech');
+    toGate(93, 'tech');
+    status(93, ['A test/new.test.ts']);
+    assert.equal(ok('gate', '93').stage, 'review');
+    assert.deepEqual(reproEntries(93), []);
+    assert.equal(existsSync(join(fixture(), 'ran-tech')), false);
+  });
+
+  it('does not check anything while verify.repro is unset', () => {
+    writeFileSync(join(root, '.werk', 'config.toml'), WIDE);
+    toGate(94, 'feature');
+    assert.equal(ok('gate', '94').stage, 'review');
+    assert.deepEqual(reproEntries(94), []);
+  });
+
+  it('fills {files} with the added and modified test files, quoted, and keeps the log', () => {
+    setRepro('echo {files} > ../../files.txt; exit 1');
+    toGate(95, 'feature');
+    status(95, ['A test/new.test.ts', 'M test/it\'s.test.ts', 'D test/old.test.ts', 'M src/app.ts']);
+    assert.equal(ok('gate', '95').stage, 'review');
+    // The shell reads the quotes werk put around the name with the apostrophe.
+    assert.equal(readFileSync(join(fixture(), 'files.txt'), 'utf8').trim(), "test/new.test.ts test/it's.test.ts");
+    assert.deepEqual(reproEntries(95)[0].files, ['test/new.test.ts', "test/it's.test.ts"]);
+    assert.ok(existsSync(reproEntries(95)[0].log));
+  });
+
+  it('leaves a deleted test file out of the base checkout', () => {
+    setRepro('ls test > ../../listing.txt; exit 1');
+    toGate(96, 'fix');
+    status(96, ['A test/a.test.ts', 'D test/b.test.ts']);
+    assert.equal(ok('gate', '96').stage, 'review');
+    assert.equal(readFileSync(join(fixture(), 'listing.txt'), 'utf8').trim(), 'a.test.ts');
+  });
+
+  it('counts a failed reproduction as a gate attempt and ends at needs-human', () => {
+    writeFileSync(join(fixture(), 'base-passes'), '');
+    toGate(97, 'feature');
+    status(97, ['A test/new.test.ts']);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(werk('gate', '97').out.stage, 'build');
+      const [a] = ok('next', '--only', '97');
+      write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+      ok('report', '97');
+    }
+    assert.equal(werk('gate', '97').out.stage, 'needs-human');
+    assert.match(JSON.parse(readFileSync(join(root, '.werk', 'state', '97.json'), 'utf8')).reason, /^no test fails without the change: with the branch's test files/);
+    assert.equal(stage(97), 'needs-human');
+  });
+
+  it('describes the entry in werk log', () => {
+    const r = spawnSync(process.execPath, [CLI, '-C', root, 'log', '90'], { encoding: 'utf8' });
+    assert.match(r.stdout, /repro: tests fail on the base \(exit 1\): test\/new\.test\.ts/);
+    const r2 = spawnSync(process.execPath, [CLI, '-C', root, 'log', '91'], { encoding: 'utf8' });
+    assert.match(r2.stdout, /repro: no test fails without the change: with the branch's test files/);
+  });
+
+  describe('the review prompt', () => {
+    /** The agent reviewer's prompt of an issue taken to review. */
+    function reviewPrompt(n: number): string {
+      toGate(n, 'fix');
+      assert.equal(ok('gate', String(n)).stage, 'review');
+      const code = ok('next', '--only', String(n)).find((a: any) => a.reviewer === 'code');
+      return readFileSync(code.prompt_file, 'utf8');
+    }
+
+    it('lists modified and deleted test files that existed before, not added ones', () => {
+      writeFileSync(join(root, '.werk', 'config.toml'), WIDE);
+      status(98, ['M test/a.test.ts', 'D test/b.test.ts', 'A test/c.test.ts', 'M src/app.ts']);
+      const prompt = reviewPrompt(98);
+      assert.match(prompt, /## Changes to existing tests/);
+      assert.match(prompt, /- `test\/a\.test\.ts` \(modified\): `git -C [^\n]+ diff main\.\.\.HEAD -- test\/a\.test\.ts`/);
+      assert.match(prompt, /- `test\/b\.test\.ts` \(deleted\)/);
+      assert.equal(prompt.includes('test/c.test.ts'), false);
+      assert.equal(prompt.includes('src/app.ts'), false);
+      assert.ok(prompt.indexOf('## Changes to existing tests') < prompt.indexOf('## Focus'));
+    });
+
+    it('has no such section without those files', () => {
+      writeFileSync(join(root, '.werk', 'config.toml'), WIDE);
+      status(99, ['A test/c.test.ts', 'M src/app.ts']);
+      assert.equal(reviewPrompt(99).includes('Changes to existing tests'), false);
+    });
+  });
+});
+
 describe('needs-human resume', () => {
   let saved: string;
   const stateFile = () => join(root, '.werk', 'state', '30.json');

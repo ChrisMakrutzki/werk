@@ -3,6 +3,7 @@
 //                     open defaults to true; false is a closed issue, which `ready()` skips
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
+//   changed/<issue>.status  the branch's changes with status, one `A|M|D <path>` per line (none when missing)
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   ranges/<issue>.txt  old-side line ranges the build changed since the reviewed head, one `path:start-end` per line (none when missing); `head` is always `fixture-head`
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
@@ -11,12 +12,13 @@
 //   heads/<issue>  the branch's HEAD (default fixture-head-<issue>); a rebase changes it to fixture-head-<issue>-rebased-<tip>
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
 //   range-diff-changed/<issue>  marker: the patch differs after the rebase
+//   base-checkouts/<issue>/  the base checkout of the reproduction check, made with the overlaid files created in it (content is irrelevant) and deleted on removal
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Forge, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
@@ -174,6 +176,34 @@ export class FixtureForge implements Forge {
     const m = /#(\d+)$/.exec(worktree);
     const p = m ? join(this.dir, 'changed', `${m[1]}.txt`) : '';
     return p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
+  }
+  async changedStatus(worktree: string): Promise<{ status: 'A' | 'M' | 'D'; file: string }[]> {
+    const m = /#(\d+)$/.exec(worktree);
+    const p = m ? join(this.dir, 'changed', `${m[1]}.status`) : '';
+    if (!p || !existsSync(p)) return [];
+    return readFileSync(p, 'utf8')
+      .split('\n')
+      .filter((l) => l.trim())
+      .map((l) => {
+        const r = /^([AMD])\s+(.+)$/.exec(l.trim())!;
+        return { status: r[1] as 'A' | 'M' | 'D', file: r[2]! };
+      });
+  }
+  async baseCheckout(worktree: string, _base: string, overlay: { write: string[]; remove: string[] }): Promise<string> {
+    const m = /#(\d+)$/.exec(worktree);
+    const path = join(this.dir, 'base-checkouts', m?.[1] ?? '0');
+    rmSync(path, { recursive: true, force: true });
+    mkdirSync(path, { recursive: true });
+    // The fixture's base has every test file the branch changed or deleted; the overlay writes or removes them.
+    for (const f of [...overlay.write, ...overlay.remove]) {
+      mkdirSync(dirname(join(path, f)), { recursive: true });
+      writeFileSync(join(path, f), '');
+    }
+    for (const f of overlay.remove) rmSync(join(path, f), { force: true });
+    return path;
+  }
+  async removeBaseCheckout(_worktree: string, path: string): Promise<void> {
+    rmSync(path, { recursive: true, force: true });
   }
   async head(_worktree: string): Promise<string> {
     return 'fixture-head';
