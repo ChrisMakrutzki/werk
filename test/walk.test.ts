@@ -301,6 +301,7 @@ describe('walk from ready to done', () => {
     assert.equal(b.return, 'conflict');
     assert.match(readFileSync(b.prompt_file, 'utf8'), /conflicts with `main`[\s\S]*rebase/);
     assert.match(readFileSync(b.prompt_file, 'utf8'), /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*unless the change itself changed[^]*then stop\./i);
+    assert.match(readFileSync(b.prompt_file, 'utf8'), /Last step[^]*werk removed your previous result file, so write the result file again/);
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
     write(b.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle with enough contrast.' });
     const behind = join(fixture(), 'behind', '7');
@@ -627,6 +628,7 @@ describe('waiting and limits', () => {
       assert.equal(b.return, 'behind');
       assert.match(readFileSync(b.prompt_file, 'utf8'), /moved[\s\S]*rebase/);
       assert.match(readFileSync(b.prompt_file, 'utf8'), /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*unless the change itself changed[^]*then stop\./i);
+      assert.match(readFileSync(b.prompt_file, 'utf8'), /Last step[^]*werk removed your previous result file, so write the result file again/);
       assert.equal(JSON.parse(readFileSync(prFile, 'utf8')).state, 'open');
       const log = ok('log', '60') as any[];
       assert.ok(!log.some((e) => e.kind === 'checks'), 'checks are not consulted while behind');
@@ -1639,6 +1641,7 @@ describe('carried commits', () => {
     assert.ok(prompt.includes(first.branch));
     assert.match(prompt, /rebase/);
     assert.match(prompt, /<\/commits>\s*Last step[^]*write the result file[^]*`done`[^]*`blocked`[^]*then stop/i);
+    assert.match(prompt, /Last step[^]*werk removed your previous result file, so write the result file again/);
     rmSync(carriedFile(81));
     built(a);
     assert.equal(ok('gate', '81').stage, 'review');

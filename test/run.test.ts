@@ -466,7 +466,7 @@ describe('werk run, builders in pal spaces', () => {
     const sends = palCmd('send');
     assert.equal(sends.length, 1);
     assert.deepEqual(sends[0]!.slice(0, 3), ['agent', 'send', 'ag1']);
-    assert.match(sends[0]![3]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\. The prompt file changed since your last turn: your work failed the check\. Read it again and work from it, not from your earlier answer\.$/);
+    assert.match(sends[0]![3]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\. The prompt file changed since your last turn: your work failed the check; werk removed your previous result file, so write it again when you are done\. Read it again and work from it, not from your earlier answer\.$/);
     assert.doesNotMatch(palCmd('start')[0]![8]!, /changed since your last turn/);
     assert.match(r.err, /#7 build: continued in pal \(ag1\)/);
     assert.equal(sessions(7), 'ag1');
@@ -633,8 +633,22 @@ describe('continuation brief', () => {
     assert.equal(continueBrief({ ...a, return: null }), freshBrief(a));
   });
   it('adds one sentence naming why', () => {
-    const why = { gate: 'your work failed the check', review: 'reviewers asked for changes, or for their should findings to be fixed', conflict: 'the pull request conflicts with the base branch and needs a rebase', behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again', rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged', round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged' } as const;
+    const rm = '; werk removed your previous result file, so write it again when you are done';
+    const why = {
+      gate: 'your work failed the check' + rm,
+      review: 'reviewers asked for changes, or for their should findings to be fixed' + rm,
+      conflict: 'the pull request conflicts with the base branch and needs a rebase' + rm,
+      behind: 'the base branch moved since your branch last passed the check; rebase onto it and run the check again' + rm,
+      carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them' + rm,
+      repro: 'the check passed, but no test you added or changed fails without your change' + rm,
+      mutation: 'the check passed, but mutants of lines you changed survived the tests' + rm,
+      rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
+      round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
+    } as const;
     for (const [k, w] of Object.entries(why)) assert.equal(continueBrief({ ...a, return: k as keyof typeof why }), `${freshBrief(a)} The prompt file changed since your last turn: ${w}.${tail}`);
+  });
+  it('tells a continued builder that werk removed its result file', () => {
+    for (const k of ['gate', 'review', 'conflict', 'behind', 'carried', 'repro', 'mutation'] as const) assert.ok(continueBrief({ ...a, return: k }).includes('werk removed your previous result file, so write it again'), k);
   });
 });
 
