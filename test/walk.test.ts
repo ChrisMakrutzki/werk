@@ -734,6 +734,96 @@ describe('waiting and limits', () => {
       }
     });
 
+    describe('base moves while a job builds', () => {
+      const setupBuild = (n: number) => {
+        const wt = join(fixture(), 'worktrees', `w#${n}`);
+        mkdirSync(wt, { recursive: true });
+        write(join(root, '.werk', 'state', `${n}.json`), {
+          issue: n, stage: 'build', branch: `fix/w-#${n}`, worktree: wt,
+          intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+          counters: { gate_attempts: 0, review_rounds: 0 }, review: { verdicts: {}, pending: null }, sessions: {},
+        });
+        addIssue(n, 'in_progress');
+      };
+      const build = (n: number) => {
+        const [a] = ok('next', '--only', String(n)) as any[];
+        assert.equal(a.stage, 'build');
+        write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+        assert.equal(ok('report', String(n)).stage, 'gate');
+      };
+      const job = (n: number) => JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8'));
+      const head = (n: number) => join(fixture(), 'heads', String(n));
+      const approve = (n: number) => {
+        const actions = ok('next', '--only', String(n)) as any[];
+        assert.deepEqual(actions.map((a) => a.reviewer), ['code']);
+        write(actions[0].result_file, { verdict: 'approve', findings: [] });
+        assert.equal(ok('report', String(n), '--reviewer', 'code').stage, 'ready-to-merge');
+      };
+      const gateRuns = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'gate').length;
+      // A merges while B builds: the fixture marks B behind and moves the base.
+      const mergeA = () => {
+        setupBuild(80);
+        setupBuild(81);
+        build(80);
+        assert.equal(ok('gate', '80').stage, 'review');
+        approve(80);
+        ok('next', '--only', '80');
+        assert.equal(stage(80), 'done');
+        assert.ok(existsSync(join(fixture(), 'behind', '81')));
+        return readFileSync(join(fixture(), 'base'), 'utf8').trim();
+      };
+
+      it('a clean pre-gate rebase gates the current base, so the job merges without a second gate', () => {
+        try {
+          const tip = mergeA();
+          build(81);
+          assert.equal(ok('gate', '81').stage, 'review');
+          assert.equal(readFileSync(head(81), 'utf8').trim(), `fixture-head-81-rebased-${tip}`);
+          assert.ok(!existsSync(join(fixture(), 'behind', '81')));
+          assert.equal(job(81).gated.base, tip);
+          assert.notEqual(job(81).feedback?.kind, 'rebased');
+          approve(81);
+          ok('next', '--only', '81');
+          assert.equal(stage(81), 'done');
+          assert.ok(!transitions(81).includes('ready-to-merge > gate on behind'));
+          assert.equal(gateRuns(81), 1);
+        } finally {
+          reset(80, 81);
+        }
+      });
+
+      it('a conflicting pre-gate rebase is aborted: the gate runs on the branch as built, behind takes over later', () => {
+        try {
+          mergeA();
+          mkdirSync(join(fixture(), 'rebase-conflict'), { recursive: true });
+          writeFileSync(join(fixture(), 'rebase-conflict', '81'), '');
+          build(81);
+          assert.equal(ok('gate', '81').stage, 'review');
+          assert.ok(!existsSync(head(81)));
+          assert.ok(existsSync(join(fixture(), 'behind', '81')));
+          assert.equal(job(81).gated.base, 'fixture-base-old');
+          approve(81);
+          const [b] = ok('next', '--only', '81') as any[];
+          assert.equal(b.stage, 'build');
+          assert.equal(b.return, 'behind');
+        } finally {
+          rmSync(join(fixture(), 'rebase-conflict'), { recursive: true, force: true });
+          reset(80, 81);
+        }
+      });
+
+      it('a branch that contains the base is not rebased', () => {
+        try {
+          setupBuild(82);
+          build(82);
+          assert.equal(ok('gate', '82').stage, 'review');
+          assert.ok(!existsSync(head(82)));
+        } finally {
+          reset(82);
+        }
+      });
+    });
+
     it('a mergeable job merges before a behind job is rebased, whatever the loop order', () => {
       addIssue(10, 'in_progress');
       setupJob(78, gatedFor(78), '2026-01-01T00:00:00.000Z');
@@ -2234,6 +2324,24 @@ describe('limits.stop_on_repeated_must', () => {
     assert.equal(state(60).review.unaddressed, undefined);
     assert.equal(state(60).review.answering, undefined);
     const builder = (ok('log', '60') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder');
+    assert.deepEqual(builder.map((e) => [e.line, e.addressed]), [[10, false]]);
+  });
+
+  it('a pre-gate rebase does not make base changes count as addressing the finding', () => {
+    toReview(62, []);
+    assert.equal(reviewRound(62, finding(10)).stage, 'build');
+    const [b] = ok('next', '--only', '62');
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '62');
+    // The builder touched b.ts; the base commits the rebase pulls in touch the finding's lines.
+    writeFileSync(join(fixture(), 'ranges', '62.txt'), 'b.ts:1-2\n');
+    mkdirSync(join(fixture(), 'ranges-rebased'), { recursive: true });
+    writeFileSync(join(fixture(), 'ranges-rebased', '62.txt'), 'a.ts:9-11\nb.ts:1-2\n');
+    mkdirSync(join(fixture(), 'behind'), { recursive: true });
+    writeFileSync(join(fixture(), 'behind', '62'), '');
+    assert.equal(ok('gate', '62').stage, 'review');
+    assert.ok(existsSync(join(fixture(), 'heads', '62')), 'the gate rebased first');
+    const builder = (ok('log', '62') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder');
     assert.deepEqual(builder.map((e) => [e.line, e.addressed]), [[10, false]]);
   });
 
