@@ -26,7 +26,7 @@ Then give the user one line per job this run touched, from `werk status --all --
 
 ## Starting an action
 
-Every action carries `cwd`: start the agent or command there.
+Every action carries `cwd`: start the agent or command there. `werk` commands work from any folder of the project, the action's `cwd` included, so you need not change directory to run them.
 
 A run can start where an earlier one stopped (the driver was killed or the session ended): werk's state holds every job's stage, so `next` hands out the same actions again. The running set starts empty; work the earlier run left behind is either a result file to report, or, with pal, an agent still working in its space, which `PAL.md` finds and awaits instead of starting another.
 
