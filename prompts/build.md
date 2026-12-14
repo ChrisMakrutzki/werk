@@ -22,6 +22,7 @@ The work is done when:
 
 - every point of the spec is implemented, with tests where the spec names them; where the spec and the check disagree, the check wins, and `pr_body` says why;
 - the check `{{gate}}` passes when run from the worktree (install dependencies first if it needs them);
+- `git diff {{base}}...HEAD` shows only what the spec asks for: after each insert, read the block around it again, so a new block does not land inside another one (a test inside another test, text between a comment and what it describes, a sentence that splits a parenthetical), no unchanged line moved, and no stray file committed (a `sed -i` backup, a scratch file);
 - everything is committed on `{{branch}}`, and `git status` in the worktree is clean.
 
 Then set `verdict` to `done`, with `pr_title` (imperative, under 70 characters) and `pr_body` (what changed and why, for a reviewer; Markdown).
