@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -50,8 +51,26 @@ function projectRoots(dirs: string[], root: string): string[] {
   return roots;
 }
 
-/** The nearest directory upwards holding .werk/config.toml, else dir itself. */
+/** The main worktree when dir is inside a linked git worktree and the main worktree holds .werk/config.toml, else null. Never throws, never prints. */
+function mainWorktree(dir: string): string | null {
+  try {
+    const out = execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const [gitDir, common] = out.split('\n');
+    if (!gitDir || !common || gitDir === common || basename(common) !== '.git') return null;
+    const main = dirname(common);
+    return existsSync(join(main, '.werk', 'config.toml')) ? main : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The project folder. From inside a linked git worktree (a job's), the main worktree when it holds .werk/config.toml, even if the
+ * worktree carries its own copy. Otherwise the nearest directory upwards holding .werk/config.toml, else dir itself.
+ */
 function findRoot(dir: string): string {
+  const main = mainWorktree(resolve(dir));
+  if (main) return main;
   for (let d = resolve(dir); ; d = dirname(d)) {
     if (existsSync(join(d, '.werk', 'config.toml'))) return d;
     if (dirname(d) === d) return resolve(dir);

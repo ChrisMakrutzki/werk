@@ -1,8 +1,8 @@
 // Walks a fixture issue through the real CLI with hand-written result files.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
@@ -1153,6 +1153,67 @@ describe('review.should', () => {
       assert.equal(judged[0].summary, 'name it better');
       assert.equal(typeof judged[0].addressed, 'boolean');
     });
+  });
+});
+
+describe('from a job worktree', () => {
+  let saved: string;
+  let wt: string;
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, stdio: 'pipe' });
+  const from = (cwd: string | null, ...args: string[]) => {
+    const r = spawnSync(process.execPath, [CLI, ...(cwd === null ? ['-C', wt] : []), '--json', ...args], { cwd: cwd ?? undefined, encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } });
+    return { code: r.status, out: r.stdout, stderr: r.stderr };
+  };
+  before(() => {
+    saved = root;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'werk-walk-wt-')));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    writeFileSync(join(root, '.gitignore'), '.werk/state/\nfixture/\nclaude/\n');
+    git(root, 'init', '-q');
+    git(root, 'add', '.');
+    git(root, 'commit', '-q', '-m', 'init');
+    wt = join(realpathSync(mkdtempSync(join(tmpdir(), 'werk-walk-wt-sibling-'))), 'w-#9');
+    git(root, 'worktree', 'add', '-q', wt, '-b', 'fix/w-#9');
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    addIssue(9, 'in_progress');
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    write(join(root, '.werk', 'state', '9.json'), {
+      ...newJob(9), stage: 'build', branch: 'fix/w-#9', worktree: wt,
+      intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+    });
+  });
+  after(() => {
+    rmSync(join(wt, '..'), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  it('carries its own checked-in config, so the upward walk alone would stop there', () => {
+    assert.ok(existsSync(join(wt, '.werk', 'config.toml')));
+  });
+
+  it('acts on the main checkout: started and report from the worktree', () => {
+    const [build] = ok('next', '--only', '9');
+    assert.equal(build.stage, 'build');
+    assert.equal(build.cwd, wt);
+    const started = from(wt, 'started', '9', '--session', 's1');
+    assert.equal(started.code, 0, `${started.out} ${started.stderr}`);
+    assert.equal(started.stderr, '');
+    assert.ok((ok('log', '9') as any[]).some((e) => e.kind === 'started' && e.stage === 'build' && e.session === 's1'), 'the agent start is journaled');
+    write(build.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    const reported = from(wt, 'report', '9');
+    assert.equal(reported.code, 0, `${reported.out} ${reported.stderr}`);
+    assert.equal(ok('status').find((j: any) => j.issue === 9).stage, 'gate');
+  });
+
+  it('finds job 9 from a subfolder of the worktree and with -C <worktree>', () => {
+    mkdirSync(join(wt, 'sub'));
+    for (const r of [from(join(wt, 'sub'), 'status'), from(null, 'status')]) {
+      assert.equal(r.code, 0, r.stderr);
+      assert.ok(JSON.parse(r.out).some((j: any) => j.issue === 9));
+    }
   });
 });
 
