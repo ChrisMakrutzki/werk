@@ -7,6 +7,7 @@
 //   changed/<issue>.status  the branch's changes with status, one `A|M|D <path>` per line (none when missing)
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
 //   ranges/<issue>.txt  old-side line ranges the build changed since the reviewed head, one `path:start-end` per line (none when missing); `head` is always `fixture-head`
+//   ranges-rebased/<issue>.txt  what `ranges/` reads as once the branch was rebased (its head holds `-rebased-`): the base's own changes show up in the diff; falls back to ranges/ when missing
 //   added-ranges/<issue>.txt  new-side line ranges of the lines the branch added since the base, same `path:start-end` format as ranges/ (none when missing)
 //   diff-ranges/<issue>.txt  new-side line ranges of the branch's diff against the base, one `path:start-end` per line; `diffRanges` throws when missing, so no split of findings happens
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
@@ -240,7 +241,9 @@ export class FixtureForge implements Forge {
     return 'fixture-head';
   }
   async changedRanges(worktree: string, _from: string): Promise<{ file: string; start: number; end: number }[]> {
-    return this.readRanges(worktree, 'ranges');
+    const m = /#(\d+)$/.exec(worktree);
+    const rebased = m && this.headOf(m[1]!).includes('-rebased-') && existsSync(join(this.dir, 'ranges-rebased', `${m[1]}.txt`));
+    return this.readRanges(worktree, rebased ? 'ranges-rebased' : 'ranges');
   }
   async addedRanges(worktree: string, _from: string): Promise<{ file: string; start: number; end: number }[]> {
     return this.readRanges(worktree, 'added-ranges');

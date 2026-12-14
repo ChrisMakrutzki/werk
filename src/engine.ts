@@ -1016,6 +1016,21 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
   // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
   const env = { ...process.env, WERK_ISSUE: String(n) };
   ctx.journal.append(n, { kind: 'started', stage: 'gate', command: ctx.config.gate.command });
+  // A base that moved during the build: rebase onto it first, so the gate runs (and records) the current base.
+  // A conflicting rebase is aborted and the gate runs on the branch as built.
+  // The builder's changed ranges are taken before the rebase, so base commits never count as addressing a finding.
+  const answeringBefore = job.review.answering;
+  let builtRanges: Range[] | null | undefined;
+  if (!(await ctx.forge.containsBase(job.worktree))) {
+    if (answeringBefore?.head) {
+      try {
+        builtRanges = await ctx.forge.changedRanges(job.worktree, answeringBefore.head);
+      } catch {
+        builtRanges = null;
+      }
+    }
+    await ctx.forge.rebaseOntoBase(job.worktree);
+  }
   // What the gate checks: HEAD as it is before the command runs, and the base it contains.
   const gated = await ctx.forge.revs(job.worktree);
   const t0 = Date.now();
@@ -1067,7 +1082,8 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
     const unaddressed: (ReviewFinding & { reviewer: string })[] = [];
     if (pass && !carried.length && !repro && !mutationRun && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
-      if (answering.head) {
+      if (builtRanges !== undefined) ranges = builtRanges;
+      else if (answering.head) {
         try {
           ranges = await ctx.forge.changedRanges(job.worktree!, answering.head);
         } catch {
