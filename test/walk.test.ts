@@ -517,6 +517,59 @@ describe('waiting and limits', () => {
     assert.ok(!existsSync(again.result_file), 'the old result is cleared');
   });
 
+  describe('a closed issue ends a job waiting on a person', () => {
+    const issueFile = (n: number) => join(fixture(), 'issues', `${n}.json`);
+    const stateFile = (n: number) => join(root, '.werk', 'state', `${n}.json`);
+    /** A job in needs-info, then moved to `stage` with the card on `status` and the issue closed. */
+    function waiting(n: number, stage: string, status: string, closed: Record<string, unknown>) {
+      addIssue(n, 'ready');
+      const [a] = ok('next', '--only', String(n));
+      write(a.result_file, { verdict: 'needs-info', message: 'Which page?' });
+      assert.equal(ok('report', String(n)).stage, 'needs-info');
+      if (stage !== 'needs-info') write(stateFile(n), { ...JSON.parse(readFileSync(stateFile(n), 'utf8')), stage, ...(stage === 'needs-human' ? { left: 'build' } : {}) });
+      write(issueFile(n), { ...issue(n), status, open: false, ...closed });
+    }
+    const transitions = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'transition' && e.event === 'issue-closed');
+
+    it('needs-info: closed without a reason is rejected and no longer listed', () => {
+      waiting(41, 'needs-info', 'needs_info', {});
+      assert.deepEqual(ok('next', '--only', '41'), []);
+      assert.ok(!ok('status').some((j: any) => j.issue === 41));
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 41).stage, 'rejected');
+      assert.equal(issue(41).status, 'rejected');
+      const [t] = transitions(41);
+      assert.equal(t.from, 'needs-info');
+      assert.equal(t.to, 'rejected');
+      assert.equal(t.reason, 'issue #41 was closed without being completed');
+    });
+
+    it('needs-info: closed as completed is done', () => {
+      waiting(42, 'needs-info', 'needs_info', { closed_as: 'completed' });
+      assert.deepEqual(ok('next', '--only', '42'), []);
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 42).stage, 'done');
+      assert.equal(issue(42).status, 'done');
+      assert.equal(transitions(42)[0].reason, 'issue #42 was closed as completed');
+    });
+
+    it('needs-info: closed as not planned is rejected', () => {
+      waiting(43, 'needs-info', 'needs_info', { closed_as: 'not_planned' });
+      ok('next', '--only', '43');
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 43).stage, 'rejected');
+    });
+
+    it('spec-review: closed while the card is approved is ended, not built', () => {
+      waiting(44, 'spec-review', 'approved', {});
+      assert.deepEqual(ok('next', '--only', '44'), []);
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 44).stage, 'rejected');
+    });
+
+    it('needs-human: closed while the card is ready is ended, not resumed', () => {
+      waiting(45, 'needs-human', 'ready', {});
+      assert.deepEqual(ok('next', '--only', '45'), []);
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 45).stage, 'rejected');
+    });
+  });
+
   it('an intake reject naming a duplicate posts that message', () => {
     addIssue(30, 'ready');
     const [a] = ok('next', '--only', '30');

@@ -593,10 +593,19 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   // Reconcile waiting jobs with the board and with PR states.
   for (const job of store.all().filter((j) => mine(j.issue))) {
     at.issue = job.issue;
-    if (job.stage === 'spec-review') {
-      if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
-    } else if (job.stage === 'needs-human') {
-      if ((await source.get(job.issue)).status === 'ready') {
+    if (job.stage === 'needs-info' || job.stage === 'spec-review' || job.stage === 'needs-human') {
+      const issue = await source.get(job.issue);
+      if (!issue.open && !job.pr) {
+        // A closed issue ends the job, whatever its card says.
+        await store.withLock(job.issue, async () => {
+          const current = store.get(job.issue);
+          if (current && !current.pr && (current.stage === 'needs-info' || current.stage === 'spec-review' || current.stage === 'needs-human')) {
+            await advance(ctx, current, { type: 'issue-closed', completed: issue.closedAs === 'completed' });
+          }
+        });
+      } else if (job.stage === 'spec-review') {
+        if (issue.status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
+      } else if (job.stage === 'needs-human' && issue.status === 'ready') {
         await store.withLock(job.issue, async () => {
           const current = store.get(job.issue);
           if (current?.stage === 'needs-human') await advance(ctx, current, { type: 'resume' });

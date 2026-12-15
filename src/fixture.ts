@@ -1,6 +1,7 @@
 // Fakes backed by a fixture directory, for tests and dry walks:
 //   issues/<n>.json   {title, body, author, labels, comments, status, open?, sticky?}
-//                     open defaults to true; false is a closed issue, which `ready()` skips
+//                     open defaults to true; false is a closed issue, which `ready()` skips;
+//                     closed_as (completed | not_planned | duplicate) is why it was closed, only read when open is false
 //                     fileIssue writes issues with status null, `backlog: true`, author werk and `created` now: on the board, but never ready
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
@@ -28,8 +29,9 @@ import { dirname, join } from 'node:path';
 import type { Forge, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
-interface IssueFile extends Omit<Issue, 'number' | 'open'> {
+interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs'> {
   open?: boolean;
+  closed_as?: Issue['closedAs'];
   sticky?: string;
   created?: string;
   backlog?: true;
@@ -79,8 +81,8 @@ export class FixtureSource implements Source {
     return all.filter((i) => i.open).map((i) => ({ number: i.number, title: i.title, status: i.status }));
   }
   async get(n: number): Promise<Issue> {
-    const { sticky: _, backlog: _b, open, ...i } = this.read(n);
-    return { ...i, open: open ?? true, number: n };
+    const { sticky: _, backlog: _b, open, closed_as, ...i } = this.read(n);
+    return { ...i, open: open ?? true, number: n, ...(open === false && closed_as ? { closedAs: closed_as } : {}) };
   }
   async setStatus(n: number, status: Status): Promise<void> {
     this.update(n, (i) => (i.status = status));

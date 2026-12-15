@@ -88,6 +88,8 @@ export interface Issue {
   status: Status | null;
   /** False once the issue is closed (completed or not planned). */
   open: boolean;
+  /** Why a closed issue was closed, when GitHub says. */
+  closedAs?: 'completed' | 'not_planned' | 'duplicate';
 }
 
 export type Feedback =
