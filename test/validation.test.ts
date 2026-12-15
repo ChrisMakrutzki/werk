@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
-import { ConfigError, deepMerge, parseConfig, sandboxImage, sinceMs } from '../src/config.js';
+import { ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
+import { newJob } from '../src/types.js';
 import { BASE_CONFIG, config } from './helpers.js';
 
 describe('config', () => {
@@ -795,6 +796,40 @@ describe('sandboxes', () => {
         assert.match(c.detail, /env UNSET_X is not set on the host/);
         assert.match(c.detail, /env GH_TOKEN gives the sandboxed agent GitHub credentials/);
         assert.doesNotMatch(c.detail, /ghp_secret/);
+      });
+    });
+    describe('orphaned containers', () => {
+      const listing = (dir: string, names: string[], jobs: Record<number, string> = {}) => {
+        const prefix = `werk-${repoSlug(dir)}`;
+        tool(dir, 'container', `[ "$1" = list ] && { cat "${dir}/LIST"; exit 0; }; exit 0`);
+        writeFileSync(join(dir, 'LIST'), JSON.stringify(names.map((n) => ({ status: 'running', configuration: { id: n.replace('PFX', prefix) } }))));
+        mkdirSync(join(dir, '.werk', 'state'), { recursive: true });
+        for (const [n, stage] of Object.entries(jobs)) writeFileSync(join(dir, '.werk', 'state', `${n}.json`), JSON.stringify({ ...newJob(Number(n)), stage }));
+        return prefix;
+      };
+      const orphans = async (dir: string, env: () => NodeJS.ProcessEnv) => find(await sandboxChecks(config(withSandbox()), dir, env()), 'sandbox containers');
+
+      it('warns about a one-shot leftover and a container of a done or missing job, naming the fix', async () => {
+        await withDir(async ({ dir, env }) => {
+          const prefix = listing(dir, ['PFX-7', 'PFX-8', 'PFX-9', 'PFX-9-spec', 'PFX-10'], { 7: 'build', 8: 'done', 9: 'review' });
+          const c = await orphans(dir, env);
+          assert.equal(c.ok, true);
+          assert.equal(c.warn, true);
+          assert.equal(c.detail, `orphaned: ${prefix}-8, ${prefix}-9-spec, ${prefix}-10; remove with: container delete --force ${prefix}-8 ${prefix}-9-spec ${prefix}-10`);
+        });
+      });
+      it('also names a container of a rejected job', async () => {
+        await withDir(async ({ dir, env }) => {
+          const prefix = listing(dir, ['PFX-3'], { 3: 'rejected' });
+          assert.match((await orphans(dir, env)).detail, new RegExp(`orphaned: ${prefix}-3;`));
+        });
+      });
+      it('adds nothing for active jobs, and ignores other repos and unrelated containers', async () => {
+        await withDir(async ({ dir, env }) => {
+          listing(dir, ['PFX-7', 'werk-other-5', 'werk-other-5-spec', 'PFX-x-9', 'buildkit'], { 7: 'needs-human' });
+          const checks = await sandboxChecks(config(withSandbox()), dir, env());
+          assert.deepEqual(checks.map((c) => c.name), ['container', 'sandbox agent', 'sandbox token', 'sandbox files']);
+        });
       });
     });
     it('warns above 50,000 tracked files only', () => {

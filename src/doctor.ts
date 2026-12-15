@@ -2,7 +2,7 @@
 
 import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { type Config, ConfigError, loadConfig, sandboxImage, sandboxesInUse } from './config.js';
+import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
@@ -10,6 +10,7 @@ import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
 import { reviewerFlags } from './routing.js';
 import { containerfileMissing } from './sandbox.js';
+import { StateStore } from './state.js';
 
 export interface Check {
   name: string;
@@ -182,6 +183,35 @@ export function fileCountCheck(n: number): Check {
     : { name: 'sandbox files', ok: true, detail: `${n} tracked files` };
 }
 
+/**
+ * The containers of this project's werk jobs that nothing needs any more: one-shots left behind, and job containers
+ * whose job has no state or is done or rejected. Other projects' `werk-*` containers are not judged.
+ */
+export function orphanedContainers(names: string[], root: string, jobs: { issue: number; stage: string }[]): string[] {
+  const prefix = `werk-${repoSlug(root)}-`;
+  const stage = new Map(jobs.map((j) => [j.issue, j.stage]));
+  return names.filter((name) => {
+    const m = name.startsWith(prefix) ? /^(\d+)(-(?:intake|spec))?$/.exec(name.slice(prefix.length)) : null;
+    if (!m) return false;
+    const s = stage.get(Number(m[1]));
+    return m[2] !== undefined || s === undefined || s === 'done' || s === 'rejected';
+  });
+}
+
+/** A warning naming the orphaned containers and the fix; null when there are none or `container list` does not answer. */
+async function orphanCheck(container: string, root: string, env: NodeJS.ProcessEnv): Promise<Check | null> {
+  let names: string[];
+  try {
+    const list = JSON.parse(await run(container, ['list', '--all', '--format', 'json'], { env })) as { id?: string; name?: string; configuration?: { id?: string } }[];
+    names = list.map((c) => c.configuration?.id ?? c.id ?? c.name).filter((n): n is string => typeof n === 'string');
+  } catch {
+    return null;
+  }
+  const orphans = orphanedContainers(names, root, new StateStore(root).all());
+  if (!orphans.length) return null;
+  return { name: 'sandbox containers', ok: true, warn: true, detail: `orphaned: ${orphans.join(', ')}; remove with: container delete --force ${orphans.join(' ')}` };
+}
+
 const HOST_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK'];
 
 /** Checks for the sandboxes some profile uses; [] when none is. `env` is the environment `container` runs in and the variables are read from. */
@@ -227,6 +257,11 @@ export async function sandboxChecks(config: Config, root: string, env: NodeJS.Pr
     const all = [...problems, ...warnings];
     if (problems.length) checks.push({ name: `sandbox ${name}`, ok: false, detail: all.join('; ') });
     else checks.push({ name: `sandbox ${name}`, ok: true, ...(warnings.length ? { warn: true } : {}), detail: [`image ${image} (profiles: ${profiles.join(', ')})`, ...warnings].join('; ') });
+  }
+
+  if (containerOk) {
+    const orphans = await orphanCheck(container!, root, env);
+    if (orphans) checks.push(orphans);
   }
 
   checks.push(

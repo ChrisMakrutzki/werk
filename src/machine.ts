@@ -1,7 +1,7 @@
 // The stage table as a pure function: (job, event, config) → (job, effects).
 // The caller performs the effects; nothing here touches the world.
 
-import type { Config } from './config.js';
+import { type Config, usesSandbox } from './config.js';
 import type { BuildResult, IntakeResult, ReviewFinding, ReviewResult, SpecResult } from './results.js';
 import type { Feedback, Job, Stage } from './types.js';
 
@@ -81,6 +81,8 @@ export type Effect =
   /** A follow-up issue on the board for a `should` finding (`review.should = "file"`). */
   | { type: 'file-issue'; reviewer: string; title: string; body: string }
   | { type: 'merge' }
+  /** The job's sandbox container, its volume and env file; only when some profile has a sandbox. */
+  | { type: 'remove-sandbox' }
   | { type: 'remove-worktree'; path: string; branch: string | undefined };
 
 export interface Transition {
@@ -201,6 +203,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.stage = 'rejected';
         job.reason = r.message!;
         effects.push({ type: 'comment', body: r.message! });
+        if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       }
       break;
     }
@@ -414,6 +417,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       effects.push({ type: 'merge' });
     // falls through: merged by werk, cleaned up as any merge
     case 'merged':
+      if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
       delete job.worktree;
       delete job.space;

@@ -1189,3 +1189,31 @@ describe('transition', () => {
     assert.throws(() => transition(j, { type: 'review', results: { code: approve } }, cfg), /missing for: ux/);
   });
 });
+
+describe('remove-sandbox', () => {
+  const boxed = config({ agents: { fast: { model: 'm-fast' }, strong: { model: 'm-strong' }, balanced: { model: 'm-balanced' }, boxed: { command: 'agent', sandbox: 'box' } }, sandboxes: { box: {} } });
+  const merged = () => job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' } });
+  const rejected = { type: 'intake', result: { verdict: 'reject', message: 'Duplicate of #3' } } as const;
+
+  it('comes before remove-worktree on merged and auto-merge when a profile has a sandbox', () => {
+    assert.deepEqual(types(transition(merged(), { type: 'merged' }, boxed).effects), ['remove-sandbox', 'remove-worktree']);
+    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, boxed).effects), ['merge', 'remove-sandbox', 'remove-worktree']);
+  });
+
+  it('follows the comment on an intake reject', () => {
+    assert.deepEqual(types(transition(job('intake'), rejected, boxed).effects), ['comment', 'remove-sandbox']);
+  });
+
+  it('is never emitted when no profile has a sandbox', () => {
+    assert.deepEqual(types(transition(merged(), { type: 'merged' }, cfg).effects), ['remove-worktree']);
+    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, cfg).effects), ['merge', 'remove-worktree']);
+    assert.deepEqual(types(transition(job('intake'), rejected, cfg).effects), ['comment']);
+  });
+
+  it('is not emitted by transitions that keep the job', () => {
+    const needsHuman = transition(merged(), { type: 'closed' }, boxed);
+    assert.deepEqual(types(needsHuman.effects), []);
+    const info = transition(job('intake'), { type: 'intake', result: { verdict: 'needs-info', message: 'Which?' } }, boxed);
+    assert.deepEqual(types(info.effects), ['comment']);
+  });
+});

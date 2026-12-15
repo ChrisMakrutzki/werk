@@ -13,7 +13,7 @@ branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 #             resume = "..." with {session} continues an earlier run;
 #             the command writes "session": "<handle>" into its result for it
 #   sandbox = "agent"   (command profiles only) names a [sandboxes.<name>] table; "" means none.
-#             Not run in a container yet: the command still runs on the host.
+#             `werk run` runs the command in a container; /werk does not run it at all (use `werk run`).
 [agents.fast]
 model = ""
 [agents.balanced]
@@ -71,12 +71,14 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 
 # Container sandboxes (Apple `container`). A table only matters when a command profile names it with sandbox = "...".
 # `werk sandbox build` builds `image` from `containerfile` (it starts FROM werk-base; the build context is the Containerfile's folder).
-# Nothing runs in a container yet; `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
+# `werk run` runs build and review in one container per job and intake and spec in a short-lived one; the container gets
+# the job's files, its own Claude config dir and only CLAUDE_CODE_OAUTH_TOKEN, the host's git name and email and the `env` names.
+# `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
 # [sandboxes.agent]
 # runtime       = "apple"            # the only runtime
 # image         = "werk-<repo>"      # default: werk- plus the project root's name, lowercased, other characters as -
 # containerfile = ".werk/Containerfile"  # default; a path inside the repo, relative to its root
-# setup         = "npm ci"           # default unset; run once per job container
+# setup         = "npm ci"           # default unset; run once per job container, in the worktree
 # cpus          = 4                  # default unset (runtime default); a positive integer
 # memory        = "4G"               # default unset (runtime default); like "4G" or "2048M"
 # env           = ["NPM_TOKEN"]      # default []; host variable names only, never values
