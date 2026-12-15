@@ -309,7 +309,7 @@ const rows: Row[] = [
     },
   },
   {
-    name: 'blocking approve with outside findings → ready-to-merge, outside comment, not kept for status',
+    name: 'blocking approve with outside findings → ready-to-merge, outside comment, kept for status only',
     from: job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: ['code'] } }),
     event: { type: 'review', results: { code: approve }, outside: { code: [{ file: 'z.ts', line: 40, severity: 'must', summary: 'far away' }] } },
     to: 'ready-to-merge',
@@ -322,6 +322,7 @@ const rows: Row[] = [
         findings: 1,
         body: '**werk** · review `code`: outside the diff (does not block)\n\n- [must] z.ts:40: far away',
       });
+      assert.deepEqual(j.review.outside, [{ file: 'z.ts', line: 40, severity: 'must', summary: 'far away', reviewer: 'code' }]);
       assert.equal(j.review.findings, undefined);
       assert.equal(j.feedback, undefined);
     },
@@ -342,6 +343,7 @@ const rows: Row[] = [
       assert.ok(!(j.feedback as { findings: { file: string }[] }).findings.some((f) => f.file === 'z.ts'));
       assert.ok(!j.review.answering!.findings.some((f) => f.file === 'z.ts'));
       assert.ok(!j.review.findings?.some((f) => f.file === 'z.ts'));
+      assert.deepEqual(j.review.outside, [{ file: 'z.ts', line: 40, severity: 'must', summary: 'far away', reviewer: 'ux' }]);
     },
   },
   {
@@ -850,6 +852,23 @@ rows.push(
     event: { type: 'review', results: { code: approve }, outside: { code: [shouldFinding] } },
     to: 'ready-to-merge',
     effects: ['pr-ready'],
+    check: (j) => assert.deepEqual(j.review.outside, [{ reviewer: 'code', ...shouldFinding }]),
+  },
+  {
+    name: 'a round without outside findings clears its reviewer\'s kept ones and keeps the others\'; none left removes the field',
+    from: inReview({ pending: ['code'], outside: [{ reviewer: 'code', ...shouldFinding }, { reviewer: 'ux', ...newFinding }] }),
+    event: { type: 'review', results: { code: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.deepEqual(j.review.outside, [{ reviewer: 'ux', ...newFinding }]),
+  },
+  {
+    name: 'the last reviewer with kept outside findings reporting none removes the field',
+    from: inReview({ pending: ['ux'], outside: [{ reviewer: 'ux', ...newFinding }] }),
+    event: { type: 'review', results: { ux: approve } },
+    to: 'ready-to-merge',
+    effects: ['pr-ready'],
+    check: (j) => assert.equal(j.review.outside, undefined),
   },
   {
     name: 'a finding posted by another reviewer does not match',
@@ -1098,6 +1117,18 @@ rows.push(
       assert.equal(title, `${'x'.repeat(99)}…`);
       assert.equal(title.length, 100);
       assert.ok(body.endsWith(longLine));
+    },
+  },
+  {
+    name: 'review.should file: an outside should finding is not filed',
+    config: fileCfg,
+    from: inReview({ pending: ['code'] }),
+    event: { type: 'review', results: { code: approve }, outside: { code: [shouldFinding] } },
+    to: 'ready-to-merge',
+    effects: ['pr-comment', 'pr-ready'],
+    check: (j) => {
+      assert.equal(j.review.filed, undefined);
+      assert.deepEqual(j.review.outside, [{ reviewer: 'code', ...shouldFinding }]);
     },
   },
   {

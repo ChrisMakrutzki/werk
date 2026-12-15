@@ -326,6 +326,14 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       }
       if (kept.length) job.review.findings = kept;
       else delete job.review.findings;
+      // Outside-diff findings of a blocking reviewer are kept for status only; its next round replaces them, and a reviewer not in the round keeps its own.
+      const keptOutside = (job.review.outside ?? []).filter((f) => !blocking.includes(f.reviewer));
+      for (const { name } of config.reviewers) {
+        if (!blocking.includes(name)) continue;
+        keptOutside.push(...(event.outside?.[name] ?? []).map((f) => ({ ...f, reviewer: name })));
+      }
+      if (keptOutside.length) job.review.outside = keptOutside;
+      else delete job.review.outside;
       // Advisory findings go to the PR, never to the builder; so do the findings of a blocking approve, which would otherwise die with the worktree.
       for (const { name } of config.reviewers) {
         const r = event.results[name];
