@@ -775,6 +775,11 @@ export interface AgentOutcome {
 export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.EventEmitter } = {}): Promise<AgentOutcome> {
   const signals = opts.signals ?? process;
   const marker = logKey(a.stage, a.reviewer);
+  // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs. Claimed before anything has effects.
+  const other = ctx.store.claimLiveMarker(a.issue, marker);
+  if (other !== undefined) {
+    return { code: 2, error: `#${a.issue} ${a.stage}${a.reviewer ? ` (${a.reviewer})` : ''} already runs in werk agent (pid ${other})` };
+  }
   let signal: NodeJS.Signals | null = null;
   let hard = false;
   let current: Running | undefined;
@@ -860,8 +865,6 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
   }
 
   try {
-    // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs.
-    ctx.store.writeLiveMarker(a.issue, marker);
     let result: AgentOutcome | 'hard';
     try {
       result = await Promise.race([body(), hardStopped]);

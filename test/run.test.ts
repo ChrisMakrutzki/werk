@@ -1161,6 +1161,29 @@ describe('werk run, sandboxed profiles', () => {
       assert.match(prompt(a), /KEEP THIS/);
     });
 
+    it('refuses a second agent for a running action and leaves the first one\'s marker', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('claude-stall');
+      const a = only(7, 'build');
+      const { child, exited } = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      const first = readFileSync(markerFile(7, 'build'), 'utf8');
+      const calls = claudeCalls('build').length;
+      const started = journal().filter((e) => e.kind === 'started').length;
+      const r = sh(a);
+      assert.equal(r.code, 2, r.err);
+      const { error } = JSON.parse(r.out) as { error: string };
+      assert.match(error, /already runs in werk agent \(pid \d+\)/);
+      assert.ok(error.includes(`pid ${first.trim()}`), error);
+      assert.equal(claudeCalls('build').length, calls);
+      assert.equal(journal().filter((e) => e.kind === 'started').length, started);
+      assert.equal(readFileSync(markerFile(7, 'build'), 'utf8'), first);
+      child.kill('SIGTERM');
+      assert.equal((await exited).code, 143);
+      assert.ok(!existsSync(markerFile(7, 'build')));
+    });
+
     it('ignores a marker whose process is gone', () => {
       setup(claudeSandboxed());
       toBuild();
