@@ -2,7 +2,7 @@
 // .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Job } from './types.js';
 
 /** The folder inside a worktree for werk's prompt and result files; kept out of git by info/exclude. */
@@ -108,26 +108,91 @@ export class StateStore {
   async withLock<T>(issue: number, fn: () => Promise<T>): Promise<T> {
     mkdirSync(this.dir, { recursive: true });
     const lock = join(this.dir, `${issue}.lock`);
-    const deadline = Date.now() + 30_000;
-    for (;;) {
-      try {
-        mkdirSync(lock);
-        writeFileSync(join(lock, 'pid'), String(process.pid));
-        break;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-        if (lockIsStale(lock)) {
-          rmSync(lock, { recursive: true, force: true });
-          continue;
-        }
-        if (Date.now() > deadline) throw new Error(`issue #${issue} is locked (${lock}); remove it if no werk process is running`);
-        await new Promise((r) => setTimeout(r, 50));
-      }
+    return withPidLock(lock, 30_000, `issue #${issue} is locked (${lock}); remove it if no werk process is running`, fn);
+  }
+
+  /** Where a live `werk agent` of an action leaves its pid (`.werk/state/live/<n>/<key>.pid`): in the host-only live folder, so no container can plant or remove one. */
+  liveMarker(issue: number, key: string): string {
+    return join(this.dir, 'live', String(issue), `${key}.pid`);
+  }
+
+  /** Records that this process runs the action `key` of the job. */
+  writeLiveMarker(issue: number, key: string): void {
+    const file = this.liveMarker(issue, key);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${process.pid}\n`);
+  }
+
+  removeLiveMarker(issue: number, key: string): void {
+    rmSync(this.liveMarker(issue, key), { force: true });
+  }
+
+  /** The keys of a job's actions a live `werk agent` runs. A marker whose process is gone is cleared. */
+  liveAgents(issue: number): string[] {
+    const dir = join(this.dir, 'live', String(issue));
+    if (!existsSync(dir)) return [];
+    const keys: string[] = [];
+    for (const f of readdirSync(dir)) {
+      if (!f.endsWith('.pid')) continue;
+      const file = join(dir, f);
+      const pid = Number(readFileSync(file, 'utf8').trim());
+      if (pidAlive(pid)) keys.push(f.slice(0, -'.pid'.length));
+      else rmSync(file, { force: true });
     }
+    return keys;
+  }
+}
+
+/** Whether a process with this pid exists. */
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/** Lock holders of this process, so two callers in it queue instead of waiting on their own pid. */
+const held = new Map<string, Promise<unknown>>();
+
+/**
+ * Runs fn holding a lock directory (`mkdir` is atomic; its `pid` file names the holder). A lock of a process that is gone is
+ * taken over; waiting longer than `deadlineMs` throws `busy`.
+ */
+export async function withPidLock<T>(lock: string, deadlineMs: number, busy: string, fn: () => Promise<T>): Promise<T> {
+  const before = held.get(lock) ?? Promise.resolve();
+  const mine = before.catch(() => {}).then(() => acquire(lock, deadlineMs, busy)).then(async () => {
     try {
       return await fn();
     } finally {
       rmSync(lock, { recursive: true, force: true });
+    }
+  });
+  held.set(lock, mine);
+  try {
+    return await mine;
+  } finally {
+    if (held.get(lock) === mine) held.delete(lock);
+  }
+}
+
+async function acquire(lock: string, deadlineMs: number, busy: string): Promise<void> {
+  const deadline = Date.now() + deadlineMs;
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      writeFileSync(join(lock, 'pid'), String(process.pid));
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      if (lockIsStale(lock)) {
+        rmSync(lock, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error(busy);
+      await new Promise((r) => setTimeout(r, 50));
     }
   }
 }

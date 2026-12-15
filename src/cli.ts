@@ -12,7 +12,7 @@ import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
-import { run } from './run.js';
+import { run, runAgent } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
@@ -26,6 +26,7 @@ Commands:
                                            the build context is the Containerfile's folder; the BuildKit VM is stopped after
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
+  agent <issue> [--reviewer <name>]        run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
   report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]
@@ -41,7 +42,7 @@ Commands:
                                            --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
                                            --stats: time per stage, gate runs and review rounds per job, merges per day, merged jobs by rounds and gate runs and whether they needed a later fix
   logs [-f|--follow] <issue> [--stage <key>]
-                                           the readable live log werk run wrote for a model agent; key: intake, spec, build or review.<reviewer>
+                                           the readable live log werk run or werk agent wrote for a model agent; key: intake, spec, build or review.<reviewer>
                                            (default: the issue's latest agent); -f: follow it until the agent ends
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
@@ -239,8 +240,18 @@ async function main(argv: string[]): Promise<number> {
     let out: unknown;
     switch (cmd) {
       case 'next': {
-        out = await engine.next(ctx, onlyArg(values.only));
+        out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only)), ctx.config, root);
         break;
+      }
+      case 'agent': {
+        const n = issueArg(positionals, cmd);
+        const r = await runAgent(ctx, await engine.agentAction(ctx, n, values.reviewer));
+        if (r.out) print('report', r.out, json);
+        else if (r.error !== undefined) {
+          if (json) console.log(JSON.stringify({ error: r.error }));
+          else console.error(`werk: ${r.error}`);
+        }
+        return r.code;
       }
       case 'run':
         return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json });

@@ -9,6 +9,7 @@ import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
 import { ExecError, openAppendNoFollow, readFileNoFollow, run, runStreamed, which } from './exec.js';
 import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
+import { withPidLock } from './state.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
 export const SHIPPED_SANDBOX = fileURLToPath(new URL('../../sandbox/', import.meta.url));
@@ -647,9 +648,24 @@ export interface JobStart {
 /**
  * Makes the job container ready: reuses a running one, else (re)creates it and runs `setup` once. Either way the container
  * gets a proxy of this run, a probe and a rewritten env file before anything runs in it. Throws SandboxRefusal; a failed
- * start leaves no container, volume, network or env file behind. Resolves whether host ports answered the probe.
+ * start leaves no container, volume, network or env file behind. Resolves whether host ports answered the probe. Starts of one
+ * job by several werk processes take turns (a lock under `.werk/state`).
  */
 export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<{ hostOpen: boolean }> {
+  // Werk processes of one job (`werk agent` for each reviewer, `werk check`) may start it at once: one at a time, so the
+  // first makes the container and the rest find it running, and none removes what another just started.
+  const lock = startLockPath(o.root, o.issue);
+  mkdirSync(dirname(lock), { recursive: true });
+  return withPidLock(lock, START_LOCK_MS, `the container of #${o.issue} is being started by another werk process (${lock}); remove it if no werk process is running`, () => startJobContainerLocked(o, env));
+}
+
+/** The lock a start of a job's container holds; apart from the job's own lock, so a report never waits for a `setup`. */
+const startLockPath = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', `${issue}.start.lock`);
+
+/** How long a start waits for another werk process's: long enough for a `setup` like an install. */
+const START_LOCK_MS = 30 * 60_000;
+
+async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Promise<{ hostOpen: boolean }> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
   const envFile = envFilePath(o.root, o.issue, undefined, env);
