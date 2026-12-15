@@ -21,7 +21,7 @@ import { parseResult, type ResultStage } from './results.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
 import type { Usage } from './usage.js';
 import { logKey } from './views/model.js';
-import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostListeners, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
+import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostListeners, hostPortsWarning, MovedOn, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -63,6 +63,8 @@ interface Running {
   killed: boolean;
   /** A sandboxed action that did not start: already given up and printed (this is the line), nothing to report. */
   refused?: string;
+  /** A start withdrawn because the job moved on while it waited for the container's start lock: nothing started, nothing to report. */
+  moved?: { issue: number; stage: string };
   /** Set when a stall or a loop stopped the agent: how the stop ended. */
   stop?: Promise<StopResult>;
   /** A model profile's run: its stdout is a stream. */
@@ -182,6 +184,8 @@ interface Hooks {
   interrupted(): boolean;
   /** A step failed: the driver's exit code is 1. */
   fail(): void;
+  /** `werk agent`: the job's stage re-read under its lock; non-null when the job moved on. A start waits on this once it holds the start lock. */
+  movedOn?(a: Action): Promise<{ issue: number; stage: string } | null>;
 }
 
 /**
@@ -359,7 +363,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
     used.set(name, entry);
     let start = starts.get(name);
     if (!start) {
-      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config) });
+      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config), ...(hooks.movedOn ? { proceed: () => hooks.movedOn!(a) } : {}) });
       starts.set(name, start);
       start.catch((e) => {
         if (e instanceof ForeignNetwork) entry.foreignNet = true;
@@ -433,6 +437,10 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
     };
     child.done = spawnIt().catch((e: unknown) => {
       if (r.killed) return null;
+      if (e instanceof MovedOn) {
+        r.moved = e.at;
+        return null;
+      }
       r.refused = `sandbox ${sandbox}: ${(e as Error).message}`;
       say(`#${a.issue} ${label(a)}: ${r.refused}`);
       givenUp.add(r.key);
@@ -786,7 +794,8 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
   let cleanup: Promise<void> | null = null;
   let hardStop = (): void => {};
   const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
-  const rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {} });
+  const lockedMoved = (x: Action) => ctx.store.withLock(x.issue, async () => engine.movedOn(ctx, x));
+  const rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {}, movedOn: lockedMoved });
   const container = containerName(ctx.root, a.issue);
 
   const onSignal = (sig: NodeJS.Signals) => {
@@ -821,17 +830,22 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
         if (again) {
           // A sibling cannot touch this process's env file; ready the container again only to cover one a sibling's stop removed in the meantime.
           rt.starts.delete(container);
+          const gone = await lockedMoved(a);
+          if (gone) return reportOut(gone);
           const r = rt.rerun(a, again.paragraph, again.session);
           if (!r) return { code: 2, error: engine.modelCommandMissing(a.agent!.profile, a.agent!.model!) };
           current = r;
         } else {
           const plan = a.agent!.model !== undefined ? rt.modelPlan(a) : undefined;
           if (plan === null) return { code: 2, error: engine.modelCommandMissing(a.agent!.profile, a.agent!.model!) };
+          const gone = await lockedMoved(a);
+          if (gone) return reportOut(gone);
           current = rt.launch(a, plan);
         }
         rt.running.set(current.key, current);
         await current.child.done;
         if (signal !== null || hard) return { code: signal === 'SIGINT' ? 130 : 143 };
+        if (current.moved) return reportOut(current.moved);
         if (current.refused) return { code: 1, error: current.refused };
         if (current.killed && current.stop) {
           const s = await current.stop;

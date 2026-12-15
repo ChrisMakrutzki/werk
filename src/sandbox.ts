@@ -657,6 +657,15 @@ export interface JobStart {
   log: string;
   /** False for a container that only runs repo commands (no agent runs in it): it gets no `CLAUDE_CODE_OAUTH_TOKEN`. Default true. */
   token?: boolean;
+  /** Awaited right after the start lock is taken: non-null means the job moved on, and nothing is started (`MovedOn`). */
+  proceed?: () => Promise<{ issue: number; stage: string } | null>;
+}
+
+/** A start withdrawn because the job moved on while it waited for the start lock: not a sandbox refusal. */
+export class MovedOn extends Error {
+  constructor(readonly at: { issue: number; stage: string }) {
+    super(`#${at.issue} moved on (${at.stage})`);
+  }
 }
 
 /**
@@ -670,7 +679,11 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   // first makes the container and the rest find it running, and none removes what another just started.
   const lock = startLockPath(o.root, o.issue);
   mkdirSync(dirname(lock), { recursive: true });
-  return withPidLock(lock, START_LOCK_MS, `the container of #${o.issue} is being started by another werk process (${lock}); remove it if no werk process is running`, () => startJobContainerLocked(o, env));
+  return withPidLock(lock, START_LOCK_MS, `the container of #${o.issue} is being started by another werk process (${lock}); remove it if no werk process is running`, async () => {
+    const at = o.proceed ? await o.proceed() : null;
+    if (at) throw new MovedOn(at);
+    return startJobContainerLocked(o, env);
+  });
 }
 
 /** The lock a start of a job's container holds; apart from the job's own lock, so a report never waits for a `setup`. */
