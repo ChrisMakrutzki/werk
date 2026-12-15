@@ -17,7 +17,7 @@ import { parseResult, type ResultStage } from './results.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
 import type { Usage } from './usage.js';
 import { logKey } from './views/model.js';
-import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
+import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostListeners, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -397,7 +397,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       }
       if (hostOpen && !hostWarned.has(a.issue)) {
         hostWarned.add(a.issue);
-        const line = hostPortsWarning(a.issue);
+        const found = await hostListeners(process.env);
+        const line = hostPortsWarning(a.issue, found.ok ? found.listeners : []);
         say(line);
         try {
           appendNoFollow(log, `${line}\n`);

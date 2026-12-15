@@ -10,6 +10,7 @@ import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
+import { parseListeners } from '../src/sandbox.js';
 import { newJob } from '../src/types.js';
 import { BASE_CONFIG, config } from './helpers.js';
 
@@ -813,6 +814,7 @@ describe('sandboxes', () => {
       mkdirSync(join(dir, '.werk'));
       writeFileSync(join(dir, '.werk', 'Containerfile'), 'FROM werk-base\n');
       // `container` fails for a subcommand named in the FAIL file
+      tool(dir, 'lsof', 'exit 1');
       tool(dir, 'container', `case "$(cat "${dir}/FAIL" 2>/dev/null)" in "$1 $2"*) echo "$*" >> "${dir}/CALLS"; exit 1;; esac; echo "$*" >> "${dir}/CALLS"; exit 0`);
       const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', ...over });
       return { dir, env };
@@ -826,6 +828,60 @@ describe('sandboxes', () => {
         rmSync(t.dir, { recursive: true, force: true });
       }
     };
+
+    const LSOF = 'pf\\nf1\\ncnode\\nn*:5173\\np502\\ncpostgres\\nn*:5432\\nn[::]:5432\\np503\\ncredis-server\\nn127.0.0.1:6379';
+    const hostRows = (cs: { name: string }[]) => cs.filter((c) => c.name.startsWith('host port')) as { name: string; ok: boolean; warn?: boolean; detail: string }[];
+
+    it('warns about each host process listening on all interfaces', async () => {
+      await withDir(async ({ dir, env }) => {
+        tool(dir, 'lsof', `printf '${LSOF.replace('pf', 'p501\\nf')}\\n'`);
+        const checks = await sandboxChecks(config(withSandbox()), dir, env());
+        assert.equal(checks.at(-1)!.name, 'host port');
+        const rows = hostRows(checks);
+        assert.equal(rows.length, 2);
+        assert.ok(rows.every((r) => r.name === 'host port' && r.ok && r.warn && r.detail.includes('127.0.0.1')));
+        assert.equal(rows[0]!.detail, 'node (pid 501) listens on all interfaces on port 5173; a sandbox can reach it, bind it to 127.0.0.1');
+        assert.equal(rows[1]!.detail, 'postgres (pid 502) listens on all interfaces on port 5432; a sandbox can reach it, bind it to 127.0.0.1');
+        assert.ok(!rows.some((r) => /redis|6379/.test(r.detail)));
+      });
+    });
+    it('adds no host port row when nothing listens on all interfaces', async () => {
+      await withDir(async ({ dir, env }) => {
+        tool(dir, 'lsof', `printf 'p503\\ncredis-server\\nn127.0.0.1:6379\\n'`);
+        assert.deepEqual(hostRows(await sandboxChecks(config(withSandbox()), dir, env())), []);
+        tool(dir, 'lsof', 'exit 1');
+        assert.deepEqual(hostRows(await sandboxChecks(config(withSandbox()), dir, env())), []);
+      });
+    });
+    it('warns once that the host ports could not be listed', async () => {
+      await withDir(async ({ dir, env }) => {
+        for (const code of [1, 2]) {
+          tool(dir, 'lsof', `echo 'lsof: boom' >&2; echo second >&2; exit ${code}`);
+          const rows = hostRows(await sandboxChecks(config(withSandbox()), dir, env()));
+          assert.equal(rows.length, 1);
+          assert.equal(rows[0]!.name, 'host ports');
+          assert.ok(rows[0]!.ok && rows[0]!.warn);
+          assert.match(rows[0]!.detail, /could not list host services/);
+          assert.ok(rows[0]!.detail.endsWith(': lsof: boom'), rows[0]!.detail);
+        }
+        tool(dir, 'lsof', 'exit 3');
+        assert.match(hostRows(await sandboxChecks(config(withSandbox()), dir, env()))[0]!.detail, /: exit 3$/);
+        rmSync(join(dir, 'bin', 'lsof'));
+        const only = join(dir, 'only');
+        mkdirSync(only);
+        symlinkSync(join(dir, 'bin', 'container'), join(only, 'container'));
+        const rows = hostRows(await sandboxChecks(config(withSandbox()), dir, { ...env(), PATH: only }));
+        assert.equal(rows.length, 1);
+        assert.match(rows[0]!.detail, /not on PATH/);
+      });
+    });
+    it('parses the host interfaces lsof reports', () => {
+      const out = ['p10', 'cnode', 'f3', 'n*:80', 'n0.0.0.0:80', 'n[::]:80', 'n127.0.0.1:81', 'n[::1]:82', 'n192.168.1.5:83', 'p11', 'cself', 'n*:90', 'p12', 'cpg', 'n::5432', 'n*:443', 'n*:5432', 'junk', ''].join('\n');
+      assert.deepEqual(parseListeners(out, 11), [
+        { command: 'node', pid: 10, ports: [80] },
+        { command: 'pg', pid: 12, ports: [443, 5432] },
+      ]);
+    });
 
     it('returns nothing when no profile uses a sandbox', async () => {
       await withDir(async ({ dir, env }) => {
