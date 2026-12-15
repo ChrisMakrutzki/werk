@@ -315,7 +315,7 @@ A sandbox table is strict (an unknown key is a config error); its name is lowerc
 | key | default | rule |
 |---|---|---|
 | `runtime` | `"apple"` | only `"apple"` |
-| `image` | `werk-<repo>` | non-empty; `<repo>` is the basename of the project root (the main checkout), lowercased, each run of characters outside `a-z0-9._-` replaced by `-` |
+| `image` | `werk-<repo>` | non-empty, must not start with `-`; `<repo>` is the basename of the project root (the main checkout), lowercased, each run of characters outside `a-z0-9._-` replaced by `-` |
 | `containerfile` | `".werk/Containerfile"` | a path inside the repo, relative to its root, as for `conventions`; doctor does not check that it exists |
 | `setup` | unset | non-empty; a command to run once per job container, e.g. `npm ci`; stored only for now |
 | `cpus` | unset (runtime default) | positive integer |
