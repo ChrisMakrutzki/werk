@@ -112,14 +112,15 @@ export const envFilePath = (root: string, issue: number, stage?: string): string
 /**
  * The env file's content: exactly the keys a sandboxed agent gets, and nothing else from the host. `host` is werk's
  * environment, read only for the token and the names the sandbox lists. `proxyUrl` is the host proxy the container's traffic goes through.
+ * `withToken` false leaves the token out (and does not require it): a container that only runs repo commands has no use for it.
  */
-export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.ProcessEnv, git: Partial<GitIdentity>, configDir: string, proxyUrl: string): string {
+export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.ProcessEnv, git: Partial<GitIdentity>, configDir: string, proxyUrl: string, withToken = true): string {
   const token = host.CLAUDE_CODE_OAUTH_TOKEN;
-  if (!token) throw new SandboxRefusal('CLAUDE_CODE_OAUTH_TOKEN is not set (create one with: claude setup-token)');
+  if (withToken && !token) throw new SandboxRefusal('CLAUDE_CODE_OAUTH_TOKEN is not set (create one with: claude setup-token)');
   if (!git.name) throw new SandboxRefusal('git user.name is not set; a commit in the container would fail');
   if (!git.email) throw new SandboxRefusal('git user.email is not set; a commit in the container would fail');
   const pairs: [string, string][] = [
-    ['CLAUDE_CODE_OAUTH_TOKEN', token],
+    ...(withToken ? [['CLAUDE_CODE_OAUTH_TOKEN', token!] as [string, string]] : []),
     ['GIT_AUTHOR_NAME', git.name],
     ['GIT_AUTHOR_EMAIL', git.email],
     ['GIT_COMMITTER_NAME', git.name],
@@ -238,16 +239,16 @@ export function containerBin(env: NodeJS.ProcessEnv = process.env): string {
 const firstLine = (e: unknown): string => (e instanceof ExecError ? e.stderr.trim() || e.stdout.trim() || e.message : (e as Error).message).split('\n')[0]!;
 
 /** The env file content for a sandbox of the project, written to `file`. */
-export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env, withToken = true): Promise<void> {
   const configDir = claudeConfigDir(root, issue);
-  const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir, proxyUrl);
+  const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir, proxyUrl, withToken);
   mkdirSync(configDir, { recursive: true });
   writeEnvFile(file, content);
 }
 
 /** Refuses, before any network, volume or container exists, what the env file would refuse. */
-async function checkEnvFile(root: string, issue: number, sandbox: Sandbox, host: NodeJS.ProcessEnv): Promise<void> {
-  envFileContent(sandbox, host, await hostGitIdentity(root), claudeConfigDir(root, issue), 'http://0.0.0.0:0');
+async function checkEnvFile(root: string, issue: number, sandbox: Sandbox, host: NodeJS.ProcessEnv, withToken = true): Promise<void> {
+  envFileContent(sandbox, host, await hostGitIdentity(root), claudeConfigDir(root, issue), 'http://0.0.0.0:0', withToken);
 }
 
 // ── the network ────────────────────────────────────────────────────────────
@@ -410,7 +411,7 @@ interface Secured {
  * The part of a start both kinds of container share, once the container runs: the proxy on the gateway, the probe, then the
  * env file. Throws SandboxRefusal; the caller removes what it made, which closes the proxy.
  */
-async function secure(o: { bin: string; name: string; root: string; issue: number; sandbox: Sandbox; net: JobNetwork; envFile: string }, env: NodeJS.ProcessEnv): Promise<Secured> {
+async function secure(o: { bin: string; name: string; root: string; issue: number; sandbox: Sandbox; net: JobNetwork; envFile: string; withToken?: boolean }, env: NodeJS.ProcessEnv): Promise<Secured> {
   mkdirSync(dirname(proxyLogPath(o.root, o.issue)), { recursive: true });
   let proxy: Proxy;
   try {
@@ -423,7 +424,7 @@ async function secure(o: { bin: string; name: string; root: string; issue: numbe
   const stdout = await withCanary((port) => runProbe(o.bin, o.name, `${o.net.gateway}:${port}`, env));
   const verdict = parseProbe(stdout);
   if (!verdict.ok) throw new SandboxRefusal(verdict.reason);
-  await prepareEnvFile(o.root, o.issue, o.sandbox, o.envFile, `http://${o.net.gateway}:${proxy.port}`, env);
+  await prepareEnvFile(o.root, o.issue, o.sandbox, o.envFile, `http://${o.net.gateway}:${proxy.port}`, env, o.withToken);
   return { hostOpen: verdict.hostOpen };
 }
 
@@ -524,6 +525,8 @@ export interface JobStart {
   worktree: string;
   /** The action's `.run.log`, where `setup` writes its output. */
   log: string;
+  /** False for a container that only runs repo commands (a pal build): it gets no `CLAUDE_CODE_OAUTH_TOKEN`. Default true. */
+  token?: boolean;
 }
 
 /**
@@ -542,7 +545,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     throw new SandboxRefusal(reason);
   };
 
-  await checkEnvFile(o.root, o.issue, sandbox, env);
+  await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
   mkdirSync(verifyDir(o.root, o.issue), { recursive: true });
   const state = await containerState(bin, name, env);
   let net: JobNetwork;
@@ -584,7 +587,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   }
   let hostOpen: boolean;
   try {
-    ({ hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile }, env));
+    ({ hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile, withToken: o.token }, env));
   } catch (e) {
     return fail(e instanceof SandboxRefusal ? e.message : (e as Error).message);
   }

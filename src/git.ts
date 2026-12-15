@@ -308,9 +308,10 @@ export class GitHubForge implements Forge {
     try {
       await git(worktree, 'worktree', 'add', '--detach', '--quiet', path, base);
       // The overlay goes through git, which refuses a path beyond a symlink: `parent` may be writable from a container,
-      // so nothing is written or removed by following a link someone planted there.
-      if (overlay.write.length) await git(path, 'checkout', (await git(worktree, 'rev-parse', 'HEAD')).trim(), '--', ...overlay.write);
-      if (overlay.remove.length) await git(path, 'rm', '-f', '-q', '--ignore-unmatch', '--', ...overlay.remove);
+      // so nothing is written or removed by following a link someone planted there. File names come from the branch, so they
+      // are literal paths, never globs: a committed `test/*.test.ts` must not match its siblings.
+      if (overlay.write.length) await git(path, '--literal-pathspecs', 'checkout', (await git(worktree, 'rev-parse', 'HEAD')).trim(), '--', ...overlay.write);
+      if (overlay.remove.length) await git(path, '--literal-pathspecs', 'rm', '-f', '-q', '--ignore-unmatch', '--', ...overlay.remove);
       return path;
     } catch (e) {
       await this.removeBaseCheckout(worktree, path).catch(() => undefined);

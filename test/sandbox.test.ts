@@ -293,6 +293,10 @@ describe('env file content', () => {
 
   it('refuses a missing token, a missing git identity and a newline in a value', () => {
     assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy), /CLAUDE_CODE_OAUTH_TOKEN/);
+    const without = envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy, false);
+    assert.ok(!without.includes('CLAUDE_CODE_OAUTH_TOKEN'), 'a container that only runs repo commands gets no token and needs none');
+    assert.ok(without.includes('GIT_AUTHOR_NAME=Ada'));
+    assert.ok(!envFileContent({ env: [] }, host, git, '/c', proxy, false).includes(host.CLAUDE_CODE_OAUTH_TOKEN!), 'not even when the host has one');
     assert.throws(() => envFileContent({ env: [] }, host, { email: 'a@b' }, '/c', proxy), /user\.name/);
     assert.throws(() => envFileContent({ env: [] }, host, { name: 'Ada' }, '/c', proxy), /user\.email/);
     assert.throws(() => envFileContent({ env: [] }, host, { ...git, name: 'Ada\nEvil=1' }, '/c', proxy), /GIT_AUTHOR_NAME contains a newline/);

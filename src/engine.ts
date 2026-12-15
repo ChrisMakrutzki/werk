@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
-import { buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
+import { agentInJobContainer, buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
@@ -1001,15 +1001,15 @@ interface ContainerTarget {
 
 /** The job container of a sandboxed job (the build profile has a sandbox), else undefined: its commands run on the host. */
 function jobContainer(ctx: Ctx, n: number): ContainerTarget | undefined {
-  return buildSandbox(ctx.config, ctx.runner) === undefined ? undefined : { name: containerName(ctx.root, n), envFile: envFilePath(ctx.root, n) };
+  return buildSandbox(ctx.config) === undefined ? undefined : { name: containerName(ctx.root, n), envFile: envFilePath(ctx.root, n) };
 }
 
 /** Makes the job container of a sandboxed job run before its first command; a refusal reads `sandbox <name>: <reason>`. */
 async function readyContainer(ctx: Ctx, n: number, worktree: string): Promise<void> {
-  const sandboxName = buildSandbox(ctx.config, ctx.runner);
+  const sandboxName = buildSandbox(ctx.config);
   if (sandboxName === undefined) return;
   try {
-    await readyJobContainer({ root: ctx.root, config: ctx.config, sandboxName, issue: n, worktree, log: join(ctx.store.jobDir(n), 'container-setup.log') });
+    await readyJobContainer({ root: ctx.root, config: ctx.config, sandboxName, issue: n, worktree, log: join(ctx.store.jobDir(n), 'container-setup.log'), token: agentInJobContainer(ctx.config, ctx.runner) });
   } catch (e) {
     if (e instanceof SandboxRefusal) throw new SandboxRefusal(`sandbox ${sandboxName}: ${e.message}`);
     throw e;

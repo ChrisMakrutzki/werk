@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -770,7 +771,7 @@ describe('werk run, builders in pal spaces', () => {
 
   it("describes a pal-sandbox entry as governed by pal's [sandbox]", () => {
     const at = '2026-01-01T10:00:00Z';
-    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build', sandbox: 'box' }), /#7  build sandboxed by pal's \[sandbox\]; profile sandbox "box" only requires it, \[sandboxes\.box\] is not applied$/);
+    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build', sandbox: 'box' }), /#7  build sandboxed by pal's \[sandbox\]; profile sandbox "box" only requires it, \[sandboxes\.box\] runs its gate and checks$/);
     assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build' }), /#7  build sandboxed by pal's \[sandbox\] \(the profile has no sandbox\)$/);
   });
 });
@@ -1033,10 +1034,35 @@ describe('werk run, sandboxed profiles', () => {
         assert.equal(palCmd('send').length, 1, 'the second build continues the agent');
         assert.deepEqual(palEnvs(), [{ GIT_AUTHOR_NAME: 'Ada Lovelace', GIT_COMMITTER_NAME: 'Ada Lovelace', GIT_AUTHOR_EMAIL: 'ada@example.com', GIT_COMMITTER_EMAIL: 'ada@example.com' }]);
         assert.equal(stubCalls('build'), 0);
-        assert.equal(calls().filter((c) => c[0] === 'run' && c.includes('-d')).length, 0, 'no job container for the build');
-        assert.equal(execs().length, 0);
+        assert.equal(runD().length, 1, 'werk\'s job container runs the repo commands, not the build');
+        assert.equal(execs().length, 2, 'both gate runs go through exec');
+        assert.ok(execs().every((c) => c.at(-1)!.includes('gate-once') && c[c.indexOf('-w') + 1] === worktree(7)));
         assert.deepEqual(palSandboxEntries().map((e) => ({ issue: e.issue, sandbox: (e as { sandbox?: string }).sandbox })), [{ issue: 7, sandbox: 'box' }]);
         assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 2);
+      });
+
+      it('runs the gate through werk\'s container, never on the host, and puts no token in it', () => {
+        palSandboxed(true, 'pal-sandbox-configured');
+        extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+        addIssue(7);
+        const r = werk('run');
+        assert.equal(r.code, 0, r.err);
+        assert.equal(stage(7), 'ready-to-merge');
+        assert.equal(runD().length, 1);
+        assert.equal(execs().length, 1, 'the gate');
+        assert.equal(execs()[0]![execs()[0]!.indexOf('-w') + 1], worktree(7));
+        const env = readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8');
+        assert.ok(!env.includes('CLAUDE_CODE_OAUTH_TOKEN'));
+        assert.match(env, /^GIT_AUTHOR_NAME=Ada Lovelace$/m);
+        assert.match(env, /^HTTP_PROXY=/m);
+      });
+
+      it('starts the container without a token even when the host has one', () => {
+        palSandboxed(true, 'pal-sandbox-configured');
+        addIssue(7);
+        assert.equal(werk('run').code, 0);
+        assert.ok(!readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
+        assert.ok(!envs().some((e) => e.content.includes(TOKEN)));
       });
 
       describe('token usage', () => {
@@ -1492,11 +1518,51 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(existsSync(state(7, 'verify')));
     assert.equal(content('gate.calls'), '7:[]\n');
     assert.equal(stage(7), 'review');
-    // A running container is used as is: no second start, the env file is left alone.
-    writeFileSync(state(7, 'container.env'), 'MARK=1\n');
-    assert.equal(werk('--json', 'gate', '7').code, 2, 'the job already left the gate');
-    assert.equal(runD().length, 1);
-    assert.equal(readFileSync(state(7, 'container.env'), 'utf8'), 'MARK=1\n');
+  });
+
+  describe('a running job container', () => {
+    const withCheck = () => {
+      resetup(`${sandboxed()}\n[[reviewers]]\nname = "size"\ncheck = 'test "$IN_CONTAINER" = 1 && echo "$WERK_REVIEWER" >> "$FIXTURE/check.calls"'\nalways = true\n`);
+      toGate(7);
+      assert.equal(werk('gate', '7').code, 0);
+      assert.equal(runD().length, 1);
+      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(state(7, 'container.env'), 'utf8'))![1]!);
+      return { host: url.hostname, port: Number(url.port) };
+    };
+    const listen = (host: string, port: number): Promise<Server> =>
+      new Promise((res, rej) => {
+        const s = createServer();
+        s.once('error', rej);
+        s.listen(port, host, () => res(s));
+      });
+
+    it('behind a live proxy is used as is: no second start, the env file is left alone', async () => {
+      const { host, port } = withCheck();
+      // The werk gate process has exited, so its proxy is gone; a listener on the port stands in for a live `werk run`.
+      const s = await listen(host, port);
+      try {
+        writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        const c = werk('check', '7', '--reviewer', 'size');
+        assert.equal(c.code, 0, c.err);
+        assert.equal(runD().length, 1);
+        assert.equal(readFileSync(state(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        assert.equal(content('check.calls'), 'size\n');
+      } finally {
+        s.close();
+      }
+    });
+
+    it('whose proxy died gets a proxy and env file of its own, with no second container', () => {
+      const { host, port } = withCheck();
+      writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+      const c = werk('check', '7', '--reviewer', 'size');
+      assert.equal(c.code, 0, c.err);
+      assert.equal(runD().length, 1, 'the container is not created again');
+      const env = readFileSync(state(7, 'container.env'), 'utf8');
+      assert.ok(!env.includes('MARK=1'), 'the env file is rewritten');
+      assert.match(env, /^HTTP_PROXY=http:\/\/[^:]+:\d+$/m);
+      assert.equal(content('check.calls'), 'size\n');
+    });
   });
 
   it('refuses `werk gate` when the container cannot start: error, no journal entry, no attempt, gate never ran', () => {

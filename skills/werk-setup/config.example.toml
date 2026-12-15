@@ -14,7 +14,7 @@ branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 #             the command writes "session": "<handle>" into its result for it
 #   sandbox = "agent"   names a [sandboxes.<name>] table; "" means none.
 #             `werk run` runs the command in a container; /werk does not run it at all (use `werk run`).
-#             a model build under the pal runner runs in pal's own [sandbox] instead; [sandboxes.<name>] is not applied.
+#             a model build under the pal runner runs in pal's own [sandbox] instead; [sandboxes.<name>] then runs only the job's gate, repro, mutation and check commands (its image must exist).
 [agents.fast]
 model = ""
 [agents.balanced]
