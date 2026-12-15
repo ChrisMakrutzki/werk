@@ -69,6 +69,10 @@ function writeResult(a) {
   fs.writeFileSync(path.join(a.dir, '.werk-job', 'build.result.json'), JSON.stringify(bad ? { verdict: 'done' } : { verdict: 'done', pr_title: 'Add thing', pr_body: 'It adds the thing.' }));
 }
 const [group, cmd] = args;
+if (group === 'host') {
+  const sandbox = marker('pal-no-sandbox-status') ? undefined : { available: !marker('pal-sandbox-unavailable'), configured: marker('pal-sandbox-configured') };
+  ok({ host: 'rex', session: null, ...(sandbox ? { sandbox } : {}) });
+}
 if (group !== 'agent') out({ ok: false, error: 'unknown ' + group }, 1);
 if (cmd === 'list') {
   const agents = fs.readdirSync(dir).map((f) => load(f.replace('.json', '')));
@@ -81,6 +85,9 @@ if (cmd === 'list') {
   ok(mine.map(({ id, label, dir, status, needs_you }) => ({ id, label, dir, status, needs_you: !!needs_you })));
 }
 if (cmd === 'start') {
+  const git = {};
+  for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) if (process.env[k] !== undefined) git[k] = process.env[k];
+  fs.appendFileSync(process.env.PAL_LOG + '.env', JSON.stringify(git) + '\\n');
   const id = 'ag' + (fs.readdirSync(dir).length + 1);
   const a = { id, label: 'space / ' + flag('--label'), dir: cwd, status: 'idle', needs_you: false };
   save(a);
@@ -705,6 +712,12 @@ describe('werk run, builders in pal spaces', () => {
   it('describes a needs-you entry', () => {
     assert.match(describeEntry({ at: '2026-01-01T10:00:00Z', issue: 7, kind: 'needs-you', stage: 'build', session: 'ag1' }), /#7  build needs you in pal \(ag1\)$/);
   });
+
+  it("describes a pal-sandbox entry as governed by pal's [sandbox]", () => {
+    const at = '2026-01-01T10:00:00Z';
+    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build', sandbox: 'box' }), /#7  build sandboxed by pal's \[sandbox\]; profile sandbox "box" only requires it, \[sandboxes\.box\] is not applied$/);
+    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build' }), /#7  build sandboxed by pal's \[sandbox\] \(the profile has no sandbox\)$/);
+  });
 });
 
 describe('continuation brief', () => {
@@ -907,19 +920,109 @@ describe('werk run, sandboxed profiles', () => {
       assert.deepEqual(calls(), []);
     });
 
-    it('under the pal runner refuses a sandboxed build profile before anything starts', () => {
-      setup(
-        palConfig().replace('[agents.builder]\nmodel = "m-build"', '[agents.builder]\nmodel = "m-build"\nsandbox = "box"') + '\n[sandboxes.box]\n',
-      );
-      addIssue(7);
-      let r = werk('run');
-      for (let i = 0; i < 6 && r.code === 0 && stage(7) !== 'build'; i++) r = werk('run', '--once');
-      if (r.code === 0) r = werk('run');
-      assert.equal(r.code, 2, r.err);
-      assert.match(r.err, /profile "builder" has sandbox "box"; a build in a pal space cannot run sandboxed yet/);
-      assert.equal(palCmd('start').length, 0);
-      assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 0);
-      assert.equal(stubCalls('build'), 0);
+    describe('under the pal runner', () => {
+      /** A fresh pal project whose builder has (or not) `sandbox = "box"`, the host git identity, and the fixture markers. */
+      const palSandboxed = (sandbox: boolean, ...marks: string[]) => {
+        setup(palConfig().replace('[agents.builder]\nmodel = "m-build"', `[agents.builder]\nmodel = "m-build"${sandbox ? '\nsandbox = "box"' : ''}`) + '\n[sandboxes.box]\n');
+        writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
+        extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+        for (const m of marks) mark(m);
+      };
+      const palSandboxEntries = () => journal().filter((e) => e.kind === 'pal-sandbox');
+      const palEnvs = (): Record<string, string>[] => (existsSync(`${palLog}.env`) ? readFileSync(`${palLog}.env`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : []);
+      const refused = (...marks: string[]) => {
+        palSandboxed(true, ...marks);
+        addIssue(7);
+        return werk('run');
+      };
+      const assertNothingStarted = () => {
+        assert.equal(palCmd('start').length, 0);
+        assert.equal(palCmd('send').length, 0);
+        assert.equal(palCmd('wait').length, 0);
+        assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 0);
+        assert.equal(stubCalls('build'), 0);
+        assert.equal(execs().length, 0);
+        assert.equal(runD().length, 0, 'no job container for the build');
+      };
+
+      it('refuses a sandboxed build when pal\'s sandbox is not configured', () => {
+        const r = refused();
+        assert.equal(r.code, 1, r.err);
+        assert.match(r.err, /#7 build: sandbox box: pal's sandbox is not configured \(add \[sandbox\] to \.pal\/config\.toml\)/);
+        assertNothingStarted();
+        assert.equal(stage(7), 'build');
+        assert.equal(palSandboxEntries().length, 0);
+      });
+
+      it('refuses it when pal\'s sandbox is not available', () => {
+        const r = refused('pal-sandbox-configured', 'pal-sandbox-unavailable');
+        assert.equal(r.code, 1, r.err);
+        assert.match(r.err, /#7 build: sandbox box: pal's sandbox is not available/);
+        assertNothingStarted();
+      });
+
+      it('refuses it when pal reports no sandbox status', () => {
+        const r = refused('pal-sandbox-configured', 'pal-no-sandbox-status');
+        assert.equal(r.code, 1, r.err);
+        assert.match(r.err, /#7 build: sandbox box: pal reports no sandbox status; update pal/);
+        assertNothingStarted();
+      });
+
+      it('starts it in pal when pal\'s sandbox applies, with the git identity, and journals that once per job', () => {
+        palSandboxed(true, 'pal-sandbox-configured', 'gate-once');
+        addIssue(7);
+        const r = werk('run');
+        assert.equal(r.code, 0, r.err);
+        assert.equal(stage(7), 'ready-to-merge');
+        assert.equal(palCmd('start').length, 1);
+        assert.equal(palCmd('send').length, 1, 'the second build continues the agent');
+        assert.deepEqual(palEnvs(), [{ GIT_AUTHOR_NAME: 'Ada Lovelace', GIT_COMMITTER_NAME: 'Ada Lovelace', GIT_AUTHOR_EMAIL: 'ada@example.com', GIT_COMMITTER_EMAIL: 'ada@example.com' }]);
+        assert.equal(stubCalls('build'), 0);
+        assert.equal(calls().filter((c) => c[0] === 'run' && c.includes('-d')).length, 0, 'no job container for the build');
+        assert.equal(execs().length, 0);
+        assert.deepEqual(palSandboxEntries().map((e) => ({ issue: e.issue, sandbox: (e as { sandbox?: string }).sandbox })), [{ issue: 7, sandbox: 'box' }]);
+        assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 2);
+      });
+
+      it('journals once across werk run restarts', () => {
+        palSandboxed(true, 'pal-sandbox-configured', 'gate-once');
+        addIssue(7);
+        for (let i = 0; i < 8 && stage(7) !== 'ready-to-merge'; i++) assert.equal(werk('run', '--once').code, 0);
+        assert.equal(stage(7), 'ready-to-merge');
+        assert.equal(palSandboxEntries().length, 1);
+      });
+
+      it('runs a build without a sandbox profile sandboxed when pal\'s sandbox is configured', () => {
+        palSandboxed(false, 'pal-sandbox-configured');
+        addIssue(7);
+        const r = werk('run');
+        assert.equal(r.code, 0, r.err);
+        assert.equal(palCmd('start').length, 1);
+        const entries = palSandboxEntries();
+        assert.equal(entries.length, 1);
+        assert.equal((entries[0] as { sandbox?: string }).sandbox, undefined);
+        assert.equal(palEnvs()[0]!.GIT_AUTHOR_EMAIL, 'ada@example.com');
+      });
+
+      it('starts a build without a sandbox profile as before when pal\'s sandbox is not configured', () => {
+        palSandboxed(false);
+        addIssue(7);
+        const r = werk('run');
+        assert.equal(r.code, 0, r.err);
+        assert.equal(palCmd('start').length, 1);
+        assert.equal(palSandboxEntries().length, 0);
+      });
+
+      it('refuses a sandboxed build when the host has no git user.email', () => {
+        palSandboxed(true, 'pal-sandbox-configured');
+        writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n');
+        addIssue(7);
+        const r = werk('run');
+        assert.equal(r.code, 1, r.err);
+        assert.match(r.err, /#7 build: sandbox box: git user\.email is not set; a commit in the container would fail/);
+        assertNothingStarted();
+        assert.equal(palSandboxEntries().length, 0);
+      });
     });
   });
 

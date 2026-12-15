@@ -33,6 +33,32 @@ export function gitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv 
   return out;
 }
 
+/** The git user a commit in the container needs, read from the host. */
+export interface GitIdentity {
+  name: string;
+  email: string;
+}
+
+/** `user.name` and `user.email` as git reads them in the project root. */
+export async function hostGitIdentity(root: string): Promise<Partial<GitIdentity>> {
+  const get = async (key: string): Promise<string | undefined> => {
+    try {
+      return (await run('git', ['-C', root, 'config', key], { env: gitEnv() })).trim() || undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  return { name: await get('user.name'), email: await get('user.email') };
+}
+
+/** The `GIT_*` author and committer variables for an identity; a value that is unset is left out. */
+export function gitIdentityEnv(id: Partial<GitIdentity>): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  if (id.name) Object.assign(out, { GIT_AUTHOR_NAME: id.name, GIT_COMMITTER_NAME: id.name });
+  if (id.email) Object.assign(out, { GIT_AUTHOR_EMAIL: id.email, GIT_COMMITTER_EMAIL: id.email });
+  return out;
+}
+
 /** Config keys that name a program git runs; git lowercases section and key, a subsection keeps its case. */
 const PROGRAM_KEYS = [
   /^core\.(fsmonitor|sshcommand|editor|pager|askpass|gitproxy|alternaterefscommand)$/,
@@ -431,10 +457,10 @@ interface PalResult<T> {
 }
 
 /** Runs a pal command with --json; pal reports failures in the JSON as well as the exit code. */
-async function pal<T>(root: string, args: string[]): Promise<T> {
+async function pal<T>(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<T> {
   let out: string;
   try {
-    out = await guarded(root, 'pal', [...args, '--json']);
+    out = await guarded(root, 'pal', [...args, '--json'], env ? { env } : {});
   } catch (e) {
     if (e instanceof UnsafeGitConfigError) throw e;
     const stdout = (e as { stdout?: string }).stdout ?? '';
@@ -454,7 +480,9 @@ export class PalWorktrees implements Worktrees {
   async create(branch: string) {
     // --base origin/<default>: pal fetches it first, so the branch starts from the remote's tip.
     const base = await this.defaultBranch();
-    const r = await pal<{ path: string; space_id: string }>(this.root, ['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus']);
+    // The host's git identity goes along, so pal's container has it however pal opens it.
+    const env = { ...process.env, ...gitIdentityEnv(await hostGitIdentity(this.root)) };
+    const r = await pal<{ path: string; space_id: string }>(this.root, ['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus'], env);
     return { path: r.path, space: r.space_id };
   }
 
