@@ -68,6 +68,62 @@ export class Journal {
   }
 }
 
+export type StartedEntry = Extract<JournalEntry, { kind: 'started' }>;
+
+/** The key of an agent action in `runningActions`: issue, stage and reviewer. */
+export function actionKey(issue: number, stage: string, reviewer?: string): string {
+  return `${issue}|${stage}|${reviewer ?? ''}`;
+}
+
+/**
+ * The agents (and gate runs) started and not finished, keyed by `actionKey`, each as its last `started` entry: a `started` line
+ * ends at a valid report for the same issue, stage and reviewer (a review report without a reviewer ends the whole round),
+ * `abandoned`, the gate's or a check's result, the job's next transition, or a drop. An invalid report does not end it.
+ */
+export function runningActions(entries: JournalEntry[]): Map<string, StartedEntry> {
+  const running = new Map<string, StartedEntry>();
+  const endIssue = (issue: number, stage?: string) => {
+    for (const [k, a] of running) if (a.issue === issue && (stage === undefined || a.stage === stage)) running.delete(k);
+  };
+  for (const e of entries) {
+    switch (e.kind) {
+      case 'started':
+        running.set(actionKey(e.issue, e.stage, e.reviewer), e);
+        break;
+      case 'report':
+        if (!e.valid) break;
+        if (e.stage === 'review' && !e.reviewer) endIssue(e.issue, 'review');
+        else running.delete(actionKey(e.issue, e.stage, e.reviewer));
+        break;
+      case 'abandoned':
+        running.delete(actionKey(e.issue, e.stage, e.reviewer));
+        break;
+      case 'gate':
+        running.delete(actionKey(e.issue, 'gate'));
+        break;
+      case 'check':
+        running.delete(actionKey(e.issue, 'review', e.reviewer));
+        break;
+      case 'transition':
+      case 'dropped':
+        endIssue(e.issue);
+        break;
+    }
+  }
+  return running;
+}
+
+/** Whether the action has a `started` entry after the job's last `claimed` entry. */
+export function startedSinceClaim(entries: JournalEntry[], issue: number, stage: string, reviewer?: string): boolean {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i]!;
+    if (e.issue !== issue) continue;
+    if (e.kind === 'claimed') return false;
+    if (e.kind === 'started' && e.stage === stage && e.reviewer === reviewer) return true;
+  }
+  return false;
+}
+
 function clock(iso: string): string {
   const d = new Date(iso);
   const p = (n: number) => String(n).padStart(2, '0');

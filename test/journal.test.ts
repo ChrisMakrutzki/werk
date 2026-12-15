@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe as suite, it } from 'node:test';
-import { describe, type JournalEntry } from '../src/journal.js';
+import { describe, type JournalEntry, runningActions, startedSinceClaim } from '../src/journal.js';
 
 const repro = (over: Record<string, unknown> = {}) =>
   describe({ at: '2026-01-01T00:00:00.000Z', issue: 7, kind: 'repro', reproduced: true, files: ['test/a.test.ts'], duration_ms: 1000, ...over } as JournalEntry);
@@ -40,5 +40,38 @@ suite('describe: entries of old journals', () => {
 
   it('still reads a started entry with a claude_dir', () => {
     assert.match(describe({ at, issue: 7, kind: 'started', stage: 'build', session: 's', claude_dir: '/c', profile: 'p', model: 'm' }), /#7  started build: profile p, model m, session s$/);
+  });
+});
+
+suite('runningActions', () => {
+  const e = (issue: number, ev: Record<string, unknown>): JournalEntry => ({ at: '2026-12-11T10:00:00Z', issue, ...ev }) as JournalEntry;
+  const started = (issue: number, stage: string, reviewer?: string) => e(issue, { kind: 'started', stage, ...(reviewer ? { reviewer } : {}) });
+  const keys = (entries: JournalEntry[]) => [...runningActions(entries).keys()];
+
+  it('has a started action', () => assert.deepEqual(keys([started(1, 'build'), started(2, 'review', 'code')]), ['1|build|', '2|review|code']));
+  it('keeps an action whose report was invalid', () => assert.deepEqual(keys([started(1, 'build'), e(1, { kind: 'report', stage: 'build', valid: false, error: 'x' })]), ['1|build|']));
+  it('ends at a valid report', () => assert.deepEqual(keys([started(1, 'build'), e(1, { kind: 'report', stage: 'build', valid: true })]), []));
+  it('ends one reviewer at its report, every review action at a whole-round report', () => {
+    assert.deepEqual(keys([started(2, 'review', 'code'), started(2, 'review', 'ux'), e(2, { kind: 'report', stage: 'review', reviewer: 'code', valid: true })]), ['2|review|ux']);
+    assert.deepEqual(keys([started(2, 'review', 'code'), started(2, 'review', 'ux'), started(3, 'review', 'code'), e(2, { kind: 'report', stage: 'review', valid: true })]), ['3|review|code']);
+  });
+  it('ends at abandoned for that action only', () => {
+    assert.deepEqual(keys([started(1, 'review', 'code'), started(1, 'review', 'ux'), e(1, { kind: 'abandoned', stage: 'review', reviewer: 'code', error: 'x' })]), ['1|review|ux']);
+  });
+  it('ends at a transition or a drop of the issue', () => {
+    assert.deepEqual(keys([started(1, 'build'), started(2, 'build'), e(1, { kind: 'transition', from: 'build', to: 'gate', event: 'build' }), e(2, { kind: 'dropped' })]), []);
+  });
+});
+
+suite('startedSinceClaim', () => {
+  const e = (issue: number, ev: Record<string, unknown>): JournalEntry => ({ at: '2026-12-11T10:00:00Z', issue, ...ev }) as JournalEntry;
+  it('is true only for the same action after the last claim', () => {
+    const entries = [e(1, { kind: 'claimed', title: 't' }), e(1, { kind: 'started', stage: 'build' }), e(1, { kind: 'started', stage: 'review', reviewer: 'code' })];
+    assert.equal(startedSinceClaim(entries, 1, 'build'), true);
+    assert.equal(startedSinceClaim(entries, 1, 'review', 'code'), true);
+    assert.equal(startedSinceClaim(entries, 1, 'review', 'ux'), false);
+    assert.equal(startedSinceClaim(entries, 1, 'spec'), false);
+    assert.equal(startedSinceClaim(entries, 2, 'build'), false);
+    assert.equal(startedSinceClaim([...entries, e(1, { kind: 'claimed', title: 't' })], 1, 'build'), false);
   });
 });

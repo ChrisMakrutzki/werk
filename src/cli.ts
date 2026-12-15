@@ -29,7 +29,7 @@ Commands:
   report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
   started <issue> [--reviewer <name>] [--session <handle>]
-                                           the driver started an agent action; journals it, changes nothing
+                                           the driver started an agent action; journals it, and werk next leaves its prompt alone
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
   status [--all] [--since <duration|time>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
