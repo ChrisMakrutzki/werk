@@ -27,7 +27,7 @@ Commands:
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
   report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
-  started <issue> [--reviewer <name>] [--session <handle>]
+  started <issue> [--reviewer <name>] [--session <handle>] [--claude-dir <dir>]
                                            the driver started an agent action; journals it, changes nothing
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
@@ -167,6 +167,7 @@ async function main(argv: string[]): Promise<number> {
         only: { type: 'string' },
         once: { type: 'boolean' },
         session: { type: 'string' },
+        'claude-dir': { type: 'string' },
         reviewer: { type: 'string' },
         failed: { type: 'boolean' },
         tokens: { type: 'string' },
@@ -253,7 +254,7 @@ async function main(argv: string[]): Promise<number> {
         return r.pass ? 0 : 1;
       }
       case 'started':
-        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
+        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, claudeDir: values['claude-dir'] });
         break;
       case 'log': {
         const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);

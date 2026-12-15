@@ -83,7 +83,7 @@ if (cmd === 'list') {
     if (a.needs_you) { a.polls = (a.polls || 0) + 1; const report = { ...a }; if (a.polls > 2) a.needs_you = false; save(a); Object.assign(a, report); }
   }
   while (marker('pal-block-list')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  ok(mine.map(({ id, label, dir, status, needs_you }) => ({ id, label, dir, status, needs_you: !!needs_you })));
+  ok(mine.map(({ id, label, dir, status, needs_you, claude_dir }) => ({ id, label, dir, status, needs_you: !!needs_you, ...(claude_dir !== undefined ? { claude_dir } : {}) })));
 }
 if (cmd === 'start') {
   const git = {};
@@ -91,9 +91,11 @@ if (cmd === 'start') {
   fs.appendFileSync(process.env.PAL_LOG + '.env', JSON.stringify(git) + '\\n');
   const id = 'ag' + (fs.readdirSync(dir).length + 1);
   const a = { id, label: 'space / ' + flag('--label'), dir: cwd, status: 'idle', needs_you: false };
+  if (marker('pal-claude-dir')) a.claude_dir = path.join(F, 'pal-claude', id);
+  if (marker('pal-claude-dir-relative')) a.claude_dir = 'pal-claude/' + id;
   save(a);
   writeResult(a);
-  ok({ id });
+  ok({ id, ...(a.claude_dir !== undefined ? { claude_dir: a.claude_dir } : {}) });
 }
 const id = args[2];
 const a = load(id);
@@ -106,6 +108,14 @@ if (cmd === 'wait') {
   const wait = () => {
     if (marker('pal-block')) return setTimeout(wait, 50);
     if (a.result_on_wait) writeResult(a);
+    const transcript = (dir, name, tokens) => {
+      const project = path.join(dir, 'projects', a.dir.replace(/[^a-zA-Z0-9]/g, '-'));
+      fs.mkdirSync(project, { recursive: true });
+      const line = { type: 'assistant', timestamp: new Date().toISOString(), message: { id: name + '-' + id + '-' + Date.now(), usage: { input_tokens: tokens, output_tokens: 40 } } };
+      fs.writeFileSync(path.join(project, name + '.jsonl'), JSON.stringify(line) + '\\n');
+    };
+    if (a.claude_dir && path.isAbsolute(a.claude_dir)) transcript(a.claude_dir, 's1', 300);
+    if (marker('pal-decoys')) for (const d of [process.env.CLAUDE_CONFIG_DIR, path.join(path.dirname(F), '.werk', 'state', '7', 'claude')]) transcript(d, 'x', 9000);
     ok({ id, status: 'idle', needs_you: false });
   };
   wait();
@@ -994,6 +1004,48 @@ describe('werk run, sandboxed profiles', () => {
         assert.equal(execs().length, 0);
         assert.deepEqual(palSandboxEntries().map((e) => ({ issue: e.issue, sandbox: (e as { sandbox?: string }).sandbox })), [{ issue: 7, sandbox: 'box' }]);
         assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 2);
+      });
+
+      describe('token usage', () => {
+        const builds = () => journal().filter((e) => e.kind === 'started' && e.stage === 'build') as { claude_dir?: string; session?: string }[];
+        const reports = () => journal().filter((e) => e.kind === 'report' && e.stage === 'build' && e.valid) as { usage?: { tokens: number; source: string } }[];
+        it('reads the dir pal reports, not the user\'s Claude dir', () => {
+          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir', 'pal-decoys');
+          addIssue(7);
+          const r = werk('run');
+          assert.equal(r.code, 0, r.err);
+          const [b] = builds();
+          assert.equal(b!.claude_dir, join(fixture, 'pal-claude', b!.session!));
+          assert.deepEqual(reports().map((e) => [e.usage?.source, e.usage?.tokens]), [['transcript', 340]]);
+        });
+
+        it('journals no usage for a sandboxed build with no claude_dir', () => {
+          palSandboxed(true, 'pal-sandbox-configured', 'pal-decoys');
+          addIssue(7);
+          const r = werk('run');
+          assert.equal(r.code, 0, r.err);
+          assert.equal(builds()[0]!.claude_dir, undefined);
+          assert.deepEqual(reports().map((e) => e.usage), [undefined]);
+        });
+
+        it('ignores a relative claude_dir', () => {
+          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir-relative', 'pal-decoys');
+          addIssue(7);
+          assert.equal(werk('run').code, 0);
+          assert.equal(builds()[0]!.claude_dir, undefined);
+          assert.deepEqual(reports().map((e) => e.usage), [undefined]);
+        });
+
+        it('records claude_dir on the continued build too', () => {
+          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir', 'gate-once');
+          addIssue(7);
+          assert.equal(werk('run').code, 0);
+          assert.equal(palCmd('start').length, 1);
+          assert.equal(palCmd('send').length, 1);
+          const b = builds();
+          assert.equal(b.length, 2);
+          assert.deepEqual(b.map((e) => e.claude_dir), [join(fixture, 'pal-claude', b[0]!.session!), join(fixture, 'pal-claude', b[0]!.session!)]);
+        });
       });
 
       it('journals once across werk run restarts', () => {
