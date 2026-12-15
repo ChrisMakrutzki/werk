@@ -9,10 +9,28 @@ import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
 
-/** The environment for every git, gh, wt and pal process werk starts: `core.hooksPath=/dev/null` as command-level config, which git and every git those tools run honour over the repo's. */
+/**
+ * Command-level config for every git, gh, wt and pal process werk starts; git, every git those tools run and a repo nested
+ * in the worktree honour it over the repo's. No hook runs, and the program keys with a fixed name stay off even when the
+ * repo's config changes between werk's check and the run.
+ */
+const OVERRIDES: [string, string][] = [
+  ['core.hooksPath', '/dev/null'],
+  ['core.fsmonitor', 'false'],
+  // `git status` must not enter a repo nested in the worktree, whose own config werk never reads.
+  ['diff.ignoreSubmodules', 'dirty'],
+  ['submodule.recurse', 'false'],
+  ['protocol.ext.allow', 'never'],
+];
+
 export function gitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const n = Number(env.GIT_CONFIG_COUNT) || 0;
-  return { ...env, GIT_CONFIG_COUNT: String(n + 1), [`GIT_CONFIG_KEY_${n}`]: 'core.hooksPath', [`GIT_CONFIG_VALUE_${n}`]: '/dev/null' };
+  const out: NodeJS.ProcessEnv = { ...env, GIT_CONFIG_COUNT: String(n + OVERRIDES.length) };
+  OVERRIDES.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${n + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${n + i}`] = value;
+  });
+  return out;
 }
 
 /** Config keys that name a program git runs; git lowercases section and key, a subsection keeps its case. */
@@ -24,6 +42,7 @@ const PROGRAM_KEYS = [
   /^merge\..+\.driver$/,
   /^credential\./,
   /^gpg\.(.+\.)?program$/,
+  /^gpg\.ssh\.defaultkeycommand$/,
   /^sequence\.editor$/,
   /^pager\./,
   /^remote\..+\.(uploadpack|receivepack)$/,
@@ -55,10 +74,17 @@ export async function unsafeGitConfig(dir: string): Promise<string[]> {
   return found;
 }
 
+/** Throws when the config of one of `dirs` names a program. */
+async function assertSafe(...dirs: string[]): Promise<void> {
+  for (const dir of dirs) {
+    const keys = await unsafeGitConfig(dir);
+    if (keys.length) throw new UnsafeGitConfigError(dir, keys);
+  }
+}
+
 /** Runs a git, gh, wt or pal process for the repo at `dir`: refuses when its config names a program, and never runs its hooks. */
 async function guarded(dir: string, file: string, args: string[], opts: RunOptions = {}): Promise<string> {
-  const keys = await unsafeGitConfig(dir);
-  if (keys.length) throw new UnsafeGitConfigError(dir, keys);
+  await assertSafe(dir);
   return run(file, args, { ...opts, env: gitEnv(opts.env) });
 }
 
@@ -68,8 +94,7 @@ const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd
 
 /** A file's bytes at HEAD: `git show` as a buffer, so binary files survive. */
 async function showHead(cwd: string, file: string): Promise<Buffer> {
-  const keys = await unsafeGitConfig(cwd);
-  if (keys.length) throw new UnsafeGitConfigError(cwd, keys);
+  await assertSafe(cwd);
   return new Promise((resolve, reject) => {
     execFile('git', ['-C', cwd, 'show', `HEAD:${file}`], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, env: gitEnv() }, (err, stdout, stderr) => {
       if (err) reject(new Error(`git show HEAD:${file} failed: ${stderr.toString().trim() || err.message}`));
@@ -242,7 +267,8 @@ export class GitHubForge implements Forge {
       const ref = `refs/heads/${branch}`;
       try {
         await git(worktree, 'rev-parse', '--verify', '--quiet', ref);
-      } catch {
+      } catch (e) {
+        if (e instanceof UnsafeGitConfigError) throw e;
         continue;
       }
       const theirs = (await git(worktree, 'rev-list', `${base}..${ref}`)).split('\n').filter(Boolean);
@@ -359,7 +385,8 @@ export class GitHubForge implements Forge {
       const before = await patch(oldBase, from);
       const after = await patch(base, 'HEAD');
       return before !== '' && before === after;
-    } catch {
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
       return false;
     }
   }
@@ -386,7 +413,11 @@ export class WtWorktrees implements Worktrees {
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     const args = ['-C', this.root, 'remove', path, '--foreground', '--yes', '--force', opts.deleteBranch ? '--force-delete' : '--no-delete-branch'];
-    if (!opts.dryRun) await guarded(this.root, 'wt', args);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
+    if (!opts.dryRun) {
+      await assertSafe(path);
+      await guarded(this.root, 'wt', args);
+    }
     return `wt ${args.join(' ')}${branch ? ` (branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'})` : ''}`;
   }
 }
@@ -429,7 +460,11 @@ export class PalWorktrees implements Worktrees {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     // After a merge the job's leftovers may be uncommitted (--force) and the branch goes; on drop both stay.
     const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force', '--delete-branch'] : ['--keep-branch'])];
-    if (!opts.dryRun) await pal(this.root, args);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
+    if (!opts.dryRun) {
+      await assertSafe(path);
+      await pal(this.root, args);
+    }
     return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'}` : ''})`;
   }
 }
@@ -453,7 +488,9 @@ export class GitWorktrees implements Worktrees {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     const steps = [`git -C ${this.root} worktree remove --force ${path}`];
     if (branch && opts.deleteBranch) steps.push(`git -C ${this.root} branch -D ${branch}`);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
     if (!opts.dryRun) {
+      await assertSafe(path);
       await git(this.root, 'worktree', 'remove', '--force', path);
       if (branch && opts.deleteBranch) await git(this.root, 'branch', '-D', branch);
     }

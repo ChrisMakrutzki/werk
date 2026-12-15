@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { GitHubForge, UnsafeGitConfigError, unsafeGitConfig } from '../src/git.js';
+import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, unsafeGitConfig } from '../src/git.js';
 
 let dir: string;
 let work: string;
@@ -410,5 +410,45 @@ describe('repo hooks and repo config', () => {
       if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
       else process.env.GIT_CONFIG_GLOBAL = saved;
     }
+  });
+
+  it('matches keys whatever their case, and gpg.ssh.defaultKeyCommand', async () => {
+    const wt = scenario('case', () => {});
+    writeFileSync(join(wt, '.git', 'config'), `${readFileSync(join(wt, '.git', 'config'), 'utf8')}[Core]\n\tFSMonitor = x\n[gpg "ssh"]\n\tdefaultKeyCommand = x\n`);
+    const keys = await unsafeGitConfig(wt);
+    assert.deepEqual(keys.map((k) => k.split(' ')[0]), ['core.fsmonitor', 'gpg.ssh.defaultkeycommand']);
+  });
+
+  it("checks a worktree's own config.worktree before removing it", async () => {
+    const root = scenario('remove', () => {});
+    const path = join(dir, 'remove-linked');
+    git(root, 'worktree', 'add', '-q', '-b', 'linked', path);
+    git(root, 'config', 'extensions.worktreeConfig', 'true');
+    git(path, 'config', '--worktree', 'core.fsmonitor', 'x');
+    assert.deepEqual(await unsafeGitConfig(root), [], 'the main checkout does not show it');
+    const worktrees = new GitWorktrees(root, async () => 'main');
+    await assert.rejects(worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: true }), (e) => e instanceof UnsafeGitConfigError && e.dir === path);
+    assert.ok(existsSync(path), 'nothing removed');
+  });
+
+  it('keeps git status out of a repo nested in the worktree, and adds to config already in the environment', () => {
+    const wt = scenario('nested', () => {});
+    const marker = join(dir, 'nested-ran');
+    const nested = join(wt, 'sub');
+    mkdirSync(nested);
+    git(nested, 'init', '-q');
+    git(nested, 'commit', '-q', '--allow-empty', '-m', 'nested');
+    git(nested, 'config', 'core.fsmonitor', script(join(dir, 'nested.sh'), marker));
+    git(wt, 'add', 'sub');
+    git(wt, 'commit', '-q', '-m', 'adds a nested repo');
+    git(wt, 'status', '--porcelain');
+    assert.ok(existsSync(marker), "plain git runs the nested repo's fsmonitor");
+    rmSync(marker);
+
+    const env = gitEnv({ ...process.env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'user.name', GIT_CONFIG_VALUE_0: 'kept' });
+    execFileSync('git', ['-C', wt, 'status', '--porcelain'], { env });
+    assert.equal(existsSync(marker), false, 'the nested program never ran');
+    assert.equal(execFileSync('git', ['-C', wt, 'config', 'user.name'], { env, encoding: 'utf8' }).trim(), 'kept');
+    assert.equal(execFileSync('git', ['-C', wt, 'config', 'core.hooksPath'], { env, encoding: 'utf8' }).trim(), '/dev/null');
   });
 });
