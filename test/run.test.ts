@@ -285,7 +285,7 @@ function setup(cfg = config()) {
 
 /** Extra variables for the next werk processes; reset after each test. */
 let extraEnv: Record<string, string> = {};
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), WERK_PAL_POLL_MS: '50', ...extraEnv });
+const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, WERK_PAL_POLL_MS: '50', ...extraEnv });
 
 function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -316,8 +316,15 @@ const palSetup = () => {
 const sessions = (n: number): string | undefined =>
   (JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8')) as { sessions?: Record<string, string> }).sessions?.build;
 
-beforeEach(() => setup());
+let cacheRoot: string;
+/** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
+const cache = (n: number, f: string) => join(cacheRoot, 'werk', repoSlug(root), String(n), f);
+beforeEach(() => {
+  cacheRoot = mkdtempSync(join(tmpdir(), 'werk-cache-'));
+  setup();
+});
 afterEach(() => {
+  rmSync(cacheRoot, { recursive: true, force: true });
   extraEnv = {};
   for (const p of procs.splice(0)) p.kill('SIGKILL');
   rmSync(root, { recursive: true, force: true });
@@ -838,9 +845,6 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(execs().length, 0, 'nothing ran after the probe');
   };
   const state = (n: number, f: string) => join(root, '.werk', 'state', String(n), f);
-  afterEach(() => rmSync(cacheRoot, { recursive: true, force: true }));
-  let cacheRoot: string;
-  const cache = (n: number, f: string) => join(cacheRoot, 'werk', repoSlug(root), String(n), f);
   const noStateEnvs = (n: number) => assert.deepEqual(readdirSync(join(root, '.werk', 'state', String(n))).filter((f) => /^container.*\.env$/.test(f)), []);
   const bind = (p: string, ro = false) => `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`;
   const sleepUntil = async (ok: () => boolean) => {
@@ -849,10 +853,9 @@ describe('werk run, sandboxed profiles', () => {
 
   beforeEach(() => {
     rmSync(root, { recursive: true, force: true });
-    cacheRoot = mkdtempSync(join(tmpdir(), 'werk-cache-'));
     setup(sandboxed());
     writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
-    extraEnv = { XDG_CACHE_HOME: cacheRoot, CLAUDE_CODE_OAUTH_TOKEN: TOKEN, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GH_TOKEN: 'ghp_nope', GITHUB_TOKEN: 'ghs_nope', SSH_AUTH_SOCK: '/tmp/agent.sock' };
+    extraEnv = { CLAUDE_CODE_OAUTH_TOKEN: TOKEN, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GH_TOKEN: 'ghp_nope', GITHUB_TOKEN: 'ghs_nope', SSH_AUTH_SOCK: '/tmp/agent.sock' };
   });
 
   it('walks an issue to ready-to-merge: detached one-shots for intake and spec, one job container for build and review, one network', () => {
@@ -1058,7 +1061,7 @@ describe('werk run, sandboxed profiles', () => {
         assert.equal(runD().length, 1);
         assert.equal(execs().length, 1, 'the gate');
         assert.equal(execs()[0]![execs()[0]!.indexOf('-w') + 1], worktree(7));
-        const env = readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8');
+        const env = readFileSync(cache(7, 'container.env'), 'utf8');
         assert.ok(!env.includes('CLAUDE_CODE_OAUTH_TOKEN'));
         assert.match(env, /^GIT_AUTHOR_NAME=Ada Lovelace$/m);
         assert.match(env, /^HTTP_PROXY=/m);
@@ -1068,7 +1071,7 @@ describe('werk run, sandboxed profiles', () => {
         palSandboxed(true, 'pal-sandbox-configured');
         addIssue(7);
         assert.equal(werk('run').code, 0);
-        assert.ok(!readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
+        assert.ok(!readFileSync(cache(7, 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
         assert.ok(!envs().some((e) => e.content.includes(TOKEN)));
       });
 
@@ -1502,7 +1505,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('gate.calls'), '7:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
+    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
     tokenBlankedAfterEnvFile(GATE);
     assert.equal(runD().length, 1, 'werk run starts the container once for the gate action and the agents');
   });
@@ -1515,7 +1518,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('check.calls'), '7:size:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
+    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
     tokenBlankedAfterEnvFile(CHECK);
   });
 
@@ -1583,7 +1586,7 @@ describe('werk run, sandboxed profiles', () => {
       toGate(7);
       assert.equal(werk('gate', '7').code, 0);
       assert.equal(runD().length, 1);
-      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(state(7, 'container.env'), 'utf8'))![1]!);
+      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(cache(7, 'container.env'), 'utf8'))![1]!);
       return { host: url.hostname, port: Number(url.port) };
     };
     const listen = (host: string, port: number): Promise<Server> =>
@@ -1598,11 +1601,12 @@ describe('werk run, sandboxed profiles', () => {
       // The werk gate process has exited, so its proxy is gone; a listener on the port stands in for a live `werk run`.
       const s = await listen(host, port);
       try {
-        writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
+        writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
         const c = werk('check', '7', '--reviewer', 'size');
         assert.equal(c.code, 0, c.err);
         assert.equal(runD().length, 1);
-        assert.equal(readFileSync(state(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        assert.equal(readFileSync(cache(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
         assert.equal(content('check.calls'), 'size\n');
       } finally {
         s.close();
@@ -1611,11 +1615,12 @@ describe('werk run, sandboxed profiles', () => {
 
     it('whose proxy died gets a proxy and env file of its own, with no second container', () => {
       const { host, port } = withCheck();
-      writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+      mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
+      writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
       const c = werk('check', '7', '--reviewer', 'size');
       assert.equal(c.code, 0, c.err);
       assert.equal(runD().length, 1, 'the container is not created again');
-      const env = readFileSync(state(7, 'container.env'), 'utf8');
+      const env = readFileSync(cache(7, 'container.env'), 'utf8');
       assert.ok(!env.includes('MARK=1'), 'the env file is rewritten');
       assert.match(env, /^HTTP_PROXY=http:\/\/[^:]+:\d+$/m);
       assert.equal(content('check.calls'), 'size\n');
