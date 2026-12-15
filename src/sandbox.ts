@@ -122,6 +122,18 @@ function cacheDir(env: NodeJS.ProcessEnv): string {
 export const envFilePath = (root: string, issue: number, stage?: string, env: NodeJS.ProcessEnv = process.env): string =>
   join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : 'container.env');
 
+/** Marks the job container as possibly holding a swapped mount (its removal failed after a mount race); next to the env file, outside the main checkout that one-shots mount. */
+export const unsafeMarkerPath = (root: string, issue: number, env: NodeJS.ProcessEnv = process.env): string => join(dirname(envFilePath(root, issue, undefined, env)), 'container.unsafe');
+
+const markerExists = (path: string): boolean => {
+  try {
+    lstatSync(path);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+};
+
 /** Creates `path` as a plain directory when missing, then refuses unless it is a real directory (no link followed) owned by the user. */
 export function ensureOwnDir(path: string): Stats {
   try {
@@ -523,7 +535,15 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
   const bin = which('container', env.PATH);
   if (!bin) warnings.push(`container is not on PATH; could not remove container ${name}`);
   else {
-    for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
+    const gone = await deleteContainer(bin, name, env);
+    if (gone === null) {
+      try {
+        rmSync(unsafeMarkerPath(root, issue, env), { force: true });
+      } catch (e) {
+        warnings.push(`could not remove ${unsafeMarkerPath(root, issue, env)}: ${(e as Error).message}`);
+      }
+    }
+    for (const w of [gone, await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
   }
   const file = envFilePath(root, issue, undefined, env);
   for (const f of [file, join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
@@ -582,12 +602,29 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   const envFile = envFilePath(o.root, o.issue, undefined, env);
   const name = containerName(o.root, o.issue);
   const volume = volumeName(o.root, o.issue);
-  const fail = async (reason: string, foreign = false): Promise<never> => {
-    await removeJobSandbox(o.root, o.issue, env, foreign);
-    throw foreign ? new ForeignNetwork(reason) : new SandboxRefusal(reason);
+  const marker = unsafeMarkerPath(o.root, o.issue, env);
+  const fail = async (reason: string, foreign = false, mountRace = false): Promise<never> => {
+    const warnings = await removeJobSandbox(o.root, o.issue, env, foreign);
+    if (mountRace && warnings.some((w) => w.includes(`could not remove container ${name}`))) {
+      try {
+        mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
+        rmSync(marker, { force: true });
+        writeFileSync(marker, reason, { flag: 'wx', mode: 0o600 });
+        warnings.push(`${name} will not be reused until it is deleted`);
+      } catch (e) {
+        warnings.push(`could not mark ${name} as unsafe (${marker}): ${(e as Error).message}`);
+      }
+    }
+    const message = [reason, ...warnings].join('; ');
+    throw foreign ? new ForeignNetwork(message) : new SandboxRefusal(message);
   };
 
   await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
+  if (markerExists(marker)) {
+    const w = await deleteContainer(bin, name, env);
+    if (w) throw new SandboxRefusal(`container ${name} may hold a swapped mount and could not be removed: ${w}; remove it with container delete --force ${name}`);
+    rmSync(marker, { force: true });
+  }
   mkdirSync(dirname(verifyDir(o.root, o.issue)), { recursive: true });
   const state = await containerState(bin, name, env);
   let net: JobNetwork;
@@ -618,6 +655,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     } catch {
       // not a git worktree (fixture)
     }
+    let ran = false;
     try {
       const checked: [string, Stats][] = [];
       const own = (path: string) => checked.push([path, ensureOwnDir(path)]);
@@ -626,10 +664,11 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
       own(verifyDir(o.root, o.issue));
       const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue), verifyDir: verifyDir(o.root, o.issue) });
       await run(bin, argv, { env });
+      ran = true;
       // Another container may have swapped a mount source between the check and the mount.
       for (const [path, before] of checked) assertUnchanged(path, before);
     } catch (e) {
-      return fail(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
+      return fail(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`, false, ran && e instanceof SandboxRefusal);
     }
   }
   let hostOpen: boolean;
@@ -672,7 +711,7 @@ export async function proxyAlive(envFile: string): Promise<boolean> {
  */
 export async function readyJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const bin = containerBin(env);
-  if ((await containerState(bin, containerName(o.root, o.issue), env)) === 'running' && (await proxyAlive(envFilePath(o.root, o.issue, undefined, env)))) return;
+  if (!markerExists(unsafeMarkerPath(o.root, o.issue, env)) && (await containerState(bin, containerName(o.root, o.issue), env)) === 'running' && (await proxyAlive(envFilePath(o.root, o.issue, undefined, env)))) return;
   await startJobContainer(o, env);
 }
 
