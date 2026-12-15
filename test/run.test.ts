@@ -38,9 +38,10 @@ case "$name" in
     scoped() { [ ! -s "$FIXTURE/$1" ] || echo "$result" | grep -q "#$(cat "$FIXTURE/$1")/"; }
     if [ -e "$FIXTURE/swap-prompt" ] && scoped swap-prompt; then
       rm -f "$prompt"; ln -s "$FIXTURE/victim" "$prompt"
-      # Waits (up to 10 s) until werk journaled the other build's valid report, so loop passes run while the swapped prompt is in place.
+      # Waits (up to 10 s) until werk journaled the other build's gate. The pass that follows that build's report calls engine.next (which would rewrite this prompt if it were not running) and starts the gate, so the gate entry comes after that call.
       i=0
-      until grep -q '"issue":8,"kind":"report","stage":"build","valid":true' "$FIXTURE/../.werk/state/journal.jsonl" 2>/dev/null || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
+      until grep -q '"issue":8,"kind":"gate"' "$FIXTURE/../.werk/state/journal.jsonl" 2>/dev/null || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
+      if [ -L "$prompt" ]; then echo yes; else echo no; fi > "$FIXTURE/prompt-still-link.7"
     fi
     if { [ -e "$FIXTURE/always-invalid" ] && scoped always-invalid; } || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
       echo '{"verdict":"done"}' > "$result"
@@ -418,7 +419,8 @@ describe('werk run', () => {
     assert.match(r.err, /#8 build: reported, now /);
     assert.equal(stage(7), 'build');
     assert.notEqual(stage(8), 'build');
-    // #8 was reported while #7 still ran with its prompt swapped. (The link itself is gone by now: once #7 is given up it is no longer running, so the next pass renders its prompt again.)
+    // #8 was reported while #7 still ran with its prompt swapped. The link is gone by now, so the stub checked it while #7 still ran.
+    assert.equal(readFileSync(join(fixture, 'prompt-still-link.7'), 'utf8'), 'yes\n', "werk run left the running #7 build's prompt a symlink");
     const reports = journal().filter((e) => e.kind === 'report' && e.stage === 'build');
     assert.deepEqual(reports.map((e) => (e.kind === 'report' ? [e.issue, e.valid] : null)), [[8, true], [7, false]]);
     // The summary still printed.
