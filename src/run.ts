@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
+import { gitEnv } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
@@ -87,7 +88,7 @@ function palControl(): PalControl {
     call(args) {
       if (ctl.stopped) return Promise.resolve({ ok: false, result: null, error: 'stopped' });
       return new Promise((resolve) => {
-        const child = execFile('pal', args, { env: process.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const child = execFile('pal', args, { env: gitEnv(), maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
           children.delete(child);
           // A failed call still answers with the envelope on stdout (a timed-out wait carries the status).
           try {
