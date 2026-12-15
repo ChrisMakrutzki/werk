@@ -3,9 +3,14 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Ctx, UsageError } from './engine.js';
+import { clean } from './stream.js';
 import { logKey, runningAgents } from './views/model.js';
 
 const POLL_MS = 500;
+/** At most this much is read at a time, and an unfinished line is held up to it: a log a container planted may be any size. */
+const CHUNK = 1024 * 1024;
+
+const safe = (text: string): string => text.split('\n').map(clean).join('\n');
 
 /** The key a `--stage` names: `intake`, `spec`, `build` or `review.<reviewer>`, where the reviewer is configured. */
 export function parseStageKey(ctx: Ctx, raw: string): { stage: 'intake' | 'spec' | 'build' | 'review'; reviewer?: string } {
@@ -30,7 +35,7 @@ function readFrom(path: string, from: number): { text: Buffer; size: number } | 
     if (!st.isFile()) throw new UsageError(`${path} is not a regular file`);
     const size = st.size;
     if (size < from) from = 0;
-    const buf = Buffer.alloc(size - from);
+    const buf = Buffer.alloc(Math.min(size - from, CHUNK));
     let got = 0;
     while (got < buf.length) {
       const n = readSync(fd, buf, got, buf.length - got, from + got);
@@ -59,20 +64,23 @@ export async function logs(ctx: Ctx, issue: number, opts: { stage?: string; foll
   let offset = 0;
   let partial = '';
   const print = (): boolean => {
-    const r = readFrom(path, offset);
-    if (!r) return false;
-    offset = r.size;
-    const text = partial + r.text.toString('utf8');
-    const cut = text.lastIndexOf('\n') + 1;
-    partial = text.slice(cut);
-    if (cut) process.stdout.write(text.slice(0, cut));
-    return true;
+    for (let first = true; ; first = false) {
+      const r = readFrom(path, offset);
+      if (!r) return !first;
+      const grew = r.size > offset;
+      offset = r.size;
+      const text = partial + r.text.toString('utf8');
+      const cut = text.lastIndexOf('\n') + 1;
+      partial = text.slice(cut, cut + CHUNK);
+      if (cut) process.stdout.write(safe(text.slice(0, cut)));
+      if (!grew || r.text.length < CHUNK) return true;
+    }
   };
 
   const first = print();
   if (!first && !running()) throw new UsageError(`no live log at ${path}; werk run writes one for model profiles`);
   if (!opts.follow) {
-    if (partial) process.stdout.write(`${partial}\n`);
+    if (partial) process.stdout.write(`${safe(partial)}\n`);
     return 0;
   }
   let interrupted = false;
@@ -96,7 +104,7 @@ export async function logs(ctx: Ctx, issue: number, opts: { stage?: string; foll
       print();
       if (!was) break;
     }
-    if (partial) process.stdout.write(`${partial}\n`);
+    if (partial) process.stdout.write(`${safe(partial)}\n`);
     return 0;
   } finally {
     signals.off('SIGINT', onInt);

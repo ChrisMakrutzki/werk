@@ -39,7 +39,10 @@ export function parseEvent(line: string): Obj | null {
 }
 
 /** The `session_id` an event carries. */
-export const eventSession = (e: Obj): string | undefined => str(e.session_id) || undefined;
+export const eventSession = (e: Obj): string | undefined => {
+  const id = str(e.session_id);
+  return id !== undefined && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? id : undefined;
+};
 
 function blocks(e: Obj): Obj[] {
   const content = isObj(e.message) ? e.message.content : undefined;
@@ -163,7 +166,7 @@ export function lastTool(text: string): string | undefined {
   const lines = text.split('\n');
   for (let i = lines.length - 1; i >= 0; i--) {
     const m = /^\d\d:\d\d:\d\d {2}tool {2}(.*)$/.exec(lines[i]!);
-    if (m) return m[1];
+    if (m) return clean(m[1]!);
   }
   return undefined;
 }

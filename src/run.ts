@@ -248,7 +248,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The sandbox an action's own process runs in: an agent's profile; for a gate or check (it is werk itself, on the host) the one its commands use, which it only needs ready. */
   const sandboxOf = (a: Action): string | undefined => (a.kind === 'agent' ? a.agent!.sandbox : a.worktree ? buildSandbox(ctx.config) : undefined);
 
-  /** Where the live log of an action goes: the host-only job dir, never the exchange dir a container can write. */
+  /** Where the live log of an action goes: the job dir, not the exchange dir. A one-shot container mounts the job dir, so readers (`werk logs`, the dashboard) strip control characters and read in bounded chunks. */
   const liveLog = (a: Action) => join(ctx.store.jobDir(a.issue), `${logKey(a.stage, a.reviewer)}.log`);
 
   /** Appends a line to an action's readable log; a failure is ignored, the log is a courtesy. */
@@ -303,7 +303,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     const m = r.model!;
     clearTimeout(m.stall);
     const minutes = ctx.config.run.stall_minutes;
-    m.stall = setTimeout(() => stopAgent(r, 'stall', `${label(r.action)} stalled: no event from the agent for ${minutes} minutes; werk stopped it`), minutes * 60_000);
+    // Node's timers wrap above 2^31-1 ms; a huge stall_minutes then means "never", not "at once".
+    m.stall = setTimeout(() => stopAgent(r, 'stall', `${label(r.action)} stalled: no event from the agent for ${minutes} minutes; werk stopped it`), Math.min(minutes * 60_000, 2_147_483_647));
   }
 
   /**

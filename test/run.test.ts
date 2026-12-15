@@ -1575,6 +1575,12 @@ describe('werk run, model agents with a stream', () => {
     const none = werk('logs', '7', '--stage', 'intake');
     assert.equal(none.code, 2);
     assert.match(none.err, new RegExp(`no live log at ${join(root, '.werk', 'state', '7', 'intake.log').replaceAll('.', '\\.')}; werk run writes one for model profiles`));
+    // A log a container planted is printed without terminal escapes.
+    writeFileSync(join(root, '.werk', 'state', '7', 'intake.log'), '10:00:00  tool  Bash \u001b[31mred\u001b]0;x\u0007\n10:00:01  say  tail \u001b[0m');
+    const planted = werk('logs', '7', '--stage', 'intake');
+    assert.equal(planted.code, 0, planted.err);
+    assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(planted.out));
+    assert.match(planted.out, /tool {2}Bash \[31mred\]0;x\n10:00:01 {2}say {2}tail \[0m\n$/);
     const json = werk('--json', 'logs', '7');
     assert.equal(json.code, 2);
     assert.match(json.out + json.err, /logs does not support --json/);

@@ -109,3 +109,14 @@ describe('stream: line splitter', () => {
     assert.equal(s.end(), 'ok');
   });
 });
+
+describe('stream: untrusted input', () => {
+  it('takes only a session id shaped like one', () => {
+    for (const ok of ['abc-123_X', '0b9c3f0e-6f9d-4a8e-9a43-1d1f2f6c9b11']) assert.equal(eventSession({ session_id: ok }), ok);
+    for (const bad of ['../../x', 'a/b', 'a b', 'x'.repeat(129), "a'b", 'a\u001b']) assert.equal(eventSession({ session_id: bad }), undefined, bad);
+  });
+
+  it('lastTool strips control characters a planted log carries', () => {
+    assert.equal(lastTool('10:00:00  tool  Bash \u001b[31mred\u001b]0;title\u0007\n'), 'Bash [31mred]0;title');
+  });
+});
