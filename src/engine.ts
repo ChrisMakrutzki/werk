@@ -3,7 +3,7 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
-import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
@@ -815,8 +815,15 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session
   if (!started) return undefined;
   const cwd = job.worktree ?? ctx.root;
   const sess = session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
-  const sandboxed = started.kind === 'started' && started.profile !== undefined && ctx.config.agents[started.profile]?.sandbox !== undefined;
-  const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined, ...(sandboxed ? { configDir: claudeConfigDir(ctx.root, job.issue) } : {}) });
+  const profile = started.kind === 'started' && started.profile !== undefined ? ctx.config.agents[started.profile] : undefined;
+  const claudeDir = started.kind === 'started' && stage === 'build' ? started.claude_dir : undefined;
+  let configDir: string | undefined;
+  if (claudeDir !== undefined) configDir = claudeDir;
+  else if (stage === 'build' && (ctx.journal.read().some((e) => e.issue === job.issue && e.kind === 'pal-sandbox') || (ctx.runner === 'pal' && profile?.model !== undefined && !!profile.sandbox))) {
+    // pal sandboxed the build but reported no Claude config dir: the usage is unknown, never a guessed dir.
+    return undefined;
+  } else if (profile?.sandbox !== undefined) configDir = claudeConfigDir(ctx.root, job.issue);
+  const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined, ...(configDir !== undefined ? { configDir } : {}) });
   return transcriptUsage(paths, Date.parse(started.at), Date.now()) ?? undefined;
 }
 
@@ -1402,9 +1409,13 @@ export function findingLines(findings: { reviewer: string; severity: string; fil
 }
 
 /** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
-export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
+export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string; claudeDir?: string }): { issue: number; stage: Stage; reviewer?: string } {
   const job = jobOrFail(ctx, n);
   if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+  if (opts.claudeDir !== undefined) {
+    if (job.stage !== 'build') throw new UsageError(`--claude-dir only applies to the build stage; issue #${n} is in "${job.stage}"`);
+    if (opts.claudeDir === '' || !isAbsolute(opts.claudeDir)) throw new UsageError('--claude-dir needs an absolute path');
+  }
   let profile: string;
   if (job.stage === 'review') {
     const r = ctx.config.reviewers.find((x) => x.name === opts.reviewer);
@@ -1423,6 +1434,7 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
     stage: job.stage,
     ...(opts.reviewer ? { reviewer: opts.reviewer } : {}),
     ...(opts.session ? { session: opts.session } : {}),
+    ...(opts.claudeDir ? { claude_dir: opts.claudeDir } : {}),
     profile,
     ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }),
   });
