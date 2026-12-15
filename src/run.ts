@@ -3,7 +3,7 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
@@ -12,6 +12,7 @@ import { gitEnv } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
+import { containerBin, containerName, deleteContainer, envFilePath, execArgs, prepareOneShot, removeJobSandbox, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -26,6 +27,7 @@ export interface RunOptions {
 }
 
 interface Child {
+  /** Set once the process exists; a sandboxed action's only after its container is ready. */
   pid: number | undefined;
   /** Resolves with the exit code (null when killed by a signal) once the child has exited. */
   done: Promise<number | null>;
@@ -38,6 +40,8 @@ interface Running {
   log: string;
   /** Sent SIGTERM by an interrupt: its result is not reported. */
   killed: boolean;
+  /** A sandboxed action that did not start: already given up and printed, nothing to report. */
+  refused?: boolean;
   /** A build in a pal space: the pal calls it waits on, instead of a child process. */
   pal?: PalControl;
 }
@@ -124,12 +128,17 @@ const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` 
 const mtime = (file: string): number | null => (existsSync(file) ? statSync(file).mtimeMs : null);
 const say = (text: string): void => console.error(text);
 
-/** Runs a shell command in its own process group, output appended to a log file. */
-export function spawnLogged(command: string, cwd: string, logFile: string): Child {
+/** How long an interrupt waits for the containers to be removed before returning anyway. */
+const CLEANUP_MS = 8000;
+
+/** Runs a shell command, or the program `argv` names, in its own process group, output appended to a log file. */
+export function spawnLogged(command: string, cwd: string, logFile: string, argv?: string[]): Child {
   const fd = openSync(logFile, 'a');
   let pid: number | undefined;
   const done = new Promise<number | null>((resolve) => {
-    const child = spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
+    const child = argv
+      ? spawn(argv[0]!, argv.slice(1), { cwd, env: process.env, stdio: ['ignore', fd, fd], detached: true })
+      : spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
     pid = child.pid;
     child.on('error', (e) => {
       appendFileSync(logFile, `\n[werk] could not start: ${e.message}\n`);
@@ -169,6 +178,13 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const rejected = new Map<string, string>();
   /** Pal builds sent the no-result-file nudge this run: at most once each. */
   const nudged = new Set<string>();
+  /** The in-flight or finished start of each job container, so concurrent launches share one. */
+  const starts = new Map<string, Promise<void>>();
+  /** The starts still running. */
+  const starting = new Set<Promise<void>>();
+  /** The containers this run started or reused, until they are removed: name → issue, whether it is a job container, its env file. */
+  const used = new Map<string, { issue: number; job: boolean; envFile: string }>();
+  let cleanup: Promise<void> | null = null;
 
   let failed = false;
   let fatal: number | null = null;
@@ -184,6 +200,35 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   const stopped = () => stopSignal !== null || fatal !== null || hard;
 
+  /** Removes every container this run used, with the job containers' volumes and env files; failures only warn. */
+  async function removeUsed(): Promise<void> {
+    const all = async (): Promise<void> => {
+      await Promise.all(
+        [...used].map(async ([name, u]) => {
+          const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue) : await removeOneShot(name, u.envFile);
+          for (const w of warnings) say(`werk: warning: #${u.issue}: ${w}`);
+        }),
+      );
+    };
+    await all();
+    // A start that was still running may have made its container after the first pass.
+    const pending = [...starting];
+    if (pending.length) {
+      await Promise.allSettled(pending);
+      await all();
+    }
+  }
+
+  async function removeOneShot(name: string, envFile: string): Promise<string[]> {
+    rmSync(envFile, { force: true });
+    try {
+      const w = await deleteContainer(containerBin(), name);
+      return w ? [w] : [];
+    } catch (e) {
+      return [`${(e as Error).message}; could not remove container ${name}`];
+    }
+  }
+
   const onSignal = (sig: NodeJS.Signals) => {
     if (stopSignal === null) {
       stopSignal = sig;
@@ -196,6 +241,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
           else killGroup(r.child, 'SIGTERM');
         }
       }
+      cleanup = removeUsed();
       wake();
     } else {
       hard = true;
@@ -220,18 +266,83 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   const logFile = (a: Action) => join(ctx.store.jobDir(a.issue), `${a.reviewer ? `review.${a.reviewer}` : a.stage}.run.log`);
 
+  /** Journals the start of an agent action; a failure is printed and ignored. */
+  function journalStarted(a: Action): void {
+    if (a.kind !== 'agent') return;
+    try {
+      engine.started(ctx, a.issue, { reviewer: a.reviewer });
+    } catch (e) {
+      say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
+    }
+  }
+
   /** Journals the start and spawns the profile's command (its resume form when there is one). */
   function launch(a: Action): Running {
     const command = a.kind === 'exec' ? a.command! : (a.agent!.resume ?? a.agent!.command!);
-    if (a.kind === 'agent') {
-      try {
-        engine.started(ctx, a.issue, { reviewer: a.reviewer });
-      } catch (e) {
-        say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
-      }
-    }
     const log = logFile(a);
+    const sandbox = a.kind === 'agent' ? a.agent!.sandbox : undefined;
+    if (sandbox !== undefined) return launchSandboxed(a, command, sandbox, log);
+    journalStarted(a);
     return { key: key(a), action: a, child: spawnLogged(command, a.cwd, log), log, killed: false };
+  }
+
+  /** The job container of a build or review action, started once however many actions of the job ask. */
+  function ensureJobContainer(a: Action, sandbox: string, log: string): Promise<void> {
+    const name = containerName(ctx.root, a.issue);
+    used.set(name, { issue: a.issue, job: true, envFile: envFilePath(ctx.root, a.issue) });
+    let start = starts.get(name);
+    if (!start) {
+      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log });
+      starts.set(name, start);
+      const settled = start.then(
+        () => void starting.delete(settled),
+        () => void starting.delete(settled),
+      );
+      starting.add(settled);
+    }
+    return start;
+  }
+
+  /** A sandboxed command: in the job's container when the action has a worktree, else in a one-shot container. Not started, and not journaled, when the sandbox refuses. */
+  function launchSandboxed(a: Action, command: string, sandbox: string, log: string): Running {
+    const child: Child = { pid: undefined, done: Promise.resolve(null) };
+    const r: Running = { key: key(a), action: a, child, log, killed: false };
+    const spawnIt = async (): Promise<number | null> => {
+      let argv: string[];
+      let oneShot: { name: string; envFile: string } | undefined;
+      if (a.worktree) {
+        await ensureJobContainer(a, sandbox, log);
+        argv = [containerBin(), ...execArgs(containerName(ctx.root, a.issue), envFilePath(ctx.root, a.issue), a.worktree, command)];
+      } else {
+        const p = await prepareOneShot({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, stage: a.stage, command });
+        oneShot = p;
+        argv = [p.bin, ...p.argv];
+        used.set(p.name, { issue: a.issue, job: false, envFile: p.envFile });
+      }
+      try {
+        if (r.killed) return null;
+        journalStarted(a);
+        sayStarted(a);
+        const spawned = spawnLogged(command, a.cwd, log, argv);
+        child.pid = spawned.pid;
+        if (r.killed) killGroup(child, 'SIGTERM');
+        return await spawned.done;
+      } finally {
+        if (oneShot) {
+          used.delete(oneShot.name);
+          rmSync(oneShot.envFile, { force: true });
+        }
+      }
+    };
+    child.done = spawnIt().catch((e: unknown) => {
+      if (r.killed) return null;
+      say(`#${a.issue} ${label(a)}: sandbox ${sandbox}: ${(e as Error).message}`);
+      givenUp.add(r.key);
+      failed = true;
+      r.refused = true;
+      return null;
+    });
+    return r;
   }
 
   function start(a: Action): void {
@@ -241,6 +352,11 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     }
     const r = launch(a);
     running.set(r.key, r);
+    // A sandboxed action says so once its container is ready.
+    if (a.kind === 'exec' || a.agent!.sandbox === undefined) sayStarted(a);
+  }
+
+  function sayStarted(a: Action): void {
     const how = a.kind === 'agent' ? (a.agent!.model !== undefined ? `model ${a.agent!.model}` : `command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]}`) : '';
     say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (${how})`);
   }
@@ -461,6 +577,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   async function handle(r: Running, code: number | null): Promise<void> {
     running.delete(r.key);
+    if (r.refused) return;
     const a = r.action;
     if (a.kind === 'exec') {
       if (code === 0 || code === 1) say(`#${a.issue} ${a.stage}: done`);
@@ -584,6 +701,11 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   await Promise.race([loop(), hardStopped]);
+  if (cleanup) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([cleanup, hardStopped, new Promise<void>((r) => (timer = setTimeout(r, CLEANUP_MS)))]);
+    clearTimeout(timer);
+  }
   signals.off('SIGINT', onSignal);
   signals.off('SIGTERM', onSignal);
 
