@@ -761,19 +761,23 @@ export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promi
   return refusing(ctx, () => n, async () => {
     const job = jobOrFail(ctx, n);
     if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+    let profileName: string;
     if (job.stage === 'review') {
       const pending = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name));
       const r = ctx.config.reviewers.find((x) => x.name === reviewer);
       if (r?.check !== undefined) throw new UsageError(checkReviewerMessage(r.name));
       if (!reviewer || !r || !pending.includes(reviewer)) throw new UsageError(`in the review stage, agent needs --reviewer with one of: ${pending.join(', ')}`);
+      profileName = reviewerProfile(r, job.intake);
     } else if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+    else profileName = ctx.config.stages[job.stage as 'intake' | 'spec' | 'build'].agent;
+    // Before agentActions, which writes the prompt file: a usage error must leave the prompt of a running agent alone.
+    const p = profileFor(ctx.config, profileName);
+    if (p.sandbox === undefined) throw new UsageError(`profile "${profileName}" has no sandbox; a driver runs it itself`);
+    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(profileName, p.model));
     const entries = ctx.journal.read();
     const state: Running = { entries, journal: new Set(runningActions(entries).keys()) };
     const a = (await agentActions(ctx, job, withLive(ctx, job, state), reviewer))[0];
     if (!a) throw new UsageError(`issue #${n} has no ${job.stage} action to run`);
-    const p = a.agent!;
-    if (p.sandbox === undefined) throw new UsageError(`profile "${p.profile}" has no sandbox; a driver runs it itself`);
-    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(p.profile, p.model));
     return a;
   });
 }
