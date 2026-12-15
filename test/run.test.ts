@@ -792,7 +792,7 @@ describe('werk run, sandboxed profiles', () => {
       const sid = claudeCalls('build')[0]!.sid;
       assert.deepEqual(journal().filter((e) => e.kind === 'started' && e.stage === 'build').map((e) => (e as { session?: string }).session), [sid]);
       assert.ok(!existsSync(state(7, 'build.log')), 'the live log is not in the job dir');
-    assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*tool {2}Bash echo hi\n[\s\S]*done {2}success in 1\.5s, 3 turns, 120 tokens\n$/);
+      assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*tool {2}Bash echo hi\n[\s\S]*done {2}success in 1\.5s, 3 turns, 120 tokens\n$/);
       const report = journal().find((e) => e.kind === 'report' && e.stage === 'build' && e.valid)!;
       assert.ok(report.kind === 'report' && report.usage?.source === 'stream' && report.usage.tokens === 120);
     });
