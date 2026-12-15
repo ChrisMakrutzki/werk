@@ -104,35 +104,51 @@ if (cmd === 'wait') {
 } else if (cmd !== 'send' && cmd !== 'read') out({ ok: false, error: 'unknown ' + cmd }, 1);
 `;
 
-/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers and volumes under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` and `run --rm`. */
+/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers, volumes and networks under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` (with the proxy variable of its env file). Its networks inspect as gateway 127.0.0.1 in 127.0.0.0/8; the probe (`exec <name> node -e`) answers from $FAKE_PROBE: blocked (default), open, garbage or host-open; FAKE_NET=fail makes `network create` fail. */
 const FAKE_CONTAINER = `const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
 const F = process.env.FIXTURE;
 const D = path.join(F, 'container');
-fs.mkdirSync(path.join(D, 'containers'), { recursive: true });
-fs.mkdirSync(path.join(D, 'volumes'), { recursive: true });
+for (const d of ['containers', 'volumes', 'networks']) fs.mkdirSync(path.join(D, d), { recursive: true });
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.CONTAINER_LOG, JSON.stringify(args) + '\\n');
 const e = args.indexOf('--env-file');
+let envFile;
 if (e >= 0) {
   const f = args[e + 1];
-  fs.appendFileSync(process.env.CONTAINER_LOG + '.envs', JSON.stringify({ cmd: args[0], file: f, mode: (fs.statSync(f).mode & 0o777).toString(8), content: fs.readFileSync(f, 'utf8') }) + '\\n');
+  envFile = fs.readFileSync(f, 'utf8');
+  fs.appendFileSync(process.env.CONTAINER_LOG + '.envs', JSON.stringify({ cmd: args[0], file: f, mode: (fs.statSync(f).mode & 0o777).toString(8), content: envFile }) + '\\n');
 }
 const fail = (m) => { console.error(m); process.exit(1); };
 const flag = (n) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
 const box = (n) => path.join(D, 'containers', n);
+const net = (n) => path.join(D, 'networks', n);
 const shell = () => {
-  const r = cp.spawnSync('sh', ['-c', args[args.length - 1]], { cwd: flag('-w'), stdio: 'inherit' });
+  const env = { ...process.env };
+  const m = envFile && /^HTTPS_PROXY=(.*)$/m.exec(envFile);
+  if (m) env.HTTPS_PROXY = m[1];
+  const r = cp.spawnSync('sh', ['-c', args[args.length - 1]], { cwd: flag('-w'), stdio: 'inherit', env });
   process.exit(r.status === null ? 143 : r.status);
 };
 const [cmd, sub] = args;
-if (cmd === 'run' && args.includes('-d')) {
-  if (fs.existsSync(box(flag('--name')))) fail('exists');
-  fs.writeFileSync(box(flag('--name')), JSON.stringify({ status: 'running' }));
-} else if (cmd === 'run') shell();
-else if (cmd === 'exec') {
-  if (!fs.existsSync(box(args[args.indexOf('-w') + 2]))) fail('container not found');
+if (cmd === 'run') {
+  if (!args.includes('-d')) fail('foreground run is not used any more');
+  const n = flag('--name');
+  if (fs.existsSync(box(n))) fail('exists');
+  const nw = flag('--network');
+  if (nw && !fs.existsSync(net(nw))) fail('network not found: ' + nw);
+  if (!args.includes('--no-dns')) fail('--no-dns missing');
+  fs.writeFileSync(box(n), JSON.stringify({ status: 'running' }));
+} else if (cmd === 'exec') {
+  const name = args[e >= 0 ? 1 : 1] === '--env-file' ? args[args.indexOf('-w') + 2] : args[1];
+  if (!fs.existsSync(box(name))) fail('container not found');
+  if (args[2] === 'node' && args[3] === '-e') {
+    const mode = process.env.FAKE_PROBE || 'blocked';
+    if (mode === 'garbage') console.log('not json at all');
+    else console.log(JSON.stringify({ internet: mode === 'open' ? 'open' : 'blocked', host: mode === 'host-open' ? 'open' : 'blocked' }));
+    process.exit(0);
+  }
   shell();
 } else if (cmd === 'inspect') {
   if (!fs.existsSync(box(sub))) fail('container not found: ' + sub);
@@ -143,6 +159,20 @@ else if (cmd === 'volume') {
   if (sub === 'create') fs.writeFileSync(v, '');
   else if (sub === 'delete') fs.rmSync(v, { force: true });
   else if (sub === 'inspect' && !fs.existsSync(v)) fail('volume not found');
+} else if (cmd === 'network') {
+  const n = args[args.length - 1];
+  if (sub === 'create') {
+    if (process.env.FAKE_NET === 'fail') fail('boom: cannot create network');
+    if (!args.includes('--internal')) fail('--internal missing');
+    if (fs.existsSync(net(n))) fail('network exists');
+    fs.writeFileSync(net(n), '');
+  } else if (sub === 'inspect') {
+    if (!fs.existsSync(net(n))) fail('network not found: ' + n);
+    console.log(JSON.stringify([{ id: n, status: { ipv4Gateway: '127.0.0.1', ipv4Subnet: '127.0.0.0/8' } }]));
+  } else if (sub === 'delete') {
+    if (!fs.existsSync(net(n))) fail('network not found: ' + n);
+    fs.rmSync(net(n));
+  } else if (sub === 'list') console.log(JSON.stringify(fs.readdirSync(path.join(D, 'networks')).map((id) => ({ id }))));
 } else if (cmd === 'list') console.log(JSON.stringify(fs.readdirSync(path.join(D, 'containers')).map((id) => ({ status: 'running', configuration: { id } }))));
 `;
 
@@ -715,9 +745,27 @@ describe('werk run, sandboxed profiles', () => {
     existsSync(join(root, 'container.log.envs')) ? readFileSync(join(root, 'container.log.envs'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   const name = (n: number, suffix = '') => `werk-${repoSlug(root)}-${n}${suffix}`;
   const verb = (v: string, ...rest: string[]) => calls().filter((c) => c[0] === v && rest.every((r, i) => c[1 + i] === r));
-  const runD = () => calls().filter((c) => c[0] === 'run' && c.includes('-d'));
+  const runD = () => calls().filter((c) => c[0] === 'run' && !c.includes('--rm'));
   const runRm = () => calls().filter((c) => c[0] === 'run' && c.includes('--rm'));
-  const execs = () => calls().filter((c) => c[0] === 'exec');
+  const isProbe = (c: string[]) => c[0] === 'exec' && c[2] === 'node' && c[3] === '-e';
+  const probes = (container?: string) => calls().filter((c) => isProbe(c) && (container === undefined || c[1] === container));
+  const execs = () => calls().filter((c) => c[0] === 'exec' && !isProbe(c));
+  const networks = () => readdirSync(join(fixture, 'container', 'networks'));
+  const deleted = () => verb('delete', '--force').map((c) => c[2]);
+  const refusedWith = (probe: string, reason: RegExp) => {
+    extraEnv.FAKE_PROBE = probe;
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, reason);
+    assert.ok(r.err.includes('#7 intake: sandbox box: '), r.err);
+    assert.equal(stubCalls('intake'), 0);
+    assert.ok(!journal().some((e) => e.kind === 'started'));
+    assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+    assert.ok(!existsSync(state(7, 'container.intake.env')));
+    assert.deepEqual(networks(), []);
+    assert.equal(execs().length, 0, 'nothing ran after the probe');
+  };
   const state = (n: number, f: string) => join(root, '.werk', 'state', String(n), f);
   const bind = (p: string, ro = false) => `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`;
   const sleepUntil = async (ok: () => boolean) => {
@@ -731,7 +779,7 @@ describe('werk run, sandboxed profiles', () => {
     extraEnv = { CLAUDE_CODE_OAUTH_TOKEN: TOKEN, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GH_TOKEN: 'ghp_nope', GITHUB_TOKEN: 'ghs_nope', SSH_AUTH_SOCK: '/tmp/agent.sock' };
   });
 
-  it('walks an issue to ready-to-merge: one-shots for intake and spec, one job container for build and review', () => {
+  it('walks an issue to ready-to-merge: detached one-shots for intake and spec, one job container for build and review, one network', () => {
     addIssue(7);
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
@@ -741,35 +789,79 @@ describe('werk run, sandboxed profiles', () => {
     const shots = runRm();
     assert.deepEqual(shots.map((c) => c[c.indexOf('--name') + 1]), [name(7, '-intake'), name(7, '-spec')]);
     for (const c of shots) {
-      assert.ok(c.includes(`--env-file`));
+      assert.ok(!c.includes('--env-file'), 'a one-shot only sleeps; its exec brings the env file');
+      assert.ok(c.includes('-d'));
+      assert.deepEqual([c[c.indexOf('--network') + 1], c[c.indexOf('--network') + 2]], [name(7), '--no-dns']);
       assert.equal(c[c.indexOf('-w') + 1], root);
       const mounts = c.filter((_, i) => c[i - 1] === '--mount');
       assert.deepEqual(mounts, [bind(root, true), bind(join(root, '.werk', 'state', '7'))]);
-      assert.deepEqual(c.slice(-3, -1), ['sh', '-c']);
-      assert.match(c.at(-1)!, /^stub-agent /);
+      assert.deepEqual(c.slice(-3), [`werk-${repoSlug(root)}`, 'sleep', 'infinity']);
     }
+    for (const stg of ['intake', 'spec']) {
+      const ex = execs().filter((c) => c[c.indexOf('-w') + 2] === name(7, `-${stg}`));
+      assert.deepEqual(ex.map((c) => c.slice(0, 8)), [['exec', '--env-file', state(7, `container.${stg}.env`), '-w', root, name(7, `-${stg}`), 'sh', '-c']]);
+      assert.match(ex[0]!.at(-1)!, /^stub-agent /);
+    }
+    assert.deepEqual(deleted().filter((n) => n !== name(7)), [name(7, '-intake'), name(7, '-spec')], 'each one-shot is deleted when its exec ends');
 
     const [up, ...more] = runD();
-    assert.equal(more.length, 0, 'one run -d');
+    assert.equal(more.length, 0, 'one run -d for the job container');
     assert.equal(up![up!.indexOf('--name') + 1], name(7));
+    assert.ok(!up!.includes('--env-file'));
+    assert.deepEqual([up![up!.indexOf('--network') + 1], up![up!.indexOf('--network') + 2]], [name(7), '--no-dns']);
     assert.deepEqual(up!.slice(-3), [`werk-${repoSlug(root)}`, 'sleep', 'infinity']);
     assert.deepEqual(up!.filter((_, i) => up![i - 1] === '--mount'), [bind(wt), bind(join(root, '.werk', 'state', '7', 'claude'))], 'a fixture worktree has no git mounts');
     assert.deepEqual(up!.filter((_, i) => up![i - 1] === '-v'), [`${name(7)}-node_modules:${join(wt, 'node_modules')}`]);
     assert.deepEqual(verb('volume', 'create'), [['volume', 'create', `${name(7)}-node_modules`]]);
+
+    assert.deepEqual(verb('network', 'create'), [['network', 'create', '--internal', name(7)]], 'one network per job, shared by every container');
+    assert.deepEqual(networks(), [name(7)]);
+    for (const c of [...shots, up!]) assert.equal(c[c.indexOf('--network') + 1], name(7));
 
     const envFile = state(7, 'container.env');
     const ex = execs();
     const setupCalls = ex.filter((c) => c.at(-1)!.startsWith('echo setup'));
     assert.deepEqual(setupCalls, [['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c', 'echo setup >> "$FIXTURE/setup.log"']]);
     assert.equal(readFileSync(join(fixture, 'setup.log'), 'utf8'), 'setup\n');
-    const agents = ex.filter((c) => c.at(-1)!.startsWith('stub-agent '));
+    const agents = ex.filter((c) => c.at(-1)!.startsWith('stub-agent ') && c[5] === name(7));
     assert.equal(agents.length, 2, 'build and review');
     for (const c of agents) assert.deepEqual(c.slice(0, 8), ['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c']);
     assert.ok(agents[0]!.at(-1)!.startsWith(`stub-agent '${wt}/.werk-job/build.result.json' `), agents[0]!.at(-1));
     assert.match(agents[1]!.at(-1)!, /review\.code\.result\.json' /);
     assert.ok(journal().some((e) => e.kind === 'started' && e.stage === 'build'));
-    assert.equal(execs().length, 3);
-    assert.equal(verb('delete').length, 0, 'the job container outlives the run');
+    assert.equal(ex.length, 5, 'intake, spec, setup, build, review');
+
+    // The probe runs once per container, with no env file, before anything else runs in it.
+    assert.deepEqual(probes().map((c) => c[1]), [name(7, '-intake'), name(7, '-spec'), name(7)]);
+    for (const c of probes()) assert.ok(!c.includes('--env-file') && c.includes('1.1.1.1:443') && c.includes('[2606:4700:4700::1111]:443'), c.join(' '));
+    const all = calls();
+    const at = (pred: (c: string[]) => boolean) => all.findIndex(pred);
+    const probeAt = at((c) => isProbe(c) && c[1] === name(7));
+    assert.ok(probeAt > at((c) => c[0] === 'run' && c.includes(name(7))));
+    assert.ok(probeAt < at((c) => c.at(-1)!.startsWith('echo setup')));
+    assert.ok(probeAt < at((c) => c.at(-1)!.startsWith(`stub-agent '${wt}`)));
+    assert.equal(deleted().includes(name(7)), false, 'the job container outlives the run');
+    assert.deepEqual(verb('network', 'delete'), []);
+  });
+
+  it('puts the proxy URL of a live proxy in every env file, and the proxy logs what the container asks for', () => {
+    rmSync(root, { recursive: true, force: true });
+    const ask = `node -e "const s=require('net').connect(new URL(process.env.HTTPS_PROXY).port,'127.0.0.1');s.write('CONNECT evil.example:443 HTTP/1.1\\\\r\\\\n\\\\r\\\\n');s.on('data',d=>{require('fs').appendFileSync(process.env.FIXTURE+'/proxy.seen',String(d).split('\\\\r')[0]+'\\\\n');s.destroy()})"`;
+    setup(sandboxed(ask));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(readFileSync(join(fixture, 'proxy.seen'), 'utf8'), 'HTTP/1.1 403 Forbidden\n', 'the proxy answered on the port of the env file');
+    assert.match(readFileSync(state(7, 'proxy.log'), 'utf8'), /^\S+ deny evil\.example:443\n$/);
+    const urls = new Set(envs().map((e) => /^HTTPS_PROXY=(.*)$/m.exec(e.content)![1]));
+    assert.ok(urls.size >= 1);
+    for (const e of envs()) {
+      const url = /^HTTPS_PROXY=(http:\/\/127\.0\.0\.1:\d+)$/m.exec(e.content)![1]!;
+      for (const k of ['HTTP_PROXY', 'http_proxy', 'https_proxy']) assert.ok(e.content.includes(`\n${k}=${url}\n`), k);
+      assert.ok(e.content.includes('\nNO_PROXY=localhost,127.0.0.1,::1\n') && e.content.includes('\nno_proxy=localhost,127.0.0.1,::1\n'));
+    }
   });
 
   describe('a model profile', () => {
@@ -837,20 +929,28 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(stubCalls('build'), 2);
     assert.equal(stubCalls('review.code'), 2);
     assert.equal(runD().length, 1);
+    assert.equal(probes(name(7)).length, 1, 'one probe per container per run');
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
-    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('stub-agent ')).length, 4);
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('stub-agent ') && c[5] === name(7)).length, 4);
     assert.equal(verb('volume', 'create').length, 1);
+    assert.equal(verb('network', 'create').length, 1);
   });
 
-  it('reuses a container that still runs in a later werk run, without setup', () => {
+  it('reuses a container that still runs in a later werk run, with a new probe and a rewritten env file, without setup', () => {
     addIssue(7);
     mark('changes-once');
-    for (let i = 0; i < 15 && stage(7) !== 'ready-to-merge'; i++) assert.equal(werk('run', '--once').code, 0);
+    let runs = 0;
+    for (let i = 0; i < 15 && stage(7) !== 'ready-to-merge'; i++, runs++) assert.equal(werk('run', '--once').code, 0);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(stubCalls('build'), 2);
     assert.equal(runD().length, 1);
     assert.equal(verb('inspect', name(7)).length >= 3, true, 'each later start looks the container up');
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
+    const jobRuns = probes(name(7)).length;
+    assert.ok(jobRuns >= 2 && jobRuns <= runs, `${jobRuns} probes in ${runs} runs`);
+    assert.equal(verb('network', 'create').length, 1, 'the network is reused');
+    const writes = envs().filter((e) => e.file === state(7, 'container.env'));
+    assert.ok(writes.length >= jobRuns, 'every exec of the job container carries the env file');
   });
 
   it('hands the container only the allowed environment, in 0600 files that are gone with the container', () => {
@@ -866,16 +966,18 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(all.length > 5);
     for (const c of all) {
       assert.ok(!c.some((a) => a.includes(TOKEN) || a.includes('ghp_nope') || a.includes('listed-value')), `no secret on argv: ${c.join(' ')}`);
-      assert.ok(!c.includes('-e') && !c.includes('--ssh'), c.join(' '));
-      assert.ok(!c.some((a) => /^(-e|--env)(=|$)/.test(a)), c.join(' '));
+      assert.ok(!c.includes('-e') || isProbe(c), c.join(' '));
+      assert.ok(!c.includes('--ssh'), c.join(' '));
+      assert.ok(isProbe(c) || !c.some((a) => /^(-e|--env)(=|$)/.test(a)), c.join(' '));
     }
     const seen = envs();
     assert.ok(seen.length >= 5);
     for (const e of seen) {
       assert.equal(e.mode, '600');
+      assert.equal(e.cmd, 'exec');
       assert.deepEqual(
         e.content.trim().split('\n').map((l) => l.split('=')[0]),
-        ['CLAUDE_CODE_OAUTH_TOKEN', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'CLAUDE_CONFIG_DIR', 'MY_VAR'],
+        ['CLAUDE_CODE_OAUTH_TOKEN', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'CLAUDE_CONFIG_DIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy', 'MY_VAR'],
       );
       assert.ok(e.content.includes(`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN}\n`));
       assert.ok(e.content.includes('GIT_COMMITTER_EMAIL=ada@example.com\n'));
@@ -883,13 +985,15 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(e.content.includes('MY_VAR=listed-value\n'));
       assert.ok(!/GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|UNSET_ONE/.test(e.content));
     }
-    for (const c of all.filter((c) => ['run', 'exec'].includes(c[0]!))) assert.ok(c.includes('--env-file'), c.join(' '));
+    for (const c of all.filter((c) => c[0] === 'run')) assert.ok(!c.includes('--env-file'), c.join(' '));
+    for (const c of probes()) assert.ok(!c.includes('--env-file'), c.join(' '));
+    for (const c of execs()) assert.ok(c.includes('--env-file'), c.join(' '));
     assert.ok(existsSync(state(7, 'container.env')), 'the job container keeps its env file');
     assert.ok(!existsSync(state(7, 'container.intake.env')) && !existsSync(state(7, 'container.spec.env')), 'a one-shot removes its own');
     assert.ok(existsSync(state(7, 'claude')));
   });
 
-  it('on SIGTERM during a sandboxed build removes the container, its volume and env file; a later run starts again', async () => {
+  it('on SIGTERM during a sandboxed build removes the container, its volume, its network and env file; a later run starts again', async () => {
     addIssue(7);
     mark('sleep');
     const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
@@ -900,10 +1004,12 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(existsSync(state(7, 'container.env')));
     child.kill('SIGTERM');
     assert.equal(await exited, 143);
-    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.ok(deleted().includes(name(7)));
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.ok(!existsSync(state(7, 'container.env')));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+    assert.deepEqual(networks(), []);
     assert.equal(stage(7), 'build');
 
     rmSync(join(fixture, 'sleep'));
@@ -911,38 +1017,100 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(runD().length, 2, 'the container is created again');
+    assert.equal(verb('network', 'create').length, 2, 'and so is the network');
     assert.equal(readFileSync(join(fixture, 'setup.log'), 'utf8'), 'setup\nsetup\n', 'and setup runs again');
   });
 
-  it('removes the container and volume when the job merges, before the worktree', () => {
+  it('removes the container, volume and network when the job merges, before the worktree', () => {
     addIssue(7);
     assert.equal(werk('run').code, 0);
-    assert.deepEqual(verb('delete'), []);
+    assert.ok(!deleted().includes(name(7)));
+    assert.deepEqual(verb('network', 'delete'), []);
     const prs = join(fixture, 'prs');
     const p = join(prs, readdirSync(prs)[0]!);
     writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' }));
     assert.equal(werk('next').code, 0);
     assert.equal(stage(7), 'done');
-    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.ok(deleted().includes(name(7)));
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
+    assert.deepEqual(networks(), []);
     assert.ok(!existsSync(state(7, 'container.env')));
+    const order = calls().map((c) => c.join(' '));
+    const last = (pre: string) => order.map((l, i) => (l.startsWith(pre) ? i : -1)).filter((i) => i >= 0).at(-1)!;
+    assert.ok(last(`delete --force ${name(7)}`) < last('volume delete') && last('volume delete') < last('network delete'), 'container, volume, network');
     const effects = journal().flatMap((e) => (e.kind === 'effect' ? [e.effect] : []));
     assert.ok(effects.indexOf('remove-sandbox') >= 0 && effects.indexOf('remove-sandbox') < effects.indexOf('remove-worktree'), effects.join(','));
   });
 
-  it('werk drop removes the container and volume; --dry-run only lists the step', () => {
+  it('werk drop removes the container, volume and network; --dry-run only lists the step', () => {
     addIssue(7);
     assert.equal(werk('run').code, 0);
+    const before = calls().length;
     const dry = werk('--json', 'drop', '7', '--dry-run');
     assert.equal(dry.code, 0, dry.err);
     const steps = (JSON.parse(dry.out) as { steps: string[] }).steps;
     assert.equal(steps[0], `remove container ${name(7)}`);
-    assert.equal(verb('delete').length, 0);
+    assert.equal(calls().length, before);
     const r = werk('drop', '7');
     assert.equal(r.code, 0, r.err);
-    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.ok(deleted().includes(name(7)));
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.equal(stage(7), undefined);
+  });
+
+  it('aborts when the probe connects to the internet directly, naming apple/container#2062, and leaves nothing behind', () => {
+    refusedWith('open', /network probe connected to 1\.1\.1\.1:443 directly; the network is not isolated \(apple\/container#2062\)/);
+  });
+
+  it('aborts when the probe prints garbage, with network probe failed', () => {
+    refusedWith('garbage', /#7 intake: sandbox box: network probe failed: unexpected output "not json at all"/);
+  });
+
+  it('aborts a job container whose probe fails: container, volume, network and env file are gone, the build never starts', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed().replace('[agents.stub]', '[agents.plain]\ncommand = "stub-agent {result_file} {prompt_file}"\n[agents.stub]').replace('[stages.intake]\nagent = "stub"', '[stages.intake]\nagent = "plain"').replace('[stages.spec]\nagent = "stub"', '[stages.spec]\nagent = "plain"'));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    extraEnv.FAKE_PROBE = 'open';
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1, r.err);
+    assert.match(r.err, /#7 build: sandbox box: network probe connected to 1\.1\.1\.1:443 directly/);
+    assert.equal(stubCalls('build'), 0);
+    assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+    assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+    assert.deepEqual(networks(), []);
+    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.equal(verb('volume', 'delete').length, 1);
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 0, 'setup never ran');
+  });
+
+  it('runs on and warns once per job when host ports answered the probe', () => {
+    extraEnv.FAKE_PROBE = 'host-open';
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const line = 'werk: warning: #7: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"';
+    assert.equal(r.err.split('\n').filter((l) => l === line).length, 1);
+    assert.ok(readFileSync(state(7, 'intake.run.log'), 'utf8').includes(`${line}\n`));
+  });
+
+  it('prints no host-port warning when the probe finds none', () => {
+    addIssue(7);
+    assert.doesNotMatch(werk('run').err, /host ports are reachable/);
+  });
+
+  it('refuses the action when the network cannot be created, before any volume or container', () => {
+    extraEnv.FAKE_NET = 'fail';
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    assert.ok(r.err.includes(`#7 intake: sandbox box: could not create network ${name(7)}: boom: cannot create network`), r.err);
+    assert.ok(!journal().some((e) => e.kind === 'started'));
+    assert.equal(calls().filter((c) => c[0] === 'run' || c[0] === 'volume').length, 0);
   });
 
   it('refuses without CLAUDE_CODE_OAUTH_TOKEN: nothing starts, nothing is journaled as started, exit 1', () => {
@@ -989,10 +1157,12 @@ describe('werk run, sandboxed profiles', () => {
     assert.match(readFileSync(log, 'utf8'), /broke/);
     assert.equal(stubCalls('build'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
-    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.ok(deleted().includes(name(7)));
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.ok(!existsSync(state(7, 'container.env')));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+    assert.deepEqual(networks(), []);
   });
 
   it('makes no container call for a profile without a sandbox', () => {

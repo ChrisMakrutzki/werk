@@ -71,6 +71,20 @@ const Mount = z
   })
   .strict();
 
+/** Why an `allow` entry is not a host name or a `*.` wildcard over one with at least two labels; null when it is fine. */
+export function allowEntryProblem(h: string): string | null {
+  if (h !== h.toLowerCase()) return 'must be lowercase';
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(h) || h.includes('/')) return 'a host name only, without a scheme or path';
+  if (h.includes(':') || h.includes('[')) return 'a host name only, without a port or an IPv6 address';
+  if (/^\d+(\.\d+){3}$/.test(h)) return 'a host name, not an IP address';
+  const name = h.startsWith('*.') ? h.slice(2) : h;
+  if (h === '*' || name.includes('*')) return h === '*' ? 'a bare "*" would allow every host' : '"*" is only allowed as a leading "*."';
+  const labels = name.split('.');
+  if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l))) return 'not a valid DNS name';
+  if (h.startsWith('*.') && labels.length < 2) return 'would match a whole top-level domain; use at least two labels';
+  return null;
+}
+
 const Sandbox = z
   .object({
     runtime: z.literal('apple').default('apple'),
@@ -84,17 +98,24 @@ const Sandbox = z
     /** Names only; the values come from the host's environment and never sit in config. */
     env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'an environment variable name')).default([]),
     mounts: z.array(Mount).default([]),
+    /** Host names the sandbox may reach over HTTPS, on top of `DEFAULT_ALLOW`: `name.example` or `*.example`. */
+    allow: z.array(z.string()).default([]),
   })
   .strict()
   .superRefine((s, ctx) => {
-    const dup = (items: string[], key: 'env' | 'mounts', what: string) => {
+    const dup = (items: string[], key: 'env' | 'mounts' | 'allow', what: string) => {
       const seen = new Set<string>();
       items.forEach((v, i) => {
-        if (seen.has(v)) ctx.addIssue({ code: 'custom', path: key === 'env' ? [key, i] : [key, i, 'path'], message: `duplicate ${what} "${v}"` });
+        if (seen.has(v)) ctx.addIssue({ code: 'custom', path: key === 'mounts' ? [key, i, 'path'] : [key, i], message: `duplicate ${what} "${v}"` });
         seen.add(v);
       });
     };
+    s.allow.forEach((h, i) => {
+      const why = allowEntryProblem(h);
+      if (why !== null) ctx.addIssue({ code: 'custom', path: ['allow', i], message: `"${h}": ${why}` });
+    });
     dup(s.env, 'env', 'env name');
+    dup(s.allow, 'allow', 'allowed host');
     dup(s.mounts.map((m) => m.path), 'mounts', 'mount path');
   });
 export type Sandbox = z.infer<typeof Sandbox>;

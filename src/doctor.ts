@@ -211,18 +211,40 @@ export function orphanedContainers(names: string[], root: string, jobs: { issue:
   });
 }
 
-/** A warning naming the orphaned containers and the fix; null when there are none or `container list` does not answer. */
+/** The job networks (`werk-<repo>-<n>`) whose job has no state or is done or rejected. */
+export function orphanedNetworks(names: string[], root: string, jobs: { issue: number; stage: string }[]): string[] {
+  const prefix = `werk-${repoSlug(root)}-`;
+  const stage = new Map(jobs.map((j) => [j.issue, j.stage]));
+  return names.filter((name) => {
+    const m = name.startsWith(prefix) ? /^(\d+)$/.exec(name.slice(prefix.length)) : null;
+    if (!m) return false;
+    const s = stage.get(Number(m[1]));
+    return s === undefined || s === 'done' || s === 'rejected';
+  });
+}
+
+type Listed = { id?: string; name?: string; configuration?: { id?: string } }[];
+const listedNames = (list: Listed): string[] => list.map((c) => c.configuration?.id ?? c.id ?? c.name).filter((n): n is string => typeof n === 'string');
+
+/** A warning naming the orphaned containers and networks and the fix; null when there are none or `container list` does not answer. */
 async function orphanCheck(container: string, root: string, env: NodeJS.ProcessEnv): Promise<Check | null> {
   let names: string[];
   try {
-    const list = JSON.parse(await run(container, ['list', '--all', '--format', 'json'], { env })) as { id?: string; name?: string; configuration?: { id?: string } }[];
-    names = list.map((c) => c.configuration?.id ?? c.id ?? c.name).filter((n): n is string => typeof n === 'string');
+    names = listedNames(JSON.parse(await run(container, ['list', '--all', '--format', 'json'], { env })) as Listed);
   } catch {
     return null;
   }
-  const orphans = orphanedContainers(names, root, new StateStore(root).all());
-  if (!orphans.length) return null;
-  return { name: 'sandbox containers', ok: true, warn: true, detail: `orphaned: ${orphans.join(', ')}; remove with: container delete --force ${orphans.join(' ')}` };
+  const jobs = new StateStore(root).all();
+  const orphans = orphanedContainers(names, root, jobs);
+  let networks: string[] = [];
+  try {
+    networks = orphanedNetworks(listedNames(JSON.parse(await run(container, ['network', 'list', '--format', 'json'], { env })) as Listed), root, jobs);
+  } catch {
+    // an older container without `network list` has no job networks to judge
+  }
+  if (!orphans.length && !networks.length) return null;
+  const fixes = [...(orphans.length ? [`container delete --force ${orphans.join(' ')}`] : []), ...(networks.length ? [`container network delete ${networks.join(' ')}`] : [])];
+  return { name: 'sandbox containers', ok: true, warn: true, detail: `orphaned: ${[...orphans, ...networks].join(', ')}; remove with: ${fixes.join('; ')}` };
 }
 
 const HOST_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK'];

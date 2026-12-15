@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
 import { ExecError, run, runStreamed, which } from './exec.js';
 import { gitEnv } from './git.js';
+import { type Proxy, startProxy } from './proxy.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
 export const SHIPPED_SANDBOX = fileURLToPath(new URL('../../sandbox/', import.meta.url));
@@ -83,7 +85,15 @@ export class SandboxRefusal extends Error {}
 
 export const containerName = (root: string, issue: number): string => `werk-${repoSlug(root)}-${issue}`;
 export const volumeName = (root: string, issue: number): string => `${containerName(root, issue)}-node_modules`;
+/** The job's own network: the same name as its container. */
+export const networkName = (root: string, issue: number): string => containerName(root, issue);
 export const oneShotName = (root: string, issue: number, stage: string): string => `${containerName(root, issue)}-${stage}`;
+
+/** Hosts every sandbox may reach over HTTPS: Claude Code's API and telemetry, and the npm registry. A sandbox's `allow` adds to them. */
+export const DEFAULT_ALLOW = ['api.anthropic.com', 'statsig.anthropic.com', 'sentry.io', 'registry.npmjs.org'];
+
+/** The hosts a sandbox's proxy lets through. */
+export const effectiveAllow = (sandbox: Pick<Sandbox, 'allow'>): string[] => [...new Set([...DEFAULT_ALLOW, ...sandbox.allow])];
 
 /** The job's own Claude config dir, on the host; mounted at the same path. */
 export const claudeConfigDir = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'claude');
@@ -99,9 +109,9 @@ export interface GitIdentity {
 
 /**
  * The env file's content: exactly the keys a sandboxed agent gets, and nothing else from the host. `host` is werk's
- * environment, read only for the token and the names the sandbox lists.
+ * environment, read only for the token and the names the sandbox lists. `proxyUrl` is the host proxy the container's traffic goes through.
  */
-export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.ProcessEnv, git: Partial<GitIdentity>, configDir: string): string {
+export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.ProcessEnv, git: Partial<GitIdentity>, configDir: string, proxyUrl: string): string {
   const token = host.CLAUDE_CODE_OAUTH_TOKEN;
   if (!token) throw new SandboxRefusal('CLAUDE_CODE_OAUTH_TOKEN is not set (create one with: claude setup-token)');
   if (!git.name) throw new SandboxRefusal('git user.name is not set; a commit in the container would fail');
@@ -113,6 +123,9 @@ export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.Proce
     ['GIT_COMMITTER_NAME', git.name],
     ['GIT_COMMITTER_EMAIL', git.email],
     ['CLAUDE_CONFIG_DIR', configDir],
+    ...['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'].map((k): [string, string] => [k, proxyUrl]),
+    ['NO_PROXY', 'localhost,127.0.0.1,::1'],
+    ['no_proxy', 'localhost,127.0.0.1,::1'],
   ];
   const have = new Set(pairs.map(([k]) => k));
   for (const k of sandbox.env) {
@@ -149,21 +162,24 @@ const configMounts = (sandbox: Pick<Sandbox, 'mounts'>): Mount[] => sandbox.moun
 export interface JobContainer {
   name: string;
   volume: string;
-  envFile: string;
   image: string;
   sandbox: Pick<Sandbox, 'cpus' | 'memory' | 'mounts'>;
+  /** The job's internal network. */
+  network: string;
   worktree: string;
   /** The git common dir of the worktree; absent when it is not a git worktree. */
   commonDir?: string;
   configDir: string;
 }
 
-/** `container run -d` for a job's long-lived container: everything mounted at its host path. */
+const networkArgs = (network: string): string[] => ['--network', network, '--no-dns'];
+
+/** `container run -d` for a job's long-lived container: everything mounted at its host path. No env file: it only sleeps, and every `exec` brings its own. */
 export function jobRunArgs(c: JobContainer): string[] {
   const mounts: Mount[] = [{ path: c.worktree }];
   if (c.commonDir !== undefined) mounts.push({ path: c.commonDir }, { path: join(c.commonDir, 'hooks'), readonly: true }, { path: join(c.commonDir, 'info'), readonly: true });
   mounts.push({ path: c.configDir }, ...configMounts(c.sandbox));
-  return ['run', '-d', '--name', c.name, '--env-file', c.envFile, ...limits(c.sandbox), ...mounts.flatMap(bind), '-v', `${c.volume}:${join(c.worktree, 'node_modules')}`, c.image, 'sleep', 'infinity'];
+  return ['run', '-d', '--name', c.name, ...networkArgs(c.network), ...limits(c.sandbox), ...mounts.flatMap(bind), '-v', `${c.volume}:${join(c.worktree, 'node_modules')}`, c.image, 'sleep', 'infinity'];
 }
 
 /** `container exec` of a shell command in the job container. */
@@ -171,19 +187,18 @@ export const execArgs = (name: string, envFile: string, cwd: string, command: st
 
 export interface OneShot {
   name: string;
-  envFile: string;
   image: string;
+  network: string;
   sandbox: Pick<Sandbox, 'cpus' | 'memory' | 'mounts'>;
   root: string;
   /** `<root>/.werk/state/<n>/`. */
   stateDir: string;
-  command: string;
 }
 
-/** `container run --rm` for intake and spec: the main checkout read-only, the job's state folder read-write. */
+/** `container run -d --rm` for intake and spec: the main checkout read-only, the job's state folder read-write; the command runs in an `exec`. */
 export function oneShotArgs(c: OneShot): string[] {
   const mounts: Mount[] = [{ path: c.root, readonly: true }, { path: c.stateDir }, ...configMounts(c.sandbox)];
-  return ['run', '--rm', '--name', c.name, '--env-file', c.envFile, '-w', c.root, ...limits(c.sandbox), ...mounts.flatMap(bind), c.image, 'sh', '-c', c.command];
+  return ['run', '-d', '--rm', '--name', c.name, ...networkArgs(c.network), '-w', c.root, ...limits(c.sandbox), ...mounts.flatMap(bind), c.image, 'sleep', 'infinity'];
 }
 
 /** Where `container` is; refuses when it is not installed. */
@@ -208,12 +223,184 @@ export async function hostGitIdentity(root: string): Promise<Partial<GitIdentity
 }
 
 /** The env file content for a sandbox of the project, written to `file`. */
-export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, host: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env): Promise<void> {
   const configDir = claudeConfigDir(root, issue);
-  const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir);
+  const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir, proxyUrl);
   mkdirSync(configDir, { recursive: true });
   writeEnvFile(file, content);
 }
+
+/** Refuses, before any network, volume or container exists, what the env file would refuse. */
+async function checkEnvFile(root: string, issue: number, sandbox: Sandbox, host: NodeJS.ProcessEnv): Promise<void> {
+  envFileContent(sandbox, host, await hostGitIdentity(root), claudeConfigDir(root, issue), 'http://0.0.0.0:0');
+}
+
+// ── the network ────────────────────────────────────────────────────────────
+
+export interface JobNetwork {
+  gateway: string;
+  subnet: string;
+}
+
+const IPV4 = /^(\d{1,3})(\.\d{1,3}){3}$/;
+
+/** The job's internal network, created when it is missing, with the gateway and subnet `container network inspect` reports. Throws SandboxRefusal. */
+export async function ensureJobNetwork(bin: string, name: string, env: NodeJS.ProcessEnv = process.env): Promise<JobNetwork> {
+  const refuse = (why: string): never => {
+    throw new SandboxRefusal(`could not create network ${name}: ${why}`);
+  };
+  const inspect = async (): Promise<string> => run(bin, ['network', 'inspect', name], { env });
+  let out: string;
+  try {
+    out = await inspect();
+  } catch {
+    try {
+      await run(bin, ['network', 'create', '--internal', name], { env });
+      out = await inspect();
+    } catch (e) {
+      return refuse(firstLine(e));
+    }
+  }
+  let status: { ipv4Gateway?: unknown; ipv4Subnet?: unknown } | undefined;
+  try {
+    const list = JSON.parse(out) as { status?: typeof status }[] | { status?: typeof status };
+    status = (Array.isArray(list) ? list[0] : list)?.status;
+  } catch {
+    return refuse('network inspect did not print JSON');
+  }
+  const gateway = status?.ipv4Gateway;
+  const subnet = status?.ipv4Subnet;
+  if (typeof gateway !== 'string' || !IPV4.test(gateway)) return refuse('network inspect has no ipv4Gateway');
+  if (typeof subnet !== 'string' || !/^(\d{1,3})(\.\d{1,3}){3}\/\d{1,2}$/.test(subnet)) return refuse('network inspect has no ipv4Subnet');
+  return { gateway, subnet };
+}
+
+// ── the start probe ────────────────────────────────────────────────────────
+
+/** Run by `node -e` in the container, without proxy variables: a raw TCP connect to each target (the last is the host canary). */
+export const PROBE_SCRIPT = `const net = require('net');
+const targets = process.argv.slice(1);
+const tryConnect = (target) => new Promise((resolve) => {
+  const i = target.lastIndexOf(':');
+  const s = net.connect({ host: target.slice(0, i).replace(/^\\[|\\]$/g, ''), port: Number(target.slice(i + 1)) });
+  const done = (v) => { s.destroy(); resolve(v); };
+  s.setTimeout(3000, () => done('blocked'));
+  s.on('connect', () => done('open'));
+  s.on('error', () => done('blocked'));
+});
+(async () => {
+  const results = await Promise.all(targets.map(tryConnect));
+  const host = results.pop();
+  console.log(JSON.stringify({ internet: results.includes('open') ? 'open' : 'blocked', host }));
+})();`;
+
+/** The raw internet addresses the probe tries; a connect to either means the network is not isolated. */
+export const PROBE_TARGETS = ['1.1.1.1:443', '[2606:4700:4700::1111]:443'];
+
+export type ProbeVerdict = { ok: true; hostOpen: boolean } | { ok: false; reason: string };
+
+/** What the probe's output means: carry on (with whether host ports answered), or abort with the reason. */
+export function parseProbe(stdout: string): ProbeVerdict {
+  let j: { internet?: unknown; host?: unknown };
+  try {
+    j = JSON.parse(stdout.trim().split('\n').pop() ?? '') as typeof j;
+  } catch {
+    return { ok: false, reason: `network probe failed: unexpected output "${stdout.trim().split('\n')[0]?.slice(0, 80) ?? ''}"` };
+  }
+  const kind = (v: unknown): boolean => v === 'open' || v === 'blocked';
+  if (typeof j !== 'object' || j === null || !kind(j.internet) || !kind(j.host)) return { ok: false, reason: `network probe failed: unexpected output "${stdout.trim().split('\n')[0]?.slice(0, 80) ?? ''}"` };
+  if (j.internet === 'open') return { ok: false, reason: 'network probe connected to 1.1.1.1:443 directly; the network is not isolated (apple/container#2062)' };
+  return { ok: true, hostOpen: j.host === 'open' };
+}
+
+const PROBE_TIMEOUT_MS = 10_000;
+
+/** Runs the probe in a container and gives its stdout; throws SandboxRefusal when it fails, hangs or cannot start. */
+function runProbe(bin: string, name: string, canary: string, env: NodeJS.ProcessEnv): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, ['exec', name, 'node', '-e', PROBE_SCRIPT, ...PROBE_TARGETS, canary], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d: Buffer) => (out += d));
+    child.stderr.on('data', (d: Buffer) => (err += d));
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      reject(new SandboxRefusal('network probe failed: timed out after 10 s'));
+    }, PROBE_TIMEOUT_MS);
+    child.on('error', (e) => {
+      clearTimeout(timer);
+      reject(new SandboxRefusal(`network probe failed: ${e.message}`));
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      if (code === 0) resolve(out);
+      else reject(new SandboxRefusal(`network probe failed: ${(err.trim() || out.trim() || `exit ${code}`).split('\n')[0]}`));
+    });
+  });
+}
+
+/** A TCP listener on every interface for the length of `fn`, which gets its port: the probe's canary for host ports. */
+async function withCanary<T>(fn: (port: number) => Promise<T>): Promise<T> {
+  const server = createServer((c) => c.destroy());
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '0.0.0.0', resolve);
+  });
+  try {
+    return await fn((server.address() as { port: number }).port);
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+}
+
+// ── the host proxy ─────────────────────────────────────────────────────────
+
+/** The proxies this process runs, by the name of the container each serves. */
+const proxies = new Map<string, Proxy>();
+
+/** Closes the proxy of a container, if this process runs one. */
+export async function closeProxy(name: string): Promise<void> {
+  const p = proxies.get(name);
+  proxies.delete(name);
+  await p?.close();
+}
+
+/** Closes every proxy this process runs. */
+export async function closeAllProxies(): Promise<void> {
+  await Promise.all([...proxies.keys()].map(closeProxy));
+}
+
+export const proxyLogPath = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'proxy.log');
+
+interface Secured {
+  /** Whether a host port answered the probe. */
+  hostOpen: boolean;
+}
+
+/**
+ * The part of a start both kinds of container share, once the container runs: the proxy on the gateway, the probe, then the
+ * env file. Throws SandboxRefusal; the caller removes what it made, which closes the proxy.
+ */
+async function secure(o: { bin: string; name: string; root: string; issue: number; sandbox: Sandbox; net: JobNetwork; envFile: string }, env: NodeJS.ProcessEnv): Promise<Secured> {
+  mkdirSync(dirname(proxyLogPath(o.root, o.issue)), { recursive: true });
+  let proxy: Proxy;
+  try {
+    proxy = await startProxy({ host: o.net.gateway, subnet: o.net.subnet, allow: effectiveAllow(o.sandbox), log: proxyLogPath(o.root, o.issue) });
+  } catch (e) {
+    throw new SandboxRefusal(`could not start the network proxy on ${o.net.gateway}: ${(e as Error).message}`);
+  }
+  await closeProxy(o.name);
+  proxies.set(o.name, proxy);
+  const stdout = await withCanary((port) => runProbe(o.bin, o.name, `${o.net.gateway}:${port}`, env));
+  const verdict = parseProbe(stdout);
+  if (!verdict.ok) throw new SandboxRefusal(verdict.reason);
+  await prepareEnvFile(o.root, o.issue, o.sandbox, o.envFile, `http://${o.net.gateway}:${proxy.port}`, env);
+  return { hostOpen: verdict.hostOpen };
+}
+
+/** The line printed, and appended to the action's log, when host ports answered the probe. */
+export const hostPortsWarning = (issue: number): string => `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"`;
+
 
 type State = 'running' | 'stopped' | 'none';
 
@@ -247,6 +434,15 @@ export async function deleteContainer(bin: string, name: string, env: NodeJS.Pro
   }
 }
 
+async function deleteNetwork(bin: string, name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  try {
+    await run(bin, ['network', 'delete', name], { env });
+    return null;
+  } catch (e) {
+    return missing(e) ? null : `could not remove network ${name}: ${firstLine(e)}`;
+  }
+}
+
 async function deleteVolume(bin: string, name: string, env: NodeJS.ProcessEnv): Promise<string | null> {
   try {
     await run(bin, ['volume', 'delete', name], { env });
@@ -256,14 +452,15 @@ async function deleteVolume(bin: string, name: string, env: NodeJS.ProcessEnv): 
   }
 }
 
-/** Removes a job's container, its volume and its env file; warnings for what failed, never a throw. */
+/** Removes a job's container, its volume, its network and its env file, and closes its proxy; warnings for what failed, never a throw. */
 export async function removeJobSandbox(root: string, issue: number, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
   const name = containerName(root, issue);
   const warnings: string[] = [];
+  await closeProxy(name);
   const bin = which('container', env.PATH);
   if (!bin) warnings.push(`container is not on PATH; could not remove container ${name}`);
   else {
-    for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env)]) if (w) warnings.push(w);
+    for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env), await deleteNetwork(bin, networkName(root, issue), env)]) if (w) warnings.push(w);
   }
   try {
     rmSync(envFilePath(root, issue), { force: true });
@@ -295,10 +492,11 @@ export interface JobStart {
 }
 
 /**
- * Makes the job container ready: reuses a running one, else (re)creates it and runs `setup` once. Rewrites the env
- * file either way. Throws SandboxRefusal; a failed start leaves no container, volume or env file behind.
+ * Makes the job container ready: reuses a running one, else (re)creates it and runs `setup` once. Either way the container
+ * gets a proxy of this run, a probe and a rewritten env file before anything runs in it. Throws SandboxRefusal; a failed
+ * start leaves no container, volume, network or env file behind. Resolves whether host ports answered the probe.
  */
-export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<{ hostOpen: boolean }> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
   const envFile = envFilePath(o.root, o.issue);
@@ -309,51 +507,109 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     throw new SandboxRefusal(reason);
   };
 
-  await prepareEnvFile(o.root, o.issue, sandbox, envFile, env);
+  await checkEnvFile(o.root, o.issue, sandbox, env);
   const state = await containerState(bin, name, env);
-  if (state === 'running') return;
-  if (state === 'stopped') {
-    const w = await deleteContainer(bin, name, env);
-    if (w) return fail(w);
-  }
+  let net: JobNetwork;
   try {
-    await run(bin, ['volume', 'create', volume], { env });
+    net = await ensureJobNetwork(bin, networkName(o.root, o.issue), env);
   } catch (e) {
+    return fail((e as Error).message);
+  }
+  const fresh = state !== 'running';
+  if (fresh) {
+    if (state === 'stopped') {
+      const w = await deleteContainer(bin, name, env);
+      if (w) return fail(w);
+    }
     try {
-      await run(bin, ['volume', 'inspect', volume], { env });
+      await run(bin, ['volume', 'create', volume], { env });
+    } catch (e) {
+      try {
+        await run(bin, ['volume', 'inspect', volume], { env });
+      } catch {
+        return fail(`could not create volume ${volume}: ${firstLine(e)}`);
+      }
+    }
+
+    let commonDir: string | undefined;
+    try {
+      commonDir = (await run('git', ['-C', o.worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env: gitEnv() })).trim() || undefined;
     } catch {
-      return fail(`could not create volume ${volume}: ${firstLine(e)}`);
+      // not a git worktree (fixture)
+    }
+    if (commonDir !== undefined) for (const d of ['hooks', 'info']) mkdirSync(join(commonDir, d), { recursive: true });
+
+    try {
+      const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue) });
+      await run(bin, argv, { env });
+    } catch (e) {
+      return fail(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
     }
   }
-
-  let commonDir: string | undefined;
+  let hostOpen: boolean;
   try {
-    commonDir = (await run('git', ['-C', o.worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env: gitEnv() })).trim() || undefined;
-  } catch {
-    // not a git worktree (fixture)
-  }
-  if (commonDir !== undefined) for (const d of ['hooks', 'info']) mkdirSync(join(commonDir, d), { recursive: true });
-
-  try {
-    const argv = jobRunArgs({ name, volume, envFile, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue) });
-    await run(bin, argv, { env });
+    ({ hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile }, env));
   } catch (e) {
-    return fail(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
+    return fail(e instanceof SandboxRefusal ? e.message : (e as Error).message);
   }
-  if (sandbox.setup !== undefined) {
+  if (fresh && sandbox.setup !== undefined) {
     const code = await runLogged(bin, execArgs(name, envFile, o.worktree, sandbox.setup), o.log, env);
     if (code !== 0) return fail(`setup failed (${code === null ? 'could not run container' : `exit ${code}`}), see ${o.log}`);
   }
+  return { hostOpen };
 }
 
-/** A one-shot's container name and the argv that runs it, after writing its env file. */
-export async function prepareOneShot(o: { root: string; config: Config; sandboxName: string; issue: number; stage: string; command: string }, env: NodeJS.ProcessEnv = process.env): Promise<{ bin: string; name: string; envFile: string; argv: string[] }> {
+export interface PreparedOneShot {
+  bin: string;
+  name: string;
+  envFile: string;
+  /** The `container exec` that runs the command. */
+  argv: string[];
+  hostOpen: boolean;
+}
+
+/**
+ * A one-shot's container, running and secured (proxy, probe, env file), with the argv that runs its command. Throws
+ * SandboxRefusal; a refused one-shot leaves nothing behind but the job's network, which only goes when nothing else needs it.
+ */
+export async function prepareOneShot(o: { root: string; config: Config; sandboxName: string; issue: number; stage: string; command: string }, env: NodeJS.ProcessEnv = process.env): Promise<PreparedOneShot> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
   const envFile = envFilePath(o.root, o.issue, o.stage);
   const name = oneShotName(o.root, o.issue, o.stage);
-  const stateDir = dirname(claudeConfigDir(o.root, o.issue));
-  const argv = oneShotArgs({ name, envFile, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, root: resolve(o.root), stateDir, command: o.command });
-  await prepareEnvFile(o.root, o.issue, sandbox, envFile, env);
-  return { bin, name, envFile, argv };
+  const network = networkName(o.root, o.issue);
+  await checkEnvFile(o.root, o.issue, sandbox, env);
+  const undo = async (reason: string): Promise<never> => {
+    await closeProxy(name);
+    await deleteContainer(bin, name, env);
+    rmSync(envFile, { force: true });
+    await deleteNetwork(bin, network, env);
+    throw new SandboxRefusal(reason);
+  };
+  let net: JobNetwork;
+  try {
+    net = await ensureJobNetwork(bin, network, env);
+  } catch (e) {
+    return undo((e as Error).message);
+  }
+  try {
+    await run(bin, oneShotArgs({ name, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network, root: resolve(o.root), stateDir: dirname(claudeConfigDir(o.root, o.issue)) }), { env });
+  } catch (e) {
+    return undo(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
+  }
+  try {
+    const { hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile }, env);
+    return { bin, name, envFile, argv: execArgs(name, envFile, resolve(o.root), o.command), hostOpen };
+  } catch (e) {
+    return undo((e as Error).message);
+  }
+}
+
+/** Removes a one-shot's container and env file and closes its proxy; the warning on failure, else null. */
+export async function removeOneShot(name: string, envFile: string, env: NodeJS.ProcessEnv = process.env): Promise<string | null> {
+  await closeProxy(name);
+  rmSync(envFile, { force: true });
+  const bin = which('container', env.PATH);
+  if (!bin) return `container is not on PATH; could not remove container ${name}`;
+  return deleteContainer(bin, name, env);
 }
