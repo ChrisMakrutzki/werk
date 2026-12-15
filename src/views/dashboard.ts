@@ -29,6 +29,7 @@ import {
   text,
 } from 'tui';
 import type { Config } from '../config.js';
+import { gitEnv } from '../git.js';
 import { duration } from '../stats.js';
 import { drawTiles, TILE_ROWS } from './tiles.js';
 import { formatTokens } from '../usage.js';
@@ -898,7 +899,7 @@ export async function runDashboard(roots: string[]): Promise<number> {
           ui.message = `opened ${url}`;
         },
         goSpace: (target) => {
-          spawn('pal', ['-C', root, 'go', target], { detached: true, stdio: 'ignore' }).unref();
+          spawn('pal', ['-C', root, 'go', target], { detached: true, stdio: 'ignore', env: gitEnv() }).unref();
           ui.message = `pal go ${target}`;
         },
       },

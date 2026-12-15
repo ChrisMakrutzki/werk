@@ -162,13 +162,13 @@ async function environmentChecks(root: string): Promise<{ checks: Check[]; ghRea
     return { checks, ghReady: false };
   }
   const auth = await attempt('gh auth', async () => {
-    const head = await run('gh', ['api', '-i', 'user']);
+    const head = await run('gh', ['api', '-i', 'user'], { env: gitEnv() });
     const scopes = /^x-oauth-scopes:\s*(.*)$/im.exec(head)?.[1]?.split(',').map((s) => s.trim()) ?? [];
     if (!scopes.includes('project')) throw new Error(`token lacks the project scope (has: ${scopes.join(', ') || 'none'}); run: gh auth refresh -s project`);
     return `scopes: ${scopes.join(', ')}`;
   });
   checks.push(auth);
-  checks.push(await attempt('repo', async () => (await run('gh', ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root })).trim()));
+  checks.push(await attempt('repo', async () => (await run('gh', ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root, env: gitEnv() })).trim()));
   return { checks, ghReady: auth.ok };
 }
 
