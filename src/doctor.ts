@@ -213,14 +213,7 @@ export function orphanedContainers(names: string[], root: string, jobs: { issue:
 
 /** The job networks (`werk-<repo>-<n>`) whose job has no state or is done or rejected. */
 export function orphanedNetworks(names: string[], root: string, jobs: { issue: number; stage: string }[]): string[] {
-  const prefix = `werk-${repoSlug(root)}-`;
-  const stage = new Map(jobs.map((j) => [j.issue, j.stage]));
-  return names.filter((name) => {
-    const m = name.startsWith(prefix) ? /^(\d+)$/.exec(name.slice(prefix.length)) : null;
-    if (!m) return false;
-    const s = stage.get(Number(m[1]));
-    return s === undefined || s === 'done' || s === 'rejected';
-  });
+  return orphanedContainers(names.filter((n) => !/-(intake|spec)$/.test(n)), root, jobs);
 }
 
 type Listed = { id?: string; name?: string; configuration?: { id?: string } }[];
@@ -244,7 +237,7 @@ async function orphanCheck(container: string, root: string, env: NodeJS.ProcessE
   }
   if (!orphans.length && !networks.length) return null;
   const fixes = [...(orphans.length ? [`container delete --force ${orphans.join(' ')}`] : []), ...(networks.length ? [`container network delete ${networks.join(' ')}`] : [])];
-  return { name: 'sandbox containers', ok: true, warn: true, detail: `orphaned: ${[...orphans, ...networks].join(', ')}; remove with: ${fixes.join('; ')}` };
+  return { name: 'sandbox containers', ok: true, warn: true, detail: `orphaned: ${[...orphans, ...networks.map((n) => `network ${n}`)].join(', ')}; remove with: ${fixes.join('; ')}` };
 }
 
 const HOST_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK'];

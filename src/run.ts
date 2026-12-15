@@ -3,11 +3,12 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
+import { appendNoFollow, openAppendNoFollow } from './exec.js';
 import { gitEnv } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
@@ -133,7 +134,7 @@ const CLEANUP_MS = 8000;
 
 /** Runs a shell command, or the program `argv` names, in its own process group, output appended to a log file. */
 export function spawnLogged(command: string, cwd: string, logFile: string, argv?: string[]): Child {
-  const fd = openSync(logFile, 'a');
+  const fd = openAppendNoFollow(logFile);
   let pid: number | undefined;
   const done = new Promise<number | null>((resolve) => {
     const child = argv
@@ -141,7 +142,7 @@ export function spawnLogged(command: string, cwd: string, logFile: string, argv?
       : spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
     pid = child.pid;
     child.on('error', (e) => {
-      appendFileSync(logFile, `\n[werk] could not start: ${e.message}\n`);
+      appendNoFollow(logFile, `\n[werk] could not start: ${e.message}\n`);
       resolve(null);
     });
     child.on('close', (code) => resolve(code));
@@ -337,7 +338,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         const line = hostPortsWarning(a.issue);
         say(line);
         try {
-          appendFileSync(log, `${line}\n`);
+          appendNoFollow(log, `${line}\n`);
         } catch {
           // the log is a courtesy
         }

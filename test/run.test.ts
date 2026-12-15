@@ -165,10 +165,10 @@ else if (cmd === 'volume') {
     if (process.env.FAKE_NET === 'fail') fail('boom: cannot create network');
     if (!args.includes('--internal')) fail('--internal missing');
     if (fs.existsSync(net(n))) fail('network exists');
-    fs.writeFileSync(net(n), '');
+    fs.writeFileSync(net(n), process.env.FAKE_NET_MODE || 'hostOnly');
   } else if (sub === 'inspect') {
     if (!fs.existsSync(net(n))) fail('network not found: ' + n);
-    console.log(JSON.stringify([{ id: n, status: { ipv4Gateway: '127.0.0.1', ipv4Subnet: '127.0.0.0/8' } }]));
+    console.log(JSON.stringify([{ id: n, config: { mode: fs.readFileSync(net(n), 'utf8') || 'hostOnly' }, status: { ipv4Gateway: '127.0.0.1', ipv4Subnet: '127.0.0.0/8' } }]));
   } else if (sub === 'delete') {
     if (!fs.existsSync(net(n))) fail('network not found: ' + n);
     fs.rmSync(net(n));
@@ -951,6 +951,8 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(verb('network', 'create').length, 1, 'the network is reused');
     const writes = envs().filter((e) => e.file === state(7, 'container.env'));
     assert.ok(writes.length >= jobRuns, 'every exec of the job container carries the env file');
+    const ports = new Set(writes.map((e) => /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:(\d+)$/m.exec(e.content)![1]));
+    assert.ok(ports.size >= 2, `the env file is rewritten with each run's proxy port: ${[...ports]}`);
   });
 
   it('hands the container only the allowed environment, in 0600 files that are gone with the container', () => {
@@ -1004,7 +1006,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(existsSync(state(7, 'container.env')));
     child.kill('SIGTERM');
     assert.equal(await exited, 143);
-    assert.ok(deleted().includes(name(7)));
+    assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.ok(!existsSync(state(7, 'container.env')));
@@ -1031,7 +1033,7 @@ describe('werk run, sandboxed profiles', () => {
     writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' }));
     assert.equal(werk('next').code, 0);
     assert.equal(stage(7), 'done');
-    assert.ok(deleted().includes(name(7)));
+    assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.deepEqual(networks(), []);
@@ -1054,7 +1056,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(calls().length, before);
     const r = werk('drop', '7');
     assert.equal(r.code, 0, r.err);
-    assert.ok(deleted().includes(name(7)));
+    assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.equal(stage(7), undefined);
@@ -1101,6 +1103,17 @@ describe('werk run, sandboxed profiles', () => {
   it('prints no host-port warning when the probe finds none', () => {
     addIssue(7);
     assert.doesNotMatch(werk('run').err, /host ports are reachable/);
+  });
+
+  it('refuses a network of that name that is not internal', () => {
+    mkdirSync(join(fixture, 'container', 'networks'), { recursive: true });
+    writeFileSync(join(fixture, 'container', 'networks', name(7)), 'nat');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    assert.ok(r.err.includes(`could not create network ${name(7)}: it exists but is not an internal (hostOnly) network (mode nat)`), r.err);
+    assert.ok(!journal().some((e) => e.kind === 'started'));
+    assert.equal(calls().filter((c) => c[0] === 'run').length, 0);
   });
 
   it('refuses the action when the network cannot be created, before any volume or container', () => {
@@ -1157,7 +1170,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.match(readFileSync(log, 'utf8'), /broke/);
     assert.equal(stubCalls('build'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
-    assert.ok(deleted().includes(name(7)));
+    assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.ok(!existsSync(state(7, 'container.env')));

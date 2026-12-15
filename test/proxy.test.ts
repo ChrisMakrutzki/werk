@@ -1,8 +1,8 @@
 // The allowlisting proxy: the pure matcher, then a live proxy on loopback with upstream connections redirected to a local server.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { createServer, connect, type Server, type Socket } from 'node:net';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, connect, Socket, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -33,6 +33,15 @@ describe('allowed', () => {
   it('denies any port but 443', () => {
     assert.equal(allowed('api.anthropic.com', 80, list), false);
     assert.equal(allowed('api.anthropic.com', 8443, list), false);
+  });
+  it('denies hosts that are not plain DNS names: NUL, spaces, numeric shorthand', () => {
+    const wild = ['*.githubusercontent.com', '*.1', '*.0.1'];
+    assert.equal(allowed('a\u0000.githubusercontent.com', 443, wild), false);
+    assert.equal(allowed('a b.githubusercontent.com', 443, wild), false);
+    assert.equal(allowed('127.1', 443, wild), false);
+    assert.equal(allowed('x.0.1', 443, wild), false);
+    assert.equal(allowed('2130706433', 443, ['2130706433']), false);
+    assert.equal(allowed('-a.githubusercontent.com', 443, wild), false);
   });
 });
 
@@ -108,6 +117,28 @@ describe('startProxy', () => {
     }
   });
 
+  it('answers 403 to a NUL host and a numeric shorthand, without crashing', async () => {
+    await start({ connect: () => { throw new Error('must not be called'); } });
+    assert.match(await ask('CONNECT a\u0000.api.anthropic.com:443 HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 403/);
+    assert.match(await ask('CONNECT 127.1:443 HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 403/);
+  });
+
+  it('answers 502 when opening the upstream throws', async () => {
+    await start({ connect: () => { throw new Error('bad'); } });
+    assert.match(await ask('CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 502/);
+  });
+
+  it('destroys the upstream when the client leaves before it connects', async () => {
+    let up: Socket | undefined;
+    await start({ connect: () => (up = new Socket()) });
+    const s = open();
+    s.write('CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n');
+    await until(() => up !== undefined);
+    s.destroy();
+    await until(() => up!.destroyed);
+    assert.equal(up!.destroyed, true);
+  });
+
   it('answers 502 when the upstream connection fails', async () => {
     await start({ connect: () => connect(1, '127.0.0.1') });
     assert.match(await ask('CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 502 Bad Gateway\r\n/);
@@ -121,6 +152,24 @@ describe('startProxy', () => {
     assert.equal(lines.length, 2);
     assert.match(lines[0]!, /^\d{4}-\d\d-\d\dT[\d:.]+Z allow api\.anthropic\.com:443$/);
     assert.match(lines[1]!, /^\d{4}-\d\d-\d\dT[\d:.]+Z deny evil\.example:443$/);
+  });
+
+  it('logs only safe characters of a client-chosen host, never a forged line', async () => {
+    await start();
+    await ask('GET http://a$(id)\nfake allow x:443 HTTP/1.1\r\n\r\n');
+    await ask('CONNECT $(id)`x`:443 HTTP/1.1\r\n\r\n');
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(lines.length, 2, lines.join('|'));
+    for (const l of lines) assert.match(l, /^\S+ deny [a-z0-9.*_?-]+:\d+$/);
+  });
+
+  it('does not write through a symlinked proxy.log', async () => {
+    const target = join(dir, 'host-file');
+    writeFileSync(target, 'untouched\n');
+    symlinkSync(target, log);
+    await start();
+    assert.match(await ask('CONNECT evil.example:443 HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 403/);
+    assert.equal(readFileSync(target, 'utf8'), 'untouched\n');
   });
 
   it('keeps serving when the log cannot be written', async () => {

@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
-import { ExecError, run, runStreamed, which } from './exec.js';
+import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.js';
 import { gitEnv } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
 
@@ -268,6 +268,16 @@ export async function ensureJobNetwork(bin: string, name: string, env: NodeJS.Pr
   } catch {
     return refuse('network inspect did not print JSON');
   }
+  const entry = ((): { config?: { mode?: unknown }; configuration?: { mode?: unknown }; mode?: unknown } | undefined => {
+    try {
+      const l = JSON.parse(out) as unknown;
+      return (Array.isArray(l) ? l[0] : l) as never;
+    } catch {
+      return undefined;
+    }
+  })();
+  const mode = entry?.config?.mode ?? entry?.configuration?.mode ?? entry?.mode;
+  if (mode !== undefined && String(mode).toLowerCase() !== 'hostonly') return refuse(`it exists but is not an internal (hostOnly) network (mode ${String(mode)}); delete it with: container network delete ${name}`);
   const gateway = status?.ipv4Gateway;
   const subnet = status?.ipv4Subnet;
   if (typeof gateway !== 'string' || !IPV4.test(gateway)) return refuse('network inspect has no ipv4Gateway');
@@ -291,7 +301,8 @@ const tryConnect = (target) => new Promise((resolve) => {
 (async () => {
   const results = await Promise.all(targets.map(tryConnect));
   const host = results.pop();
-  console.log(JSON.stringify({ internet: results.includes('open') ? 'open' : 'blocked', host }));
+  const open = results.indexOf('open');
+  console.log(JSON.stringify({ internet: open >= 0 ? 'open' : 'blocked', ...(open >= 0 ? { via: targets[open] } : {}), host }));
 })();`;
 
 /** The raw internet addresses the probe tries; a connect to either means the network is not isolated. */
@@ -301,7 +312,7 @@ export type ProbeVerdict = { ok: true; hostOpen: boolean } | { ok: false; reason
 
 /** What the probe's output means: carry on (with whether host ports answered), or abort with the reason. */
 export function parseProbe(stdout: string): ProbeVerdict {
-  let j: { internet?: unknown; host?: unknown };
+  let j: { internet?: unknown; host?: unknown; via?: unknown };
   try {
     j = JSON.parse(stdout.trim().split('\n').pop() ?? '') as typeof j;
   } catch {
@@ -309,7 +320,10 @@ export function parseProbe(stdout: string): ProbeVerdict {
   }
   const kind = (v: unknown): boolean => v === 'open' || v === 'blocked';
   if (typeof j !== 'object' || j === null || !kind(j.internet) || !kind(j.host)) return { ok: false, reason: `network probe failed: unexpected output "${stdout.trim().split('\n')[0]?.slice(0, 80) ?? ''}"` };
-  if (j.internet === 'open') return { ok: false, reason: 'network probe connected to 1.1.1.1:443 directly; the network is not isolated (apple/container#2062)' };
+  if (j.internet === 'open') {
+    const via = typeof j.via === 'string' && PROBE_TARGETS.includes(j.via) ? j.via : PROBE_TARGETS[0];
+    return { ok: false, reason: `network probe connected to ${via} directly; the network is not isolated (apple/container#2062)` };
+  }
   return { ok: true, hostOpen: j.host === 'open' };
 }
 
@@ -473,7 +487,13 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
 /** Runs a program with its output appended to a log file; resolves its exit code (null when it could not start). */
 function runLogged(file: string, args: string[], log: string, env: NodeJS.ProcessEnv): Promise<number | null> {
   return new Promise((resolve) => {
-    const fd = openSync(log, 'a');
+    let fd: number;
+    try {
+      fd = openAppendNoFollow(log);
+    } catch {
+      resolve(null);
+      return;
+    }
     const child = spawn(file, args, { env, stdio: ['ignore', fd, fd] });
     closeSync(fd);
     child.on('error', () => resolve(null));

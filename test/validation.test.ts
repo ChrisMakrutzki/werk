@@ -833,14 +833,14 @@ describe('sandboxes', () => {
           writeFileSync(join(dir, 'NETS'), JSON.stringify([`${prefix}-7`, `${prefix}-9`, `${prefix}-10`, 'default', 'werk-other-9'].map((id) => ({ id }))));
           const c = await orphans(dir, env);
           assert.equal(c.warn, true);
-          assert.equal(c.detail, `orphaned: ${prefix}-8, ${prefix}-9, ${prefix}-10; remove with: container delete --force ${prefix}-8; container network delete ${prefix}-9 ${prefix}-10`);
+          assert.equal(c.detail, `orphaned: ${prefix}-8, network ${prefix}-9, network ${prefix}-10; remove with: container delete --force ${prefix}-8; container network delete ${prefix}-9 ${prefix}-10`);
         });
       });
       it('warns about a network alone', async () => {
         await withDir(async ({ dir, env }) => {
           const prefix = listing(dir, [], { 3: 'done' });
           tool(dir, 'container', `[ "$1" = list ] && { echo '[]'; exit 0; }; [ "$1" = network ] && [ "$2" = list ] && { echo '[{"id":"${prefix}-3"}]'; exit 0; }; exit 0`);
-          assert.equal((await orphans(dir, env)).detail, `orphaned: ${prefix}-3; remove with: container network delete ${prefix}-3`);
+          assert.equal((await orphans(dir, env)).detail, `orphaned: network ${prefix}-3; remove with: container network delete ${prefix}-3`);
         });
       });
       it('adds nothing for active jobs, and ignores other repos and unrelated containers', async () => {

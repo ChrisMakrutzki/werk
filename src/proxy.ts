@@ -1,6 +1,6 @@
 // The allowlisting HTTP(S) proxy werk runs on the host for sandboxed containers: CONNECT to port 443 of an allowed host, nothing else.
 
-import { appendFileSync } from 'node:fs';
+import { appendNoFollow } from './exec.js';
 import { connect as netConnect, createServer, isIP, type Server, type Socket } from 'node:net';
 
 export interface Proxy {
@@ -20,6 +20,9 @@ export interface ProxyOptions {
   connect?: (port: number, host: string) => Socket;
 }
 
+/** Dot-joined labels of letters, digits and inner dashes: nothing getaddrinfo or `net.connect` could read as anything else. */
+const DNS_NAME = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/;
+
 /** `host` lowercased without a trailing dot, as the allowlist sees it. */
 const normalise = (host: string): string => host.toLowerCase().replace(/\.$/, '');
 
@@ -27,7 +30,7 @@ const normalise = (host: string): string => host.toLowerCase().replace(/\.$/, ''
 export function allowed(host: string, port: number, list: string[]): boolean {
   if (port !== 443) return false;
   const h = normalise(host);
-  if (!h || h.startsWith('[') || isIP(h) !== 0) return false;
+  if (!DNS_NAME.test(h) || isIP(h) !== 0 || /^\d+$/.test(h.slice(h.lastIndexOf('.') + 1))) return false;
   return list.some((entry) => (entry.startsWith('*.') ? h.endsWith(entry.slice(1)) && h.length > entry.length - 1 : h === entry));
 }
 
@@ -56,7 +59,8 @@ export async function startProxy(o: ProxyOptions): Promise<Proxy> {
   const upstream = o.connect ?? ((port, host) => netConnect(port, host));
   const record = (verdict: 'allow' | 'deny', host: string, port: number): void => {
     try {
-      appendFileSync(o.log, `${new Date().toISOString()} ${verdict} ${host}:${port}\n`);
+      // The host is the client's text: only characters that cannot forge a line or a shell construct reach the log.
+      appendNoFollow(o.log, `${new Date().toISOString()} ${verdict} ${host.replace(/[^a-z0-9.*_-]/g, '?').slice(0, 253)}:${port}\n`);
     } catch {
       // a log that cannot be written never breaks the proxy
     }
@@ -107,9 +111,17 @@ export async function startProxy(o: ProxyOptions): Promise<Proxy> {
         return;
       }
       record('allow', shown, port);
-      const up = upstream(port, shown);
+      let up: Socket;
+      try {
+        up = upstream(port, shown);
+      } catch {
+        answer(c, '502 Bad Gateway');
+        return;
+      }
       sockets.add(up);
       up.on('close', () => sockets.delete(up));
+      c.on('close', () => up.destroy());
+      up.on('close', () => c.destroy());
       let connected = false;
       up.on('error', () => {
         if (connected) c.destroy();
@@ -122,8 +134,6 @@ export async function startProxy(o: ProxyOptions): Promise<Proxy> {
         if (rest.length) up.write(rest);
         c.pipe(up);
         up.pipe(c);
-        c.on('close', () => up.destroy());
-        up.on('close', () => c.destroy());
         c.resume();
       });
     };

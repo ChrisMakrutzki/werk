@@ -81,6 +81,7 @@ export function allowEntryProblem(h: string): string | null {
   if (h === '*' || name.includes('*')) return h === '*' ? 'a bare "*" would allow every host' : '"*" is only allowed as a leading "*."';
   const labels = name.split('.');
   if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l))) return 'not a valid DNS name';
+  if (/^\d+$/.test(labels.at(-1)!)) return 'the last label must not be all digits (an IP address in shorthand)';
   if (h.startsWith('*.') && labels.length < 2) return 'would match a whole top-level domain; use at least two labels';
   return null;
 }

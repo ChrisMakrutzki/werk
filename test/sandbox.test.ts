@@ -290,7 +290,7 @@ describe('sandbox allow', () => {
     assert.deepEqual(allow(['registry.yarnpkg.com', '*.githubusercontent.com'])().sandboxes.box!.allow, ['registry.yarnpkg.com', '*.githubusercontent.com']);
   });
   it('rejects IP literals, ports, schemes, paths, uppercase, wildcards that are too wide, and duplicates, naming the entry', () => {
-    for (const bad of ['1.2.3.4', '[::1]', '::1', 'host:443', 'https://x.com', 'x.com/path', 'Foo.com', '*', '*.com', 'a*.com', 'a..com', '-a.com']) {
+    for (const bad of ['1.2.3.4', '[::1]', '::1', 'host:443', 'https://x.com', 'x.com/path', 'Foo.com', '*', '*.com', 'a*.com', 'a..com', '-a.com', '2130706433', '127.1', '*.0.1', 'a.123']) {
       assert.throws(allow([bad]), (e: Error) => e.message.includes(`"${bad}"`) || e.message.includes(bad), bad);
     }
     assert.throws(allow(['a.com', 'b.com', 'a.com']), /duplicate allowed host "a\.com"/);
@@ -309,6 +309,12 @@ describe('parseProbe', () => {
   it('aborts on an open internet, naming apple/container#2062', () => {
     const v = parseProbe('{"internet":"open","host":"blocked"}');
     assert.ok(!v.ok && /connected to 1\.1\.1\.1:443 directly; the network is not isolated \(apple\/container#2062\)/.test(v.reason));
+  });
+  it('names the target that connected, the IPv6 one included', () => {
+    const v6 = parseProbe('{"internet":"open","via":"[2606:4700:4700::1111]:443","host":"blocked"}');
+    assert.ok(!v6.ok && v6.reason.startsWith('network probe connected to [2606:4700:4700::1111]:443 directly;'), JSON.stringify(v6));
+    const odd = parseProbe('{"internet":"open","via":"evil","host":"blocked"}');
+    assert.ok(!odd.ok && odd.reason.startsWith('network probe connected to 1.1.1.1:443 directly;'));
   });
   it('aborts on anything else', () => {
     for (const bad of ['', 'node: not found', '{"internet":"maybe","host":"blocked"}', '{"internet":"blocked"}', '[]', 'null']) {
