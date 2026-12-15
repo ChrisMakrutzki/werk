@@ -826,6 +826,23 @@ describe('sandboxes', () => {
           assert.match((await orphans(dir, env)).detail, new RegExp(`orphaned: ${prefix}-3;`));
         });
       });
+      it('lists orphaned job networks beside the containers, naming both fixes', async () => {
+        await withDir(async ({ dir, env }) => {
+          const prefix = listing(dir, ['PFX-8'], { 7: 'build', 8: 'done', 9: 'rejected' });
+          tool(dir, 'container', `[ "$1" = list ] && { cat "${dir}/LIST"; exit 0; }; [ "$1" = network ] && [ "$2" = list ] && { cat "${dir}/NETS"; exit 0; }; exit 0`);
+          writeFileSync(join(dir, 'NETS'), JSON.stringify([`${prefix}-7`, `${prefix}-9`, `${prefix}-10`, 'default', 'werk-other-9'].map((id) => ({ id }))));
+          const c = await orphans(dir, env);
+          assert.equal(c.warn, true);
+          assert.equal(c.detail, `orphaned: ${prefix}-8, network ${prefix}-9, network ${prefix}-10; remove with: container delete --force ${prefix}-8; container network delete ${prefix}-9 ${prefix}-10`);
+        });
+      });
+      it('warns about a network alone', async () => {
+        await withDir(async ({ dir, env }) => {
+          const prefix = listing(dir, [], { 3: 'done' });
+          tool(dir, 'container', `[ "$1" = list ] && { echo '[]'; exit 0; }; [ "$1" = network ] && [ "$2" = list ] && { echo '[{"id":"${prefix}-3"}]'; exit 0; }; exit 0`);
+          assert.equal((await orphans(dir, env)).detail, `orphaned: network ${prefix}-3; remove with: container network delete ${prefix}-3`);
+        });
+      });
       it('adds nothing for active jobs, and ignores other repos and unrelated containers', async () => {
         await withDir(async ({ dir, env }) => {
           listing(dir, ['PFX-7', 'werk-other-5', 'werk-other-5-spec', 'PFX-x-9', 'buildkit'], { 7: 'needs-human' });

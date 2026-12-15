@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, writeSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
 export class ExecError extends Error {
@@ -48,6 +48,31 @@ export function which(name: string, path = process.env.PATH ?? ''): string | nul
     }
   }
   return null;
+}
+
+/**
+ * Opens a log file for appending without following a symlink at the path, and only if it is a regular file. A container
+ * can replace a log in a folder it has mounted with a link to a host file; the host must not write through it.
+ */
+export function openAppendNoFollow(path: string): number {
+  const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+  return fd;
+}
+
+/** Appends text to a log file, as `openAppendNoFollow` opens it. */
+export function appendNoFollow(path: string, text: string): void {
+  const fd = openAppendNoFollow(path);
+  try {
+    writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** The first word of a shell command line, unquoted. */
