@@ -129,7 +129,7 @@ To run without a session, use `werk run` (`werk run --only 42` for one issue); s
 
 | Command | Does |
 |---|---|
-| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, repo git config (see Git and the agents), `gh` auth, repo and board; names every failure. Warns (`!`, exit code unchanged) about a reviewer flag with no meaning, and about a `conventions` file missing from the main checkout. |
+| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, repo git config (see Git and the agents), `gh` auth, repo and board; names every failure. Warns (`!`, exit code unchanged) about a reviewer flag with no meaning, and about a `conventions` file missing from the main checkout. For each sandbox a profile uses (see Sandboxes), it also checks the `container` CLI and system, the image, `CLAUDE_CODE_OAUTH_TOKEN` and the mount paths, and warns about an `env` name that is unset or a credential, and about more than 50,000 tracked files. |
 | `werk next [--only <issue>]` | Reconciles with the board and PR states (a `needs-human` card moved back to `ready` is resumed like `werk resume`), claims ready issues up to free slots, fetches `origin/<base>` (once) before it hands out an intake or spec action, prints the ready actions. It merges at most one PR per pass (`merge.auto`), and only one the gate passed on at the current base (see `ready-to-merge`). After that merge it rebases and gates at most one behind job, the one waiting longest, and none while another job is in `gate` after a behind return. An issue whose body says `Depends on #N` (several numbers may follow one phrase) is not claimed while any such issue is open or cannot be fetched; it stays `ready`, holds no slot, and `werk log` shows `waiting on #N`. With `limits.awaiting_review` set, no issue is claimed (fresh, restarted or back from `needs-info`) while that many jobs wait in `ready-to-merge` for a person to merge (those werk merges itself under `merge.auto` do not count; a PR merged or closed in the same pass frees its place); the issue stays `ready`, and `werk log` shows one `waiting on #12, #15: limits.awaiting_review (2) reached, PRs wait for a person`. Every action carries `return`, why the stage runs again (`gate`, `review`, `conflict`, `behind`, `carried`, `repro`, `mutation`, `round`, `rebased`) or `null` (`review`: reviewers asked for changes, or for their `should` findings to be fixed); a driver that continues an earlier agent adds a sentence naming it to the brief, so the agent re-reads its prompt file. |
 | `werk run [--only <issue>] [--once]` | Runs the driver loop without an agent session (see Drivers); `model` profiles need `[run] model_command`. Prints one line per job it touched, followed by its open findings. |
 | `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, changes nothing else. |
@@ -294,6 +294,39 @@ Codex (untested here):
 model_command = "codex exec --model {model} --full-auto --cd {worktree} - < {prompt_file}"
 ```
 
+### Sandboxes
+
+`[sandboxes.<name>]` tables configure container sandboxes (Apple `container`); a command profile names one with `sandbox = "<name>"`. **werk does not run anything in a sandbox yet: a sandboxed profile still runs on the host, exactly as it does without the key.** Do not treat it as contained. This version only parses and checks the configuration.
+
+```toml
+[sandboxes.agent]
+cpus = 4
+memory = "4G"
+env = ["NPM_TOKEN"]
+mounts = [{ path = "/opt/cache", readonly = true }]
+
+[agents.builder]
+command = "claude -p ..."
+sandbox = "agent"
+```
+
+A sandbox table is strict (an unknown key is a config error); its name is lowercase letters, digits and dashes. Keys:
+
+| key | default | rule |
+|---|---|---|
+| `runtime` | `"apple"` | only `"apple"` |
+| `image` | `werk-<repo>` | non-empty; `<repo>` is the basename of the project root (the main checkout), lowercased, each run of characters outside `a-z0-9._-` replaced by `-` |
+| `containerfile` | `".werk/Containerfile"` | a path inside the repo, relative to its root, as for `conventions`; doctor does not check that it exists |
+| `setup` | unset | non-empty; a command to run once per job container, e.g. `npm ci`; stored only for now |
+| `cpus` | unset (runtime default) | positive integer |
+| `memory` | unset (runtime default) | like `"4G"` or `"2048M"` |
+| `env` | `[]` | variable names, no duplicates. Names only: values never go in config, and are never passed as `-e NAME=value` (that puts secrets on argv; `container run -e NAME` passes an empty value) |
+| `mounts` | `[]` | tables `{ path, readonly }`: `path` absolute, no two the same; `readonly` defaults to `true` |
+
+Only a `command` profile takes `sandbox`: a `model` profile runs as the driver's subagent inside the host Claude Code and cannot be sandboxed, which includes model profiles run through `[run] model_command`. A name with no `[sandboxes.<name>]` table is a config error. `sandbox = ""` means none, so `.werk/config.local.toml` can switch sandboxing off for one person (TOML has no null); local config can also set `sandbox` and override any sandbox key, and arrays (`env`, `mounts`) replace.
+
+`werk doctor` checks each sandbox a profile uses (an unused table is not checked): `container` is on `PATH` and `container system status` succeeds; the image exists (`container image inspect`); every mount path exists; `CLAUDE_CODE_OAUTH_TOKEN` is set (its value is never printed). It warns when an `env` name is unset on the host, when `env` lists `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or `SSH_AUTH_SOCK` (werk pushes from the host, so the agent needs none), and when the repo has more than 50,000 tracked files: a container holds a host file descriptor per file it reads until it is removed (apple/container#1097), so run few sandboxed jobs at once.
+
 ### Verify
 
 A green gate runs the tests the builder may have written itself, so for `fix` and `feature` jobs werk also checks that the branch's tests fail without the change, and shows reviewers the existing tests the branch edited.
@@ -414,7 +447,7 @@ The check runs with `WERK_ISSUE` set to the issue number, so a project can apply
 
 ## Not yet
 
-Outside this version: sources other than GitHub Projects, and run metrics.
+Outside this version: sources other than GitHub Projects, run metrics, and running profiles in their sandboxes (the config and `werk doctor` checks exist; see Sandboxes).
 
 ## Development
 

@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { z } from 'zod';
 import { STATUSES } from './types.js';
@@ -42,6 +42,11 @@ const Profile = z
     model: z.string().optional(),
     command: z.string().optional(),
     resume: z.string().optional(),
+    /** A `[sandboxes.<name>]` table; "" means none, so a local config can switch it off. */
+    sandbox: z
+      .string()
+      .transform((s) => (s === '' ? undefined : s))
+      .optional(),
   })
   .strict()
   .superRefine((p, ctx) => {
@@ -51,8 +56,51 @@ const Profile = z
     if (p.resume !== undefined && p.command === undefined) {
       ctx.addIssue({ code: 'custom', path: ['resume'], message: '"resume" needs "command"' });
     }
+    if (p.sandbox !== undefined && p.command === undefined) {
+      ctx.addIssue({ code: 'custom', path: ['sandbox'], message: '"sandbox" needs "command": a model profile runs as the driver\'s subagent and cannot be sandboxed' });
+    }
   });
 export type Profile = z.infer<typeof Profile>;
+
+/** A path inside the repo, relative to its root: not absolute, no drive letter, no `..` segment. */
+const RepoPath = z.string().min(1).refine((p) => !isAbsolute(p) && !/^[a-zA-Z]:/.test(p) && !p.split(/[\\/]/).includes('..'), {
+  message: 'a path inside the repo, relative to its root',
+});
+
+const Mount = z
+  .object({
+    path: z.string().min(1).refine((p) => isAbsolute(p), { message: 'an absolute path' }),
+    readonly: z.boolean().default(true),
+  })
+  .strict();
+
+const Sandbox = z
+  .object({
+    runtime: z.literal('apple').default('apple'),
+    /** Unset: `werk-<repo>`, see `sandboxImage`. */
+    image: z.string().min(1).optional(),
+    containerfile: RepoPath.default('.werk/Containerfile'),
+    /** Run once per job container. */
+    setup: z.string().min(1).optional(),
+    cpus: z.number().int().positive().optional(),
+    memory: z.string().regex(/^[1-9]\d*[KMGTP]?$/i, 'memory like "4G" or "2048M"').optional(),
+    /** Names only; the values come from the host's environment and never sit in config. */
+    env: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'an environment variable name')).default([]),
+    mounts: z.array(Mount).default([]),
+  })
+  .strict()
+  .superRefine((s, ctx) => {
+    const dup = (items: string[], key: 'env' | 'mounts', what: string) => {
+      const seen = new Set<string>();
+      items.forEach((v, i) => {
+        if (seen.has(v)) ctx.addIssue({ code: 'custom', path: key === 'env' ? [key, i] : [key, i, 'path'], message: `duplicate ${what} "${v}"` });
+        seen.add(v);
+      });
+    };
+    dup(s.env, 'env', 'env name');
+    dup(s.mounts.map((m) => m.path), 'mounts', 'mount path');
+  });
+export type Sandbox = z.infer<typeof Sandbox>;
 
 const Stage = z.object({ agent: z.string(), skills: z.array(z.string()).default([]) }).strict();
 
@@ -122,14 +170,9 @@ export const Config = z
     concurrency: z.number().int().positive().default(3),
     runner: z.enum(['auto', 'pal', 'plain']).default('auto'),
     branch: z.string().default('{type}/{slug}-#{issue}'),
-    conventions: z
-      .array(
-        z.string().min(1).refine((p) => !isAbsolute(p) && !/^[a-zA-Z]:/.test(p) && !p.split(/[\\/]/).includes('..'), {
-          message: 'a path inside the repo, relative to its root',
-        }),
-      )
-      .default([]),
+    conventions: z.array(RepoPath).default([]),
     agents: z.record(z.string(), Profile),
+    sandboxes: z.record(z.string(), Sandbox).default({}),
     source: Source,
     gate: z.object({ command: z.string().min(1), timeout: Duration.default(20 * 60e3) }).strict(),
     verify: z
@@ -188,6 +231,15 @@ export const Config = z
     const has = (name: string) => Object.hasOwn(c.agents, name);
     for (const [stage, s] of Object.entries(c.stages)) {
       if (!has(s.agent)) ctx.addIssue({ code: 'custom', path: ['stages', stage, 'agent'], message: `no agent profile named "${s.agent}"` });
+    }
+    for (const name of Object.keys(c.sandboxes)) {
+      // checked here, not as a record key schema, which would report only "Invalid key in record"
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(name)) ctx.addIssue({ code: 'custom', path: ['sandboxes', name], message: 'sandbox name must be lowercase letters, digits and dashes' });
+    }
+    for (const [name, p] of Object.entries(c.agents)) {
+      if (p.sandbox !== undefined && !Object.hasOwn(c.sandboxes, p.sandbox)) {
+        ctx.addIssue({ code: 'custom', path: ['agents', name, 'sandbox'], message: `no sandbox named "${p.sandbox}"` });
+      }
     }
     const names = new Set<string>();
     c.reviewers.forEach((r, i) => {
@@ -252,6 +304,20 @@ export function loadConfig(root: string): Config {
   const hasLocal = existsSync(local);
   const raw = hasLocal ? deepMerge(readToml(main), readToml(local)) : readToml(main);
   return parseConfig(raw, hasLocal ? '.werk/config.toml with config.local.toml' : '.werk/config.toml');
+}
+
+/** The image a sandbox runs: its `image`, else `werk-<repo>` from the project root's name. */
+export function sandboxImage(_name: string, sandbox: Sandbox, root: string): string {
+  return sandbox.image ?? `werk-${basename(root).toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
+}
+
+/** The sandboxes some profile names, each with its profiles, in config order. */
+export function sandboxesInUse(config: Config): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const [name, p] of Object.entries(config.agents)) {
+    if (p.sandbox !== undefined) out.set(p.sandbox, [...(out.get(p.sandbox) ?? []), name]);
+  }
+  return out;
 }
 
 export function profileFor(config: Config, name: string): Profile {
