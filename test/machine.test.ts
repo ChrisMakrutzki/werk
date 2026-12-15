@@ -700,6 +700,31 @@ const rows: Row[] = [
     check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.match(j.reason!, /lint/)),
   },
   {
+    name: 'issue-closed (not completed) from needs-info → rejected, no effects',
+    from: job('needs-info', { reason: 'Which page?' }),
+    event: { type: 'issue-closed', completed: false },
+    to: 'rejected',
+    effects: [],
+    check: (j) => assert.equal(j.reason, 'issue #7 was closed without being completed'),
+  },
+  {
+    name: 'issue-closed (completed) from needs-info → done',
+    from: job('needs-info'),
+    event: { type: 'issue-closed', completed: true },
+    to: 'done',
+    effects: [],
+    check: (j) => assert.equal(j.reason, 'issue #7 was closed as completed'),
+  },
+  { name: 'issue-closed from spec-review → rejected', from: job('spec-review'), event: { type: 'issue-closed', completed: false }, to: 'rejected', effects: [] },
+  {
+    name: 'issue-closed from needs-human without a PR → rejected, the worktree stays',
+    from: job('needs-human', { left: 'build', worktree: '/w' }),
+    event: { type: 'issue-closed', completed: false },
+    to: 'rejected',
+    effects: [],
+    check: (j) => (assert.equal(j.left, undefined), assert.equal(j.worktree, '/w')),
+  },
+  {
     name: 'resume → the stage it left, counters reset',
     from: job('needs-human', { left: 'gate', worktree: '/w', counters: { gate_attempts: 3, review_rounds: 1 } }),
     event: { type: 'resume' },
@@ -1315,6 +1340,12 @@ describe('transition', () => {
     assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
   });
 
+  it('rejects issue-closed outside the waits before a PR', () => {
+    const closed = { type: 'issue-closed', completed: false } as const;
+    for (const stage of ['build', 'ready-to-merge', 'done'] as const) assert.throws(() => transition(job(stage), closed, cfg), TransitionError, stage);
+    assert.throws(() => transition(job('needs-human', { left: 'ready-to-merge', worktree: '/w', pr: { number: 4, url: 'u' } }), closed, cfg), TransitionError);
+  });
+
   it('rejects a review event missing an advisory reviewer that did not fail', () => {
     const j = job('review', { review: { verdicts: {}, pending: ['code', 'perf'] } });
     assert.throws(() => transition(j, { type: 'review', results: { code: approve } }, advCfg), /missing for: perf/);
@@ -1339,6 +1370,12 @@ describe('remove-sandbox', () => {
 
   it('follows the comment on an intake reject', () => {
     assert.deepEqual(types(transition(job('intake'), rejected, boxed).effects), ['comment', 'remove-sandbox']);
+  });
+
+  it('is the only effect of issue-closed', () => {
+    const closed = { type: 'issue-closed', completed: false } as const;
+    assert.deepEqual(types(transition(job('needs-info'), closed, boxed).effects), ['remove-sandbox']);
+    assert.deepEqual(types(transition(job('needs-info'), closed, cfg).effects), []);
   });
 
   it('is never emitted when no profile has a sandbox', () => {

@@ -17,6 +17,8 @@ export type Event =
   | { type: 'conflict' }
   | { type: 'behind'; /** werk rebased the branch cleanly itself; `from` is the head before. */ rebased?: { from: string } }
   | { type: 'closed' }
+  /** The issue of a job waiting on a person, before any PR, was closed. */
+  | { type: 'issue-closed'; completed: boolean }
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
   /** An agent was given up: `werk run` stopped it (stalled or looping), or `werk next` found its prompt file replaced. */
@@ -111,6 +113,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   'checks-failed': ['ready-to-merge'],
   stopped: ['intake', 'spec', 'build', 'review'],
   resume: ['needs-human'],
+  'issue-closed': ['needs-info', 'spec-review', 'needs-human'],
 };
 
 export function branchName(template: string, issue: number, intake: IntakeResult): string {
@@ -436,6 +439,14 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
 
     case 'stopped':
       needsHuman(job, job.stage, event.reason);
+      break;
+
+    case 'issue-closed':
+      if (job.pr) throw new TransitionError(`issue #${job.issue} has a pull request; a closed issue does not end it`);
+      delete job.left;
+      job.stage = event.completed ? 'done' : 'rejected';
+      job.reason = `issue #${job.issue} was closed ${event.completed ? 'as completed' : 'without being completed'}`;
+      if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       break;
 
     case 'resume': {
