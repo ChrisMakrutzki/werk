@@ -607,9 +607,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     const warnings = await removeJobSandbox(o.root, o.issue, env, foreign);
     if (mountRace && warnings.some((w) => w.includes(`could not remove container ${name}`))) {
       try {
-        mkdirSync(dirname(marker), { recursive: true, mode: 0o700 });
-        rmSync(marker, { force: true });
-        writeFileSync(marker, reason, { flag: 'wx', mode: 0o600 });
+        writeEnvFile(marker, reason);
         warnings.push(`${name} will not be reused until it is deleted`);
       } catch (e) {
         warnings.push(`could not mark ${name} as unsafe (${marker}): ${(e as Error).message}`);
@@ -623,7 +621,11 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   if (markerExists(marker)) {
     const w = await deleteContainer(bin, name, env);
     if (w) throw new SandboxRefusal(`container ${name} may hold a swapped mount and could not be removed: ${w}; remove it with container delete --force ${name}`);
-    rmSync(marker, { force: true });
+    try {
+      rmSync(marker, { force: true });
+    } catch (e) {
+      throw new SandboxRefusal(`could not remove ${marker}: ${(e as Error).message}`);
+    }
   }
   mkdirSync(dirname(verifyDir(o.root, o.issue)), { recursive: true });
   const state = await containerState(bin, name, env);
