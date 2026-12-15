@@ -51,6 +51,17 @@ describe('planSandboxBuild', () => {
     assert.ok('steps' in plan);
     assert.deepEqual(plan.steps.map((s) => s.sandbox), [undefined, 'b']);
   });
+  it('refuses root, whatever the config says', () => {
+    touch('.werk/Containerfile');
+    const uid = planSandboxBuild(withSandboxes({ a: {} }), root, shipped, 0, 20);
+    assert.ok('error' in uid && uid.kind === 'usage' && /root/.test(uid.error) && /uid 0/.test(uid.error), JSON.stringify(uid));
+    const gid = planSandboxBuild(withSandboxes({ a: {} }), root, shipped, 501, 0);
+    assert.ok('error' in gid && gid.kind === 'usage' && /root/.test(gid.error) && /gid 0/.test(gid.error), JSON.stringify(gid));
+    const both = planSandboxBuild(withSandboxes({ a: {} }), root, shipped, 0, 0);
+    assert.ok('error' in both && /uid 0/.test(both.error), JSON.stringify(both));
+    const bare = planSandboxBuild(config(), root, shipped, 0, 0);
+    assert.ok('error' in bare && bare.kind === 'usage' && /root/.test(bare.error), JSON.stringify(bare));
+  });
   it('errors, naming the problem', () => {
     assert.deepEqual(planSandboxBuild(config(), root, shipped, 1, 2), { error: 'no [sandboxes] in the config', kind: 'usage' });
     const unknown = planSandboxBuild(withSandboxes({ a: {}, b: {} }), root, shipped, 1, 2, 'nope');
