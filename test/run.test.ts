@@ -36,6 +36,18 @@ case "$name" in
   build)
     # A marker file holding an issue number applies only to that issue's build.
     scoped() { [ ! -s "$FIXTURE/$1" ] || echo "$result" | grep -q "#$(cat "$FIXTURE/$1")/"; }
+    # hold-build (an issue number) orders two parallel builds: that issue's build says it started, then waits (up to 10 s) until werk
+    # journaled the other build's invalid report; the swapping build waits for that start before it swaps, so no loop pass runs in between.
+    if [ -e "$FIXTURE/hold-build" ]; then
+      if scoped hold-build; then
+        touch "$FIXTURE/build-started.$(cat "$FIXTURE/hold-build")"
+        i=0
+        until grep -q '"issue":7,"kind":"report","stage":"build","valid":false' "$FIXTURE/../.werk/state/journal.jsonl" 2>/dev/null || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
+      elif [ -e "$FIXTURE/swap-prompt" ] && scoped swap-prompt; then
+        i=0
+        until [ -e "$FIXTURE/build-started.$(cat "$FIXTURE/hold-build")" ] || [ $i -ge 200 ]; do sleep 0.05; i=$((i + 1)); done
+      fi
+    fi
     if [ -e "$FIXTURE/swap-prompt" ] && scoped swap-prompt; then rm -f "$prompt"; ln -s "$FIXTURE/victim" "$prompt"; fi
     if { [ -e "$FIXTURE/always-invalid" ] && scoped always-invalid; } || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
       echo '{"verdict":"done"}' > "$result"
@@ -381,6 +393,8 @@ describe('werk run', () => {
     writeFileSync(join(fixture, 'victim'), 'precious\n');
     writeFileSync(join(fixture, 'always-invalid'), '7');
     writeFileSync(join(fixture, 'swap-prompt'), '7');
+    // #8's build waits for werk to handle #7's rejection, and #7 swaps only once #8's build runs: no loop pass between swap and refusal.
+    writeFileSync(join(fixture, 'hold-build'), '8');
     const r = werk('run');
     assert.equal(r.code, 1, r.err);
     assert.doesNotMatch(r.err, /at .*\.js:\d+|Uncaught|TypeError/);
@@ -392,6 +406,10 @@ describe('werk run', () => {
     assert.match(r.err, /#8 build: reported, now /);
     assert.equal(stage(7), 'build');
     assert.notEqual(stage(8), 'build');
+    // The handshake held: #8's build started, and #7's rejection was journaled before #8's report.
+    assert.ok(existsSync(join(fixture, 'build-started.8')));
+    const reports = journal().filter((e) => e.kind === 'report' && e.stage === 'build');
+    assert.deepEqual(reports.map((e) => (e.kind === 'report' ? [e.issue, e.valid] : null)), [[7, false], [8, true]]);
     // The summary still printed.
     assert.match(r.out, /^#7 build/m);
   });
