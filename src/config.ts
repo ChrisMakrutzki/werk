@@ -306,9 +306,19 @@ export function loadConfig(root: string): Config {
   return parseConfig(raw, hasLocal ? '.werk/config.toml with config.local.toml' : '.werk/config.toml');
 }
 
+/** The project root's name as sandbox names use it: lowercased, each run of characters outside `a-z0-9._-` a dash. */
+export function repoSlug(root: string): string {
+  return basename(root).toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+}
+
 /** The image a sandbox runs: its `image`, else `werk-<repo>` from the project root's name. */
 export function sandboxImage(_name: string, sandbox: Sandbox, root: string): string {
-  return sandbox.image ?? `werk-${basename(root).toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`;
+  return sandbox.image ?? `werk-${repoSlug(root)}`;
+}
+
+/** Whether some agent profile runs in a sandbox. */
+export function usesSandbox(config: Pick<Config, 'agents'>): boolean {
+  return Object.values(config.agents).some((p) => p.sandbox !== undefined);
 }
 
 /** The sandboxes some profile names, each with its profiles, in config order. */

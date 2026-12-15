@@ -89,6 +89,25 @@ describe('usage', () => {
     }
   });
 
+  it('reads only the given config dir when a job has its own', () => {
+    const mine = mkdtempSync(join(tmpdir(), 'werk-claude-'));
+    const users = mkdtempSync(join(tmpdir(), 'werk-claude-'));
+    const wt = '/work/wt';
+    for (const [dir, name] of [[mine, 'own.jsonl'], [users, 'users.jsonl']] as const) {
+      mkdirSync(claudeProjectDir(wt, dir), { recursive: true });
+      writeFileSync(join(claudeProjectDir(wt, dir), name), '');
+    }
+    process.env.CLAUDE_CONFIG_DIR = users;
+    try {
+      assert.deepEqual(findTranscripts({ root: '/work', cwd: wt, worktreeScan: true, configDir: mine }), [join(claudeProjectDir(wt, mine), 'own.jsonl')]);
+      assert.deepEqual(findTranscripts({ root: '/work', cwd: wt, session: 'own', worktreeScan: false, configDir: mine }), [join(claudeProjectDir(wt, mine), 'own.jsonl')]);
+      assert.deepEqual(findTranscripts({ root: '/work', cwd: wt, session: 'users', worktreeScan: false, configDir: mine }), [], 'a session in the user\'s dir is not looked for');
+      assert.deepEqual(findTranscripts({ root: '/work', cwd: wt, worktreeScan: true }), [join(claudeProjectDir(wt, users), 'users.jsonl')]);
+    } finally {
+      delete process.env.CLAUDE_CONFIG_DIR;
+    }
+  });
+
   it('writes counts short', () => {
     assert.deepEqual([950, 6000, 12_345, 340_000, 999_600, 1_234_567, 23_000_000].map(formatTokens), ['950', '6k', '12.3k', '340k', '1M', '1.2M', '23M']);
     const text = line({ at: '2026-12-12T10:00:00Z', issue: 7, kind: 'report', stage: 'build', valid: true, usage: { tokens: 6000, cost_usd: 0.42, source: 'file' } });

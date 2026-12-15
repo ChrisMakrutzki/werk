@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { planSandboxBuild, SHIPPED_SANDBOX } from '../src/sandbox.js';
+import { repoSlug, sandboxImage } from '../src/config.js';
+import { claudeConfigDir, containerName, envFileContent, envFilePath, execArgs, jobRunArgs, oneShotArgs, oneShotName, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -188,5 +189,83 @@ describe('shipped sandbox files', () => {
   it('has a starter Containerfile that builds on werk-base', () => {
     assert.match(read('skills/werk-setup/Containerfile.example'), /^(#.*\n)*FROM werk-base$/m);
     assert.ok(read('skills/werk-setup/Containerfile.example').split('\n').find((l) => !l.startsWith('#') && l.trim())!.startsWith('FROM werk-base'));
+  });
+});
+
+describe('container names', () => {
+  it('derive from the project root, shared with the image name', () => {
+    assert.equal(repoSlug('/home/me/My Repo!'), 'my-repo-');
+    assert.equal(containerName('/p/My Repo', 7), 'werk-my-repo-7');
+    assert.equal(volumeName('/p/werk', 7), 'werk-werk-7-node_modules');
+    assert.equal(oneShotName('/p/werk', 7, 'intake'), 'werk-werk-7-intake');
+    const box = withSandboxes({ box: {} }).sandboxes.box!;
+    assert.equal(sandboxImage('box', box, '/p/My Repo'), `werk-${repoSlug('/p/My Repo')}`);
+    assert.equal(envFilePath('/p/werk', 7), '/p/werk/.werk/state/7/container.env');
+    assert.equal(envFilePath('/p/werk', 7, 'spec'), '/p/werk/.werk/state/7/container.spec.env');
+    assert.equal(claudeConfigDir('/p/werk', 7), '/p/werk/.werk/state/7/claude');
+  });
+});
+
+describe('container argv', () => {
+  const sandbox = { cpus: 2, memory: '4G', mounts: [{ path: '/opt/cache', readonly: true }, { path: '/opt/out', readonly: false }] };
+  const job = { name: 'werk-w-7', volume: 'werk-w-7-node_modules', envFile: '/r/.werk/state/7/container.env', image: 'werk-w', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude' };
+  const bind = (p: string, ro = false) => ['--mount', `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`];
+
+  it('starts the job container detached with every mount at its host path', () => {
+    assert.deepEqual(jobRunArgs(job), [
+      'run', '-d', '--name', 'werk-w-7', '--env-file', '/r/.werk/state/7/container.env', '--cpus', '2', '--memory', '4G',
+      ...bind('/wt/w-7'), ...bind('/r/.git'), ...bind('/r/.git/hooks', true), ...bind('/r/.git/info', true),
+      ...bind('/r/.werk/state/7/claude'), ...bind('/opt/cache', true), ...bind('/opt/out'),
+      '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules',
+      'werk-w', 'sleep', 'infinity',
+    ]);
+  });
+
+  it('leaves the git mounts and unset limits out', () => {
+    const args = jobRunArgs({ ...job, commonDir: undefined, sandbox: { mounts: [] } });
+    assert.deepEqual(args, ['run', '-d', '--name', 'werk-w-7', '--env-file', job.envFile, ...bind('/wt/w-7'), ...bind(job.configDir), '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules', 'werk-w', 'sleep', 'infinity']);
+  });
+
+  it('refuses a mount path with a comma', () => {
+    assert.throws(() => jobRunArgs({ ...job, sandbox: { mounts: [{ path: '/a,b', readonly: true }] } }), SandboxRefusal);
+  });
+
+  it('execs a shell command in the job container with the env file', () => {
+    assert.deepEqual(execArgs('werk-w-7', '/f.env', '/wt/w-7', 'echo hi'), ['exec', '--env-file', '/f.env', '-w', '/wt/w-7', 'werk-w-7', 'sh', '-c', 'echo hi']);
+  });
+
+  it('runs a one-shot with the checkout read-only and the job state read-write', () => {
+    const args = oneShotArgs({ name: 'werk-w-7-spec', envFile: '/r/.werk/state/7/container.spec.env', image: 'werk-w', sandbox, root: '/r', stateDir: '/r/.werk/state/7', command: 'agent x' });
+    assert.deepEqual(args, [
+      'run', '--rm', '--name', 'werk-w-7-spec', '--env-file', '/r/.werk/state/7/container.spec.env', '-w', '/r', '--cpus', '2', '--memory', '4G',
+      ...bind('/r', true), ...bind('/r/.werk/state/7'), ...bind('/opt/cache', true), ...bind('/opt/out'),
+      'werk-w', 'sh', '-c', 'agent x',
+    ]);
+  });
+});
+
+describe('env file content', () => {
+  const git = { name: 'Ada', email: 'ada@example.com' };
+  const host = { CLAUDE_CODE_OAUTH_TOKEN: 'tok', GH_TOKEN: 'gh', GITHUB_TOKEN: 'gh2', SSH_AUTH_SOCK: '/sock', HOME: '/home/x', PATH: '/bin', EXTRA: 'e1' };
+
+  it('holds exactly the allowed keys, whatever else the host has set', () => {
+    assert.equal(
+      envFileContent({ env: [] }, host, git, '/c'),
+      'CLAUDE_CODE_OAUTH_TOKEN=tok\nGIT_AUTHOR_NAME=Ada\nGIT_AUTHOR_EMAIL=ada@example.com\nGIT_COMMITTER_NAME=Ada\nGIT_COMMITTER_EMAIL=ada@example.com\nCLAUDE_CONFIG_DIR=/c\n',
+    );
+  });
+
+  it('adds the listed names that are set on the host', () => {
+    const lines = envFileContent({ env: ['EXTRA', 'UNSET_ONE'] }, host, git, '/c').trim().split('\n');
+    assert.equal(lines.at(-1), 'EXTRA=e1');
+    assert.equal(lines.length, 7);
+  });
+
+  it('refuses a missing token, a missing git identity and a newline in a value', () => {
+    assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c'), /CLAUDE_CODE_OAUTH_TOKEN/);
+    assert.throws(() => envFileContent({ env: [] }, host, { email: 'a@b' }, '/c'), /user\.name/);
+    assert.throws(() => envFileContent({ env: [] }, host, { name: 'Ada' }, '/c'), /user\.email/);
+    assert.throws(() => envFileContent({ env: [] }, host, { ...git, name: 'Ada\nEvil=1' }, '/c'), /GIT_AUTHOR_NAME contains a newline/);
+    assert.throws(() => envFileContent({ env: ['EXTRA'] }, { ...host, EXTRA: 'a\r\nb' }, git, '/c'), /EXTRA contains a newline/);
   });
 });

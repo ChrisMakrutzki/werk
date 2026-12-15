@@ -83,11 +83,11 @@ function files(dir: string, test: (name: string) => boolean): string[] {
  * found there is looked for in every project folder, for a driver that started elsewhere. Without one that
  * exists, a build's are every session in its worktree, the builder's subagents' included.
  */
-export function findTranscripts(opts: { root: string; cwd: string; session?: string | null; worktreeScan: boolean }): string[] {
+export function findTranscripts(opts: { root: string; cwd: string; session?: string | null; worktreeScan: boolean; /** Replaces `CLAUDE_CONFIG_DIR` and `~/.claude` for every lookup: a sandboxed job's own. */ configDir?: string }): string[] {
   if (opts.session) {
-    const own = join(claudeProjectDir(opts.cwd), `${opts.session}.jsonl`);
+    const own = join(claudeProjectDir(opts.cwd, opts.configDir), `${opts.session}.jsonl`);
     if (existsSync(own)) return [own];
-    const driver = claudeProjectDir(opts.root);
+    const driver = claudeProjectDir(opts.root, opts.configDir);
     for (const dir of files(driver, (f) => !f.endsWith('.jsonl'))) {
       const sub = join(dir, 'subagents', `agent-${opts.session}.jsonl`);
       if (existsSync(sub)) return [sub];
@@ -102,7 +102,7 @@ export function findTranscripts(opts: { root: string; cwd: string; session?: str
     }
   }
   if (!opts.worktreeScan) return [];
-  const dir = claudeProjectDir(opts.cwd);
+  const dir = claudeProjectDir(opts.cwd, opts.configDir);
   return [...files(dir, (f) => f.endsWith('.jsonl')), ...files(dir, (f) => !f.endsWith('.jsonl')).flatMap((d) => files(join(d, 'subagents'), (f) => f.endsWith('.jsonl')))];
 }
 

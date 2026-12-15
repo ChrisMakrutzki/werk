@@ -4,7 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
-import { type Config, type Profile, profileFor } from './config.js';
+import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
@@ -15,6 +15,7 @@ import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
+import { claudeConfigDir, containerName, removeJobSandbox } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
@@ -150,6 +151,9 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
       return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
       return ctx.forge.merge(job.pr!.number);
+    case 'remove-sandbox':
+      for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: #${n}: ${w}`);
+      return;
     case 'remove-worktree':
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
@@ -185,6 +189,7 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect, filed?: number): Extract<Jou
     case 'file-issue':
       return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(filed !== undefined ? { filed } : {}) };
     case 'comment':
+    case 'remove-sandbox':
       return { kind: 'effect', effect: e.type };
   }
 }
@@ -228,6 +233,8 @@ export interface AgentSpec {
   model?: string;
   command?: string;
   resume?: string;
+  /** The `[sandboxes.<name>]` the command runs in; only `werk run` runs it, in a container. */
+  sandbox?: string;
 }
 
 export interface Action {
@@ -285,7 +292,7 @@ function fill(line: string, vars: Record<string, string>): string {
 
 export function agentSpec(name: string, p: Profile, vars: Record<string, string>, session: string | null): AgentSpec {
   if (p.model !== undefined) return { profile: name, model: p.model };
-  const spec: AgentSpec = { profile: name, command: fill(p.command!, vars) };
+  const spec: AgentSpec = { profile: name, command: fill(p.command!, vars), ...(p.sandbox !== undefined ? { sandbox: p.sandbox } : {}) };
   if (p.resume && session) spec.resume = fill(p.resume, { ...vars, session });
   return spec;
 }
@@ -729,7 +736,8 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session
   if (!started) return undefined;
   const cwd = job.worktree ?? ctx.root;
   const sess = session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
-  const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined });
+  const sandboxed = started.kind === 'started' && started.profile !== undefined && ctx.config.agents[started.profile]?.sandbox !== undefined;
+  const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined, ...(sandboxed ? { configDir: claudeConfigDir(ctx.root, job.issue) } : {}) });
   return transcriptUsage(paths, Date.parse(started.at), Date.now()) ?? undefined;
 }
 
@@ -1357,6 +1365,10 @@ async function dropJob(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: n
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     const steps: string[] = [];
+    if (usesSandbox(ctx.config)) {
+      steps.push(`remove container ${containerName(ctx.root, n)}`);
+      if (!dryRun) for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: #${n}: ${w}`);
+    }
     if (job.worktree) steps.push(await ctx.worktrees.remove(job.worktree, job.branch, { dryRun, deleteBranch: false }));
     steps.push(`clear state for #${n}`);
     if (!dryRun) {

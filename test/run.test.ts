@@ -2,11 +2,12 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { repoSlug } from '../src/config.js';
 import { continueBrief, freshBrief } from '../src/engine.js';
 import { describe as describeEntry, type JournalEntry } from '../src/journal.js';
 
@@ -34,7 +35,10 @@ case "$name" in
       echo '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}' > "$result"
     fi ;;
   review.code)
-    if [ -e "$FIXTURE/should-finding" ]; then
+    if [ -e "$FIXTURE/changes-once" ]; then
+      rm "$FIXTURE/changes-once"
+      echo '{"verdict":"changes","findings":[{"file":"src/a.ts","line":4,"severity":"must","summary":"fix it"}]}' > "$result"
+    elif [ -e "$FIXTURE/should-finding" ]; then
       echo '{"verdict":"approve","findings":[{"file":"src/a.ts","line":4,"severity":"should","summary":"name it better"}]}' > "$result"
     else
       echo '{"verdict":"approve","findings":[]}' > "$result"
@@ -100,6 +104,48 @@ if (cmd === 'wait') {
 } else if (cmd !== 'send' && cmd !== 'read') out({ ok: false, error: 'unknown ' + cmd }, 1);
 `;
 
+/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers and volumes under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` and `run --rm`. */
+const FAKE_CONTAINER = `const fs = require('fs');
+const path = require('path');
+const cp = require('child_process');
+const F = process.env.FIXTURE;
+const D = path.join(F, 'container');
+fs.mkdirSync(path.join(D, 'containers'), { recursive: true });
+fs.mkdirSync(path.join(D, 'volumes'), { recursive: true });
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.CONTAINER_LOG, JSON.stringify(args) + '\\n');
+const e = args.indexOf('--env-file');
+if (e >= 0) {
+  const f = args[e + 1];
+  fs.appendFileSync(process.env.CONTAINER_LOG + '.envs', JSON.stringify({ cmd: args[0], file: f, mode: (fs.statSync(f).mode & 0o777).toString(8), content: fs.readFileSync(f, 'utf8') }) + '\\n');
+}
+const fail = (m) => { console.error(m); process.exit(1); };
+const flag = (n) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
+const box = (n) => path.join(D, 'containers', n);
+const shell = () => {
+  const r = cp.spawnSync('sh', ['-c', args[args.length - 1]], { cwd: flag('-w'), stdio: 'inherit' });
+  process.exit(r.status === null ? 143 : r.status);
+};
+const [cmd, sub] = args;
+if (cmd === 'run' && args.includes('-d')) {
+  if (fs.existsSync(box(flag('--name')))) fail('exists');
+  fs.writeFileSync(box(flag('--name')), JSON.stringify({ status: 'running' }));
+} else if (cmd === 'run') shell();
+else if (cmd === 'exec') {
+  if (!fs.existsSync(box(args[args.indexOf('-w') + 2]))) fail('container not found');
+  shell();
+} else if (cmd === 'inspect') {
+  if (!fs.existsSync(box(sub))) fail('container not found: ' + sub);
+  console.log(JSON.stringify([{ status: JSON.parse(fs.readFileSync(box(sub), 'utf8')).status, configuration: { id: sub } }]));
+} else if (cmd === 'delete') fs.rmSync(box(args[args.length - 1]), { force: true });
+else if (cmd === 'volume') {
+  const v = path.join(D, 'volumes', args[2]);
+  if (sub === 'create') fs.writeFileSync(v, '');
+  else if (sub === 'delete') fs.rmSync(v, { force: true });
+  else if (sub === 'inspect' && !fs.existsSync(v)) fail('volume not found');
+} else if (cmd === 'list') console.log(JSON.stringify(fs.readdirSync(path.join(D, 'containers')).map((id) => ({ status: 'running', configuration: { id } }))));
+`;
+
 const palConfig = () =>
   config()
     .replace('concurrency = 2', 'concurrency = 2\nrunner = "pal"')
@@ -154,13 +200,18 @@ function setup(cfg = config()) {
   writeFileSync(join(root, 'bin', 'werk'), `#!/bin/sh\nexec "${process.execPath}" "${CLI}" "$@"\n`);
   writeFileSync(join(root, 'bin', 'stub-agent'), STUB);
   writeFileSync(join(root, 'bin', 'pal.js'), FAKE_PAL);
+  writeFileSync(join(root, 'bin', 'container.js'), FAKE_CONTAINER);
+  writeFileSync(join(root, 'bin', 'container'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'container.js')}" "$@"\n`);
+  chmodSync(join(root, 'bin', 'container'), 0o755);
   writeFileSync(join(root, 'bin', 'pal'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'pal.js')}" "$@"\n`);
   chmodSync(join(root, 'bin', 'pal'), 0o755);
   chmodSync(join(root, 'bin', 'werk'), 0o755);
   chmodSync(join(root, 'bin', 'stub-agent'), 0o755);
 }
 
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, WERK_PAL_POLL_MS: '50' });
+/** Extra variables for the next werk processes; reset after each test. */
+let extraEnv: Record<string, string> = {};
+const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), WERK_PAL_POLL_MS: '50', ...extraEnv });
 
 function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -193,6 +244,7 @@ const sessions = (n: number): string | undefined =>
 
 beforeEach(() => setup());
 afterEach(() => {
+  extraEnv = {};
   for (const p of procs.splice(0)) p.kill('SIGKILL');
   rmSync(root, { recursive: true, force: true });
 });
@@ -649,6 +701,263 @@ describe('continuation brief', () => {
   });
   it('tells a continued builder that werk removed its result file', () => {
     for (const k of ['gate', 'review', 'conflict', 'behind', 'carried', 'repro', 'mutation'] as const) assert.ok(continueBrief({ ...a, return: k }).includes('werk removed your previous result file, so write it again'), k);
+  });
+});
+
+describe('werk run, sandboxed profiles', () => {
+  const TOKEN = 'tok-sekrit-123';
+  const sandboxed = (setup = 'echo setup >> "$FIXTURE/setup.log"') =>
+    config()
+      .replace('command = "stub-agent {result_file} {prompt_file}"', 'command = "stub-agent {result_file} {prompt_file}"\nsandbox = "box"') +
+    `\n[sandboxes.box]\nsetup = ${JSON.stringify(setup)}\n`;
+  const calls = (): string[][] => (existsSync(join(root, 'container.log')) ? readFileSync(join(root, 'container.log'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
+  const envs = (): { cmd: string; file: string; mode: string; content: string }[] =>
+    existsSync(join(root, 'container.log.envs')) ? readFileSync(join(root, 'container.log.envs'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const name = (n: number, suffix = '') => `werk-${repoSlug(root)}-${n}${suffix}`;
+  const verb = (v: string, ...rest: string[]) => calls().filter((c) => c[0] === v && rest.every((r, i) => c[1 + i] === r));
+  const runD = () => calls().filter((c) => c[0] === 'run' && c.includes('-d'));
+  const runRm = () => calls().filter((c) => c[0] === 'run' && c.includes('--rm'));
+  const execs = () => calls().filter((c) => c[0] === 'exec');
+  const state = (n: number, f: string) => join(root, '.werk', 'state', String(n), f);
+  const bind = (p: string, ro = false) => `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`;
+  const sleepUntil = async (ok: () => boolean) => {
+    for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 100));
+  };
+
+  beforeEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed());
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
+    extraEnv = { CLAUDE_CODE_OAUTH_TOKEN: TOKEN, GIT_CONFIG_GLOBAL: join(root, 'gitconfig'), GH_TOKEN: 'ghp_nope', GITHUB_TOKEN: 'ghs_nope', SSH_AUTH_SOCK: '/tmp/agent.sock' };
+  });
+
+  it('walks an issue to ready-to-merge: one-shots for intake and spec, one job container for build and review', () => {
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const wt = worktree(7);
+
+    const shots = runRm();
+    assert.deepEqual(shots.map((c) => c[c.indexOf('--name') + 1]), [name(7, '-intake'), name(7, '-spec')]);
+    for (const c of shots) {
+      assert.ok(c.includes(`--env-file`));
+      assert.equal(c[c.indexOf('-w') + 1], root);
+      const mounts = c.filter((_, i) => c[i - 1] === '--mount');
+      assert.deepEqual(mounts, [bind(root, true), bind(join(root, '.werk', 'state', '7'))]);
+      assert.deepEqual(c.slice(-3, -1), ['sh', '-c']);
+      assert.match(c.at(-1)!, /^stub-agent /);
+    }
+
+    const [up, ...more] = runD();
+    assert.equal(more.length, 0, 'one run -d');
+    assert.equal(up![up!.indexOf('--name') + 1], name(7));
+    assert.deepEqual(up!.slice(-3), [`werk-${repoSlug(root)}`, 'sleep', 'infinity']);
+    assert.deepEqual(up!.filter((_, i) => up![i - 1] === '--mount'), [bind(wt), bind(join(root, '.werk', 'state', '7', 'claude'))], 'a fixture worktree has no git mounts');
+    assert.deepEqual(up!.filter((_, i) => up![i - 1] === '-v'), [`${name(7)}-node_modules:${join(wt, 'node_modules')}`]);
+    assert.deepEqual(verb('volume', 'create'), [['volume', 'create', `${name(7)}-node_modules`]]);
+
+    const envFile = state(7, 'container.env');
+    const ex = execs();
+    const setupCalls = ex.filter((c) => c.at(-1)!.startsWith('echo setup'));
+    assert.deepEqual(setupCalls, [['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c', 'echo setup >> "$FIXTURE/setup.log"']]);
+    assert.equal(readFileSync(join(fixture, 'setup.log'), 'utf8'), 'setup\n');
+    const agents = ex.filter((c) => c.at(-1)!.startsWith('stub-agent '));
+    assert.equal(agents.length, 2, 'build and review');
+    for (const c of agents) assert.deepEqual(c.slice(0, 8), ['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c']);
+    assert.ok(agents[0]!.at(-1)!.startsWith(`stub-agent '${wt}/.werk-job/build.result.json' `), agents[0]!.at(-1));
+    assert.match(agents[1]!.at(-1)!, /review\.code\.result\.json' /);
+    assert.ok(journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+    assert.equal(execs().length, 3);
+    assert.equal(verb('delete').length, 0, 'the job container outlives the run');
+  });
+
+  it('reuses the container when a review sends the job back to build', () => {
+    addIssue(7);
+    mark('changes-once');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(stubCalls('build'), 2);
+    assert.equal(stubCalls('review.code'), 2);
+    assert.equal(runD().length, 1);
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('stub-agent ')).length, 4);
+    assert.equal(verb('volume', 'create').length, 1);
+  });
+
+  it('reuses a container that still runs in a later werk run, without setup', () => {
+    addIssue(7);
+    mark('changes-once');
+    for (let i = 0; i < 15 && stage(7) !== 'ready-to-merge'; i++) assert.equal(werk('run', '--once').code, 0);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(stubCalls('build'), 2);
+    assert.equal(runD().length, 1);
+    assert.equal(verb('inspect', name(7)).length >= 3, true, 'each later start looks the container up');
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
+  });
+
+  it('hands the container only the allowed environment, in 0600 files that are gone with the container', () => {
+    extraEnv.MY_VAR = 'listed-value';
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed().replace('[sandboxes.box]', '[sandboxes.box]\nenv = ["MY_VAR", "UNSET_ONE"]'));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    const all = calls();
+    assert.ok(all.length > 5);
+    for (const c of all) {
+      assert.ok(!c.some((a) => a.includes(TOKEN) || a.includes('ghp_nope') || a.includes('listed-value')), `no secret on argv: ${c.join(' ')}`);
+      assert.ok(!c.includes('-e') && !c.includes('--ssh'), c.join(' '));
+      assert.ok(!c.some((a) => /^(-e|--env)(=|$)/.test(a)), c.join(' '));
+    }
+    const seen = envs();
+    assert.ok(seen.length >= 5);
+    for (const e of seen) {
+      assert.equal(e.mode, '600');
+      assert.deepEqual(
+        e.content.trim().split('\n').map((l) => l.split('=')[0]),
+        ['CLAUDE_CODE_OAUTH_TOKEN', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'CLAUDE_CONFIG_DIR', 'MY_VAR'],
+      );
+      assert.ok(e.content.includes(`CLAUDE_CODE_OAUTH_TOKEN=${TOKEN}\n`));
+      assert.ok(e.content.includes('GIT_COMMITTER_EMAIL=ada@example.com\n'));
+      assert.ok(e.content.includes(`CLAUDE_CONFIG_DIR=${join(root, '.werk', 'state', '7', 'claude')}\n`));
+      assert.ok(e.content.includes('MY_VAR=listed-value\n'));
+      assert.ok(!/GH_TOKEN|GITHUB_TOKEN|SSH_AUTH_SOCK|UNSET_ONE/.test(e.content));
+    }
+    for (const c of all.filter((c) => ['run', 'exec'].includes(c[0]!))) assert.ok(c.includes('--env-file'), c.join(' '));
+    assert.ok(existsSync(state(7, 'container.env')), 'the job container keeps its env file');
+    assert.ok(!existsSync(state(7, 'container.intake.env')) && !existsSync(state(7, 'container.spec.env')), 'a one-shot removes its own');
+    assert.ok(existsSync(state(7, 'claude')));
+  });
+
+  it('on SIGTERM during a sandboxed build removes the container, its volume and env file; a later run starts again', async () => {
+    addIssue(7);
+    mark('sleep');
+    const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(child);
+    const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
+    await sleepUntil(() => existsSync(join(fixture, 'build.pid')));
+    assert.ok(existsSync(join(fixture, 'build.pid')), 'the build runs in the container');
+    assert.ok(existsSync(state(7, 'container.env')));
+    child.kill('SIGTERM');
+    assert.equal(await exited, 143);
+    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+    assert.equal(stage(7), 'build');
+
+    rmSync(join(fixture, 'sleep'));
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(runD().length, 2, 'the container is created again');
+    assert.equal(readFileSync(join(fixture, 'setup.log'), 'utf8'), 'setup\nsetup\n', 'and setup runs again');
+  });
+
+  it('removes the container and volume when the job merges, before the worktree', () => {
+    addIssue(7);
+    assert.equal(werk('run').code, 0);
+    assert.deepEqual(verb('delete'), []);
+    const prs = join(fixture, 'prs');
+    const p = join(prs, readdirSync(prs)[0]!);
+    writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' }));
+    assert.equal(werk('next').code, 0);
+    assert.equal(stage(7), 'done');
+    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.ok(!existsSync(state(7, 'container.env')));
+    const effects = journal().flatMap((e) => (e.kind === 'effect' ? [e.effect] : []));
+    assert.ok(effects.indexOf('remove-sandbox') >= 0 && effects.indexOf('remove-sandbox') < effects.indexOf('remove-worktree'), effects.join(','));
+  });
+
+  it('werk drop removes the container and volume; --dry-run only lists the step', () => {
+    addIssue(7);
+    assert.equal(werk('run').code, 0);
+    const dry = werk('--json', 'drop', '7', '--dry-run');
+    assert.equal(dry.code, 0, dry.err);
+    const steps = (JSON.parse(dry.out) as { steps: string[] }).steps;
+    assert.equal(steps[0], `remove container ${name(7)}`);
+    assert.equal(verb('delete').length, 0);
+    const r = werk('drop', '7');
+    assert.equal(r.code, 0, r.err);
+    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.equal(stage(7), undefined);
+  });
+
+  it('refuses without CLAUDE_CODE_OAUTH_TOKEN: nothing starts, nothing is journaled as started, exit 1', () => {
+    addIssue(7);
+    extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    assert.match(r.err, /#7 intake: sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.equal(stubCalls('intake'), 0);
+    assert.ok(!journal().some((e) => e.kind === 'started'));
+    assert.equal(calls().length, 0);
+    assert.equal(stage(7), 'intake');
+  });
+
+  it('refuses without a git identity', () => {
+    addIssue(7);
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n');
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    assert.match(r.err, /#7 intake: sandbox box: git user\.email is not set/);
+    assert.ok(!journal().some((e) => e.kind === 'started'));
+  });
+
+  it('refuses when container is not on PATH', () => {
+    addIssue(7);
+    mkdirSync(join(root, 'empty'));
+    extraEnv.PATH = `${join(root, 'empty')}:/usr/bin:/bin`;
+    rmSync(join(root, 'bin', 'container'));
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    assert.match(r.err, /#7 intake: sandbox box: container is not on PATH/);
+  });
+
+  it('removes the container, volume and env file when setup fails, and refuses the action naming the log', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed('echo broke; exit 3'));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1);
+    const log = state(7, 'build.run.log');
+    assert.ok(r.err.includes(`#7 build: sandbox box: setup failed (exit 3), see ${log}`), r.err);
+    assert.match(readFileSync(log, 'utf8'), /broke/);
+    assert.equal(stubCalls('build'), 0);
+    assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+    assert.deepEqual(verb('delete', '--force'), [['delete', '--force', name(7)]]);
+    assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
+    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+  });
+
+  it('makes no container call for a profile without a sandbox', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed().replace('[stages.spec]\nagent = "stub"', '[agents.plain]\ncommand = "stub-agent {result_file} {prompt_file}"\n[stages.spec]\nagent = "plain"'));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stubCalls('spec'), 1);
+    assert.ok(!calls().some((c) => c.includes(name(7, '-spec'))), 'the plain spec ran on the host');
+    assert.equal(runRm().length, 1, 'only intake ran in a one-shot');
+  });
+
+  it('with no sandbox configured never calls container', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup();
+    addIssue(7);
+    assert.equal(werk('run').code, 0);
+    assert.equal(calls().length, 0);
   });
 });
 
