@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
-import { claudeConfigDir, containerName, envFileContent, envFilePath, execArgs, jobRunArgs, oneShotArgs, oneShotName, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, volumeName } from '../src/sandbox.js';
+import { orphanedNetworks } from '../src/doctor.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -198,6 +199,7 @@ describe('container names', () => {
     assert.equal(containerName('/p/My Repo', 7), 'werk-my-repo-7');
     assert.equal(volumeName('/p/werk', 7), 'werk-werk-7-node_modules');
     assert.equal(oneShotName('/p/werk', 7, 'intake'), 'werk-werk-7-intake');
+    assert.equal(networkName('/p/My Repo', 7), containerName('/p/My Repo', 7));
     const box = withSandboxes({ box: {} }).sandboxes.box!;
     assert.equal(sandboxImage('box', box, '/p/My Repo'), `werk-${repoSlug('/p/My Repo')}`);
     assert.equal(envFilePath('/p/werk', 7), '/p/werk/.werk/state/7/container.env');
@@ -208,12 +210,12 @@ describe('container names', () => {
 
 describe('container argv', () => {
   const sandbox = { cpus: 2, memory: '4G', mounts: [{ path: '/opt/cache', readonly: true }, { path: '/opt/out', readonly: false }] };
-  const job = { name: 'werk-w-7', volume: 'werk-w-7-node_modules', envFile: '/r/.werk/state/7/container.env', image: 'werk-w', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude' };
+  const job = { name: 'werk-w-7', volume: 'werk-w-7-node_modules', network: 'werk-w-7', image: 'werk-w', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude' };
   const bind = (p: string, ro = false) => ['--mount', `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`];
 
   it('starts the job container detached with every mount at its host path', () => {
     assert.deepEqual(jobRunArgs(job), [
-      'run', '-d', '--name', 'werk-w-7', '--env-file', '/r/.werk/state/7/container.env', '--cpus', '2', '--memory', '4G',
+      'run', '-d', '--name', 'werk-w-7', '--network', 'werk-w-7', '--no-dns', '--cpus', '2', '--memory', '4G',
       ...bind('/wt/w-7'), ...bind('/r/.git'), ...bind('/r/.git/hooks', true), ...bind('/r/.git/info', true),
       ...bind('/r/.werk/state/7/claude'), ...bind('/opt/cache', true), ...bind('/opt/out'),
       '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules',
@@ -223,7 +225,7 @@ describe('container argv', () => {
 
   it('leaves the git mounts and unset limits out', () => {
     const args = jobRunArgs({ ...job, commonDir: undefined, sandbox: { mounts: [] } });
-    assert.deepEqual(args, ['run', '-d', '--name', 'werk-w-7', '--env-file', job.envFile, ...bind('/wt/w-7'), ...bind(job.configDir), '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules', 'werk-w', 'sleep', 'infinity']);
+    assert.deepEqual(args, ['run', '-d', '--name', 'werk-w-7', '--network', 'werk-w-7', '--no-dns', ...bind('/wt/w-7'), ...bind(job.configDir), '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules', 'werk-w', 'sleep', 'infinity']);
   });
 
   it('refuses a mount path with a comma', () => {
@@ -234,13 +236,14 @@ describe('container argv', () => {
     assert.deepEqual(execArgs('werk-w-7', '/f.env', '/wt/w-7', 'echo hi'), ['exec', '--env-file', '/f.env', '-w', '/wt/w-7', 'werk-w-7', 'sh', '-c', 'echo hi']);
   });
 
-  it('runs a one-shot with the checkout read-only and the job state read-write', () => {
-    const args = oneShotArgs({ name: 'werk-w-7-spec', envFile: '/r/.werk/state/7/container.spec.env', image: 'werk-w', sandbox, root: '/r', stateDir: '/r/.werk/state/7', command: 'agent x' });
+  it('runs a one-shot detached with the checkout read-only and the job state read-write, its command left to an exec', () => {
+    const args = oneShotArgs({ name: 'werk-w-7-spec', network: 'werk-w-7', image: 'werk-w', sandbox, root: '/r', stateDir: '/r/.werk/state/7' });
     assert.deepEqual(args, [
-      'run', '--rm', '--name', 'werk-w-7-spec', '--env-file', '/r/.werk/state/7/container.spec.env', '-w', '/r', '--cpus', '2', '--memory', '4G',
+      'run', '-d', '--rm', '--name', 'werk-w-7-spec', '--network', 'werk-w-7', '--no-dns', '-w', '/r', '--cpus', '2', '--memory', '4G',
       ...bind('/r', true), ...bind('/r/.werk/state/7'), ...bind('/opt/cache', true), ...bind('/opt/out'),
-      'werk-w', 'sh', '-c', 'agent x',
+      'werk-w', 'sleep', 'infinity',
     ]);
+    assert.ok(!args.includes('--env-file'));
   });
 });
 
@@ -248,24 +251,83 @@ describe('env file content', () => {
   const git = { name: 'Ada', email: 'ada@example.com' };
   const host = { CLAUDE_CODE_OAUTH_TOKEN: 'tok', GH_TOKEN: 'gh', GITHUB_TOKEN: 'gh2', SSH_AUTH_SOCK: '/sock', HOME: '/home/x', PATH: '/bin', EXTRA: 'e1' };
 
+  const proxy = 'http://192.168.128.1:5555';
+  const PROXY_KEYS = 'HTTP_PROXY=http://192.168.128.1:5555\nHTTPS_PROXY=http://192.168.128.1:5555\nhttp_proxy=http://192.168.128.1:5555\nhttps_proxy=http://192.168.128.1:5555\nNO_PROXY=localhost,127.0.0.1,::1\nno_proxy=localhost,127.0.0.1,::1\n';
+
   it('holds exactly the allowed keys, whatever else the host has set', () => {
     assert.equal(
-      envFileContent({ env: [] }, host, git, '/c'),
-      'CLAUDE_CODE_OAUTH_TOKEN=tok\nGIT_AUTHOR_NAME=Ada\nGIT_AUTHOR_EMAIL=ada@example.com\nGIT_COMMITTER_NAME=Ada\nGIT_COMMITTER_EMAIL=ada@example.com\nCLAUDE_CONFIG_DIR=/c\n',
+      envFileContent({ env: [] }, host, git, '/c', proxy),
+      `CLAUDE_CODE_OAUTH_TOKEN=tok\nGIT_AUTHOR_NAME=Ada\nGIT_AUTHOR_EMAIL=ada@example.com\nGIT_COMMITTER_NAME=Ada\nGIT_COMMITTER_EMAIL=ada@example.com\nCLAUDE_CONFIG_DIR=/c\n${PROXY_KEYS}`,
     );
   });
 
+  it('keeps the proxy keys werk-owned: a sandbox env of the same name does not override them', () => {
+    const out = envFileContent({ env: ['HTTPS_PROXY', 'no_proxy', 'EXTRA'] }, { ...host, HTTPS_PROXY: 'http://evil:1', no_proxy: '*' }, git, '/c', proxy);
+    assert.ok(out.includes(PROXY_KEYS));
+    assert.ok(!out.includes('evil') && !out.includes('no_proxy=*'));
+    assert.equal(out.trim().split('\n').at(-1), 'EXTRA=e1');
+  });
+
   it('adds the listed names that are set on the host', () => {
-    const lines = envFileContent({ env: ['EXTRA', 'UNSET_ONE'] }, host, git, '/c').trim().split('\n');
+    const lines = envFileContent({ env: ['EXTRA', 'UNSET_ONE'] }, host, git, '/c', proxy).trim().split('\n');
     assert.equal(lines.at(-1), 'EXTRA=e1');
-    assert.equal(lines.length, 7);
+    assert.equal(lines.length, 13);
   });
 
   it('refuses a missing token, a missing git identity and a newline in a value', () => {
-    assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c'), /CLAUDE_CODE_OAUTH_TOKEN/);
-    assert.throws(() => envFileContent({ env: [] }, host, { email: 'a@b' }, '/c'), /user\.name/);
-    assert.throws(() => envFileContent({ env: [] }, host, { name: 'Ada' }, '/c'), /user\.email/);
-    assert.throws(() => envFileContent({ env: [] }, host, { ...git, name: 'Ada\nEvil=1' }, '/c'), /GIT_AUTHOR_NAME contains a newline/);
-    assert.throws(() => envFileContent({ env: ['EXTRA'] }, { ...host, EXTRA: 'a\r\nb' }, git, '/c'), /EXTRA contains a newline/);
+    assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy), /CLAUDE_CODE_OAUTH_TOKEN/);
+    assert.throws(() => envFileContent({ env: [] }, host, { email: 'a@b' }, '/c', proxy), /user\.name/);
+    assert.throws(() => envFileContent({ env: [] }, host, { name: 'Ada' }, '/c', proxy), /user\.email/);
+    assert.throws(() => envFileContent({ env: [] }, host, { ...git, name: 'Ada\nEvil=1' }, '/c', proxy), /GIT_AUTHOR_NAME contains a newline/);
+    assert.throws(() => envFileContent({ env: ['EXTRA'] }, { ...host, EXTRA: 'a\r\nb' }, git, '/c', proxy), /EXTRA contains a newline/);
+  });
+});
+
+describe('sandbox allow', () => {
+  const allow = (list: string[]) => () => withSandboxes({ box: { allow: list } });
+  it('accepts host names and *. wildcards, defaulting to none', () => {
+    assert.deepEqual(withSandboxes({ box: {} }).sandboxes.box!.allow, []);
+    assert.deepEqual(allow(['registry.yarnpkg.com', '*.githubusercontent.com'])().sandboxes.box!.allow, ['registry.yarnpkg.com', '*.githubusercontent.com']);
+  });
+  it('rejects IP literals, ports, schemes, paths, uppercase, wildcards that are too wide, and duplicates, naming the entry', () => {
+    for (const bad of ['1.2.3.4', '[::1]', '::1', 'host:443', 'https://x.com', 'x.com/path', 'Foo.com', '*', '*.com', 'a*.com', 'a..com', '-a.com', '2130706433', '127.1', '*.0.1', 'a.123']) {
+      assert.throws(allow([bad]), (e: Error) => e.message.includes(`"${bad}"`) || e.message.includes(bad), bad);
+    }
+    assert.throws(allow(['a.com', 'b.com', 'a.com']), /duplicate allowed host "a\.com"/);
+  });
+  it('adds to DEFAULT_ALLOW without removing from it', () => {
+    assert.deepEqual(DEFAULT_ALLOW, ['api.anthropic.com', 'statsig.anthropic.com', 'sentry.io', 'registry.npmjs.org']);
+    assert.deepEqual(effectiveAllow({ allow: ['x.dev', 'sentry.io'] }), [...DEFAULT_ALLOW, 'x.dev']);
+  });
+});
+
+describe('parseProbe', () => {
+  it('continues on a blocked internet, noting whether a host port answered', () => {
+    assert.deepEqual(parseProbe('{"internet":"blocked","host":"blocked"}\n'), { ok: true, hostOpen: false });
+    assert.deepEqual(parseProbe('{"internet":"blocked","host":"open"}\n'), { ok: true, hostOpen: true });
+  });
+  it('aborts on an open internet, naming apple/container#2062', () => {
+    const v = parseProbe('{"internet":"open","host":"blocked"}');
+    assert.ok(!v.ok && /connected to 1\.1\.1\.1:443 directly; the network is not isolated \(apple\/container#2062\)/.test(v.reason));
+  });
+  it('names the target that connected, the IPv6 one included', () => {
+    const v6 = parseProbe('{"internet":"open","via":"[2606:4700:4700::1111]:443","host":"blocked"}');
+    assert.ok(!v6.ok && v6.reason.startsWith('network probe connected to [2606:4700:4700::1111]:443 directly;'), JSON.stringify(v6));
+    const odd = parseProbe('{"internet":"open","via":"evil","host":"blocked"}');
+    assert.ok(!odd.ok && odd.reason.startsWith('network probe connected to 1.1.1.1:443 directly;'));
+  });
+  it('aborts on anything else', () => {
+    for (const bad of ['', 'node: not found', '{"internet":"maybe","host":"blocked"}', '{"internet":"blocked"}', '[]', 'null']) {
+      const v = parseProbe(bad);
+      assert.ok(!v.ok && v.reason.startsWith('network probe failed: '), bad);
+    }
+  });
+});
+
+describe('orphanedNetworks', () => {
+  it('picks job networks of a done, rejected or unknown job, and nothing else', () => {
+    const jobs = [{ issue: 7, stage: 'build' }, { issue: 8, stage: 'done' }, { issue: 9, stage: 'rejected' }];
+    const p = `werk-${repoSlug('/p/w')}`;
+    assert.deepEqual(orphanedNetworks([`${p}-7`, `${p}-8`, `${p}-9`, `${p}-10`, `${p}-8-spec`, 'werk-other-8', 'default'], '/p/w', jobs), [`${p}-8`, `${p}-9`, `${p}-10`]);
   });
 });

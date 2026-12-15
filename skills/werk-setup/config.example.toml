@@ -73,6 +73,7 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # `werk sandbox build` builds `image` from `containerfile` (it starts FROM werk-base; the build context is the Containerfile's folder).
 # `werk run` runs build and review in one container per job and intake and spec in a short-lived one; the container gets
 # the job's files, its own Claude config dir and only CLAUDE_CODE_OAUTH_TOKEN, the host's git name and email and the `env` names.
+# The container reaches the network only through an allowlisting HTTPS proxy werk runs on the host (api.anthropic.com, statsig.anthropic.com, sentry.io and registry.npmjs.org always; `allow` adds more).
 # `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
 # [sandboxes.agent]
 # runtime       = "apple"            # the only runtime
@@ -83,6 +84,7 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # memory        = "4G"               # default unset (runtime default); like "4G" or "2048M"
 # env           = ["NPM_TOKEN"]      # default []; host variable names only, never values
 # mounts        = [{ path = "/opt/cache", readonly = true }]  # default []; absolute host paths, readonly defaults to true
+# allow         = ["registry.yarnpkg.com", "*.githubusercontent.com"]  # default []; host names (lowercase, no port, no IP), "*." matches subdomains only
 
 [run]
 # Optional: how `werk run` (no driver, so no subagents) runs `model` profiles. One command for all of them.

@@ -3,16 +3,17 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
+import { appendNoFollow, openAppendNoFollow } from './exec.js';
 import { gitEnv } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
-import { containerBin, containerName, deleteContainer, envFilePath, execArgs, prepareOneShot, removeJobSandbox, startJobContainer } from './sandbox.js';
+import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -133,7 +134,7 @@ const CLEANUP_MS = 8000;
 
 /** Runs a shell command, or the program `argv` names, in its own process group, output appended to a log file. */
 export function spawnLogged(command: string, cwd: string, logFile: string, argv?: string[]): Child {
-  const fd = openSync(logFile, 'a');
+  const fd = openAppendNoFollow(logFile);
   let pid: number | undefined;
   const done = new Promise<number | null>((resolve) => {
     const child = argv
@@ -141,7 +142,7 @@ export function spawnLogged(command: string, cwd: string, logFile: string, argv?
       : spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
     pid = child.pid;
     child.on('error', (e) => {
-      appendFileSync(logFile, `\n[werk] could not start: ${e.message}\n`);
+      appendNoFollow(logFile, `\n[werk] could not start: ${e.message}\n`);
       resolve(null);
     });
     child.on('close', (code) => resolve(code));
@@ -179,9 +180,11 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** Pal builds sent the no-result-file nudge this run: at most once each. */
   const nudged = new Set<string>();
   /** The in-flight or finished start of each job container, so concurrent launches share one. */
-  const starts = new Map<string, Promise<void>>();
+  const starts = new Map<string, Promise<{ hostOpen: boolean }>>();
   /** The starts still running. */
-  const starting = new Set<Promise<void>>();
+  const starting = new Set<Promise<unknown>>();
+  /** The jobs whose host-port warning was printed this run. */
+  const hostWarned = new Set<number>();
   /** The containers this run started or reused, until they are removed: name → issue, whether it is a job container, its env file. */
   const used = new Map<string, { issue: number; job: boolean; envFile: string }>();
   let cleanup: Promise<void> | null = null;
@@ -203,12 +206,17 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** Removes every container this run used, with the job containers' volumes and env files; failures only warn. */
   async function removeUsed(): Promise<void> {
     const all = async (): Promise<void> => {
-      await Promise.all(
-        [...used].map(async ([name, u]) => {
-          const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue) : await removeOneShot(name, u.envFile);
-          for (const w of warnings) say(`werk: warning: #${u.issue}: ${w}`);
-        }),
-      );
+      // One-shots first: a job's network cannot go while a one-shot of it is attached.
+      for (const job of [false, true]) {
+        await Promise.all(
+          [...used]
+            .filter(([, u]) => u.job === job)
+            .map(async ([name, u]) => {
+              const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue) : await removeOneShot(name, u.envFile).then((w) => (w ? [w] : []));
+              for (const w of warnings) say(`werk: warning: #${u.issue}: ${w}`);
+            }),
+        );
+      }
     };
     await all();
     // A start that was still running may have made its container after the first pass.
@@ -216,16 +224,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     if (pending.length) {
       await Promise.allSettled(pending);
       await all();
-    }
-  }
-
-  async function removeOneShot(name: string, envFile: string): Promise<string[]> {
-    rmSync(envFile, { force: true });
-    try {
-      const w = await deleteContainer(containerBin(), name);
-      return w ? [w] : [];
-    } catch (e) {
-      return [`${(e as Error).message}; could not remove container ${name}`];
     }
   }
 
@@ -287,7 +285,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   /** The job container of a build or review action, started once however many actions of the job ask. */
-  function ensureJobContainer(a: Action, sandbox: string, log: string): Promise<void> {
+  function ensureJobContainer(a: Action, sandbox: string, log: string): Promise<{ hostOpen: boolean }> {
     const name = containerName(ctx.root, a.issue);
     used.set(name, { issue: a.issue, job: true, envFile: envFilePath(ctx.root, a.issue) });
     let start = starts.get(name);
@@ -310,14 +308,40 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     const spawnIt = async (): Promise<number | null> => {
       let argv: string[];
       let oneShot: { name: string; envFile: string } | undefined;
+      let hostOpen: boolean;
       if (a.worktree) {
-        await ensureJobContainer(a, sandbox, log);
+        ({ hostOpen } = await ensureJobContainer(a, sandbox, log));
         argv = [containerBin(), ...execArgs(containerName(ctx.root, a.issue), envFilePath(ctx.root, a.issue), a.worktree, command)];
       } else {
-        const p = await prepareOneShot({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, stage: a.stage, command });
-        oneShot = p;
-        argv = [p.bin, ...p.argv];
-        used.set(p.name, { issue: a.issue, job: false, envFile: p.envFile });
+        // Registered before the container exists, so an interrupt during the start still removes it.
+        const name = oneShotName(ctx.root, a.issue, a.stage);
+        const envFile = envFilePath(ctx.root, a.issue, a.stage);
+        used.set(name, { issue: a.issue, job: false, envFile });
+        const prepared = prepareOneShot({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, stage: a.stage, command });
+        const settled = prepared.then(
+          () => void starting.delete(settled),
+          () => void starting.delete(settled),
+        );
+        starting.add(settled);
+        try {
+          const p = await prepared;
+          oneShot = { name, envFile };
+          hostOpen = p.hostOpen;
+          argv = [p.bin, ...p.argv];
+        } catch (e) {
+          used.delete(name);
+          throw e;
+        }
+      }
+      if (hostOpen && !hostWarned.has(a.issue)) {
+        hostWarned.add(a.issue);
+        const line = hostPortsWarning(a.issue);
+        say(line);
+        try {
+          appendNoFollow(log, `${line}\n`);
+        } catch {
+          // the log is a courtesy
+        }
       }
       try {
         if (r.killed) return null;
@@ -330,7 +354,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       } finally {
         if (oneShot) {
           used.delete(oneShot.name);
-          rmSync(oneShot.envFile, { force: true });
+          const w = await removeOneShot(oneShot.name, oneShot.envFile);
+          if (w) say(`werk: warning: #${a.issue}: ${w}`);
         }
       }
     };
@@ -712,6 +737,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
   signals.off('SIGINT', onSignal);
   signals.off('SIGTERM', onSignal);
+  // A job container left running keeps no proxy past this run.
+  await closeAllProxies();
 
   // ── summary ──────────────────────────────────────────────────────────────
 
