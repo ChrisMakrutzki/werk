@@ -8,7 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createTestApp } from 'tui';
 import type { JournalEntry } from '../src/journal.js';
 import { type DashActions, dashboardKeys, drawDashboard, drawProjects, FLASH_MS, type MultiUi, newUi, type ProjectTab, projectsKeys, wrapLogLine } from '../src/views/dashboard.js';
-import { emptyLive, kpis, MOUSE, palBuilders, runningAgents } from '../src/views/model.js';
+import { emptyLive, kpis, MOUSE, runningAgents } from '../src/views/model.js';
 import { newJob } from '../src/types.js';
 import { fixtureProject } from './views-fixture.js';
 
@@ -28,7 +28,6 @@ function dashboard(columns = 120, rows = 34) {
   const actions: DashActions = {
     quit: () => calls.push('quit'),
     openUrl: (u) => calls.push(`open ${u}`),
-    goSpace: (t) => calls.push(`go ${t}`),
   };
   const app = createTestApp({ columns, rows, mouse: MOUSE, view: (f) => drawDashboard(f, model, ui, actions), keys: (k) => dashboardKeys(k, model, ui, actions) });
   app.settle();
@@ -84,17 +83,18 @@ describe('dashboard', () => {
     assert.equal(cell('#10 ').fg, 12, 'in its actor colour');
   });
 
-  it('turns a spinner for agents at work, not for one that needs you', () => {
+  it('turns a spinner for agents at work', () => {
     const d = dashboard();
     d.ui.tick = 3;
     d.press('f', 'f'); // draws again with the tick
     assert.match(d.screen(), /#15 +review security +strong · opus +⠸ 2m/);
-    assert.match(d.screen(), /#13 +build +strong · opus +12m ◆ needs you/);
+    assert.match(d.screen(), /#13 +build +strong · opus +⠸ 12m +Bash npm/);
   });
 
-  it("fits the agents at 80 columns: the model and pal's mark only", () => {
+  it('fits the agents at 80 columns: the model only, without the last tool', () => {
     const s = dashboard(80, 30).screen();
-    assert.match(s, /#13 +build +opus +12m ◆/);
+    assert.match(s, /#13 +build +opus +12m/);
+    assert.doesNotMatch(s, /Last tool|Bash npm/);
   });
 
   it('wraps log lines under the text after the issue', () => {
@@ -105,9 +105,10 @@ describe('dashboard', () => {
     assert.deepEqual(wrapLogLine('short', 50), ['short']);
   });
 
-  it('shows running agents with profile, model, time and pal status', () => {
+  it("shows running agents with profile, model, time and the last tool of their live log", () => {
     const s = dashboard().screen();
-    assert.match(s, /#13 +build +strong · opus +12m ◆ needs you/);
+    assert.match(s, /Last tool/);
+    assert.match(s, /#13 +build +strong · opus +12m +Bash npm/);
     assert.match(s, /#15 +review security +strong · opus +2m/);
     assert.doesNotMatch(s, /review code/, 'the code reviewer reported');
   });
@@ -136,7 +137,7 @@ describe('dashboard', () => {
     let s = d.screen();
     assert.match(s, /#13 Issue 13 in build/);
     assert.match(s, /stage build for 1h25m · gate 1\/3 · review 0\/2/);
-    assert.match(s, /pal builder block:abc \(needs you\)/);
+    assert.doesNotMatch(s, /pal builder|space /);
     assert.match(s, /── spec ──[\s\S]*Add a toggle\./);
     assert.match(s, /gate log, last 20 lines[\s\S]*gate line 11/);
     d.press('l');
@@ -177,7 +178,7 @@ describe('dashboard', () => {
     assert.equal(d.ui.detail, 15);
   });
 
-  it('o opens the PR, g jumps to the pal space, q quits; none changes a job', () => {
+  it('o opens the PR and q quits; g is no key; none changes a job', () => {
     const d = dashboard();
     d.press('o');
     assert.match(d.screen(), /#10 has no PR yet/);
@@ -185,7 +186,7 @@ describe('dashboard', () => {
     d.press('o');
     assert.deepEqual(d.calls, ['open https://github.com/o/r/pull/105']);
     d.press('up', 'up', 'g');
-    assert.deepEqual(d.calls.at(-1), 'go block:abc');
+    assert.deepEqual(d.calls, ['open https://github.com/o/r/pull/105'], 'g does nothing');
     d.press('q');
     assert.equal(d.calls.at(-1), 'quit');
   });
@@ -214,7 +215,7 @@ describe('dashboard extras', () => {
 
   it("measures each agent's run against the stage's usual time", () => {
     const d = dashboard();
-    assert.match(d.screen(), /Running Status +vs usual/);
+    assert.match(d.screen(), /Running Last tool +vs usual/);
     // The bar's first cell, after the agent's columns in the Agents pane.
     const bar = (label: string) => {
       const at = d.app.find(label)!;
@@ -226,7 +227,7 @@ describe('dashboard extras', () => {
   });
 
   it('draws the last day of moves in the header, where it fits', () => {
-    assert.match(dashboard().app.screen()[0]!, /needs you +24h [ ▁▂▃▄▅▆▇█]{12} +● agent/);
+    assert.match(dashboard().app.screen()[0]!, /on you +24h [ ▁▂▃▄▅▆▇█]{12} +● agent/);
     assert.doesNotMatch(dashboard(80, 30).app.screen()[0]!, /24h/);
   });
 
@@ -365,25 +366,6 @@ describe('running agents', () => {
   });
 });
 
-describe('pal builders', () => {
-  it('match pal\'s labels in the job\'s worktree, and say needs you', () => {
-    const job = { ...newJob(10), stage: 'build' as const, worktree: '/w/10' };
-    const got = palBuilders(
-      [
-        { id: 'b1', label: 'werk-sandbox.feature-add-slugify-#10 / werk #10 build', status: 'blocked', needs_you: true, dir: '/w/10' },
-        { id: 'b2', label: 'other / werk #10 build', status: 'working', dir: '/elsewhere' },
-        { id: 'b3', label: 'werk #11 build', status: 'working' },
-        { id: 'b4', label: 'pal / claude', status: 'idle' },
-      ],
-      [job],
-    );
-    assert.deepEqual([...got], [
-      [10, { id: 'b1', status: 'needs you' }],
-      [11, { id: 'b3', status: 'working' }],
-    ]);
-  });
-});
-
 describe('dashboard across projects', () => {
   it('a tab per project; [ ] and digits switch, keys act on the open one', () => {
     const calls: string[] = [];
@@ -391,14 +373,14 @@ describe('dashboard across projects', () => {
       const { snap, live, root } = fixtureProject();
       roots.push(root);
       const model = { snap: { ...snap, project: name, jobs: jobs ? snap.jobs : [] }, live: jobs ? live : emptyLive() };
-      return { model, ui: newUi(), actions: { quit: () => calls.push(`quit ${name}`), openUrl: (u) => calls.push(`open ${name} ${u}`), goSpace: () => {} } };
+      return { model, ui: newUi(), actions: { quit: () => calls.push(`quit ${name}`), openUrl: (u) => calls.push(`open ${name} ${u}`) } };
     };
     const tabs = [tab('pal', false), tab('werk-sandbox', true)];
     const multi: MultiUi = { current: 0 };
     const app = createTestApp({ columns: 120, rows: 34, mouse: MOUSE, view: (f) => drawProjects(f, tabs, multi), keys: (k) => projectsKeys(k, tabs, multi) });
     app.settle();
     const top = () => app.screen()[0]!;
-    assert.match(top(), /1 pal 0.*2 werk-sandbox 9 · needs you/);
+    assert.match(top(), /1 pal 0.*2 werk-sandbox 9 · waiting on you/);
     assert.match(app.screen().join('\n'), / werk  pal /);
     assert.match(app.screen().join('\n'), /\[ \] project · tab pane/);
     app.press(']');

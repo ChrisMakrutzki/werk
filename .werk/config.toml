@@ -2,7 +2,7 @@
 # .werk/config.local.toml (gitignored) overrides any key, per person.
 
 concurrency = 3                      # jobs working at once
-runner = "auto"                      # auto | pal | plain
+runner = "auto"                      # auto | plain
 branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 conventions = ["CLAUDE.md"]          # files the builder and code reviewer read first
 

@@ -1,22 +1,45 @@
 // Keeps a project's snapshot current for a live view: werk's state and journal on change, the clock every
-// second, PR checks and pal's agent status on slow timers (never per frame). Read-only.
+// second, PR checks and each running agent's last tool call on slow timers (never per frame). Read-only.
 
-import { type FSWatcher, watch } from 'node:fs';
+import { closeSync, constants, type FSWatcher, fstatSync, openSync, readSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../config.js';
 import { makeCtx, resolveRunner } from '../engine.js';
-import { run } from '../exec.js';
 import { Journal } from '../journal.js';
 import { StateStore } from '../state.js';
-import { emptyLive, type Live, type PalAgent, palBuilders, type Snapshot, snapshot } from './model.js';
+import { lastTool } from '../stream.js';
+import { agentKey, emptyLive, type Live, logKey, runningAgents, type Snapshot, snapshot } from './model.js';
 
 const CHECKS_EVERY = 30_000;
-const PAL_EVERY = 5_000;
+const TOOLS_EVERY = 2_000;
+const TAIL_BYTES = 8 * 1024;
+
+/** The last 8 KiB of a file, '' when it cannot be read. */
+function tailOf(path: string): string {
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch {
+    return '';
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return '';
+    const len = Math.min(st.size, TAIL_BYTES);
+    const buf = Buffer.alloc(len);
+    readSync(fd, buf, 0, len, st.size - len);
+    return buf.toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export interface LiveProject {
   snap: Snapshot;
   live: Live;
-  /** How werk runs agents here, e.g. "auto → pal in rex". */
+  /** How werk makes worktrees here, e.g. "auto → plain, wt on PATH". */
   runner: string;
   stop(): void;
 }
@@ -32,7 +55,7 @@ export function startLive(root: string, redraw: () => void): LiveProject {
   const project: LiveProject = {
     snap: load(),
     live: emptyLive(),
-    runner: ctx.runner === 'fixture' ? 'fixture' : resolveRunner(config, root).why,
+    runner: ctx.runner === 'fixture' ? 'fixture' : resolveRunner(config).why,
     stop: () => {
       for (const t of timers) clearInterval(t);
       clearTimeout(pending);
@@ -72,20 +95,20 @@ export function startLive(root: string, redraw: () => void): LiveProject {
     }
     redraw();
   };
-  const refreshPal = async () => {
-    try {
-      const out = JSON.parse(await run('pal', ['-C', root, 'agent', 'list', '--json'])) as { result: PalAgent[] };
-      project.live.pal = palBuilders(out.result, project.snap.jobs);
-      redraw();
-    } catch {
-      // pal gone or too old: no agent status
+  const refreshTools = () => {
+    const next = new Map<string, string>();
+    for (const a of runningAgents(project.snap.entries)) {
+      const tool = lastTool(tailOf(join(store.jobDir(a.issue), `${logKey(a.stage, a.reviewer)}.log`)));
+      if (tool !== undefined) next.set(agentKey(a), tool);
     }
+    const same = next.size === project.live.lastTool.size && [...next].every(([k, v]) => project.live.lastTool.get(k) === v);
+    if (same) return;
+    project.live.lastTool = next;
+    redraw();
   };
   void refreshChecks();
   timers.push(setInterval(() => void refreshChecks(), CHECKS_EVERY));
-  if (ctx.runner === 'pal') {
-    void refreshPal();
-    timers.push(setInterval(() => void refreshPal(), PAL_EVERY));
-  }
+  refreshTools();
+  timers.push(setInterval(refreshTools, TOOLS_EVERY));
   return project;
 }

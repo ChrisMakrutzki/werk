@@ -693,6 +693,49 @@ const rows: Row[] = [
     event: { type: 'resume' },
     to: 'build',
     effects: [],
+    check: (j) => assert.equal(j.feedback, undefined),
+  },
+  {
+    name: 'resume without an answer keeps the feedback of the return the builder stopped on',
+    from: job('needs-human', { left: 'build', worktree: '/w', reason: 'which one?', feedback: { kind: 'gate', log: 'boom' } }),
+    event: { type: 'resume' },
+    to: 'build',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.feedback, { kind: 'gate', log: 'boom' }), assert.equal(j.reason, undefined)),
+  },
+  {
+    name: 'resume with an answer into build → feedback answer, with the question the job stopped with',
+    from: job('needs-human', { left: 'build', worktree: '/w', reason: 'Postgres or SQLite?', feedback: { kind: 'gate', log: 'boom' } }),
+    event: { type: 'resume', answer: 'SQLite' },
+    to: 'build',
+    effects: [],
+    check: (j) => (assert.deepEqual(j.feedback, { kind: 'answer', question: 'Postgres or SQLite?', answer: 'SQLite' }), assert.equal(j.reason, undefined), assert.equal(j.left, undefined)),
+  },
+  {
+    name: 'resume with an answer to a stage other than build sets no answer feedback',
+    from: job('needs-human', { left: 'gate', worktree: '/w', reason: 'gate failed 3 times' }),
+    event: { type: 'resume', answer: 'x' },
+    to: 'gate',
+    effects: [],
+    check: (j) => assert.equal(j.feedback, undefined),
+  },
+  ...(['intake', 'spec', 'build'] as const).map(
+    (stage): Row => ({
+      name: `stopped in ${stage} → needs-human, left ${stage}, the reason kept`,
+      from: job(stage, { worktree: '/w' }),
+      event: { type: 'stopped', reason: 'build stalled: no event' },
+      to: 'needs-human',
+      effects: [],
+      check: (j) => (assert.equal(j.left, stage), assert.equal(j.reason, 'build stalled: no event')),
+    }),
+  ),
+  {
+    name: 'stopped in review → needs-human, left review, the round\'s pending reviewers kept',
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: { type: 'stopped', reason: 'review (ux) looped' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'review'), assert.equal(j.reason, 'review (ux) looped'), assert.deepEqual(j.review.pending, ['code', 'ux'])),
   },
 ];
 
@@ -1170,6 +1213,19 @@ describe('transition', () => {
     j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
     j = transition(j, { type: 'gate', pass: true, log: '' }, cfg).job;
     assert.deepEqual(j.review.pending, ['ux']);
+  });
+
+  it('rejects a stopped event in a stage that runs no agent', () => {
+    for (const stage of ['ready', 'spec-review', 'gate', 'ready-to-merge', 'needs-human', 'needs-info', 'done', 'rejected'] as const) {
+      assert.throws(() => transition(job(stage), { type: 'stopped', reason: 'x' }, cfg), TransitionError, stage);
+    }
+  });
+
+  it('resume after a stop in review returns to review with the same reviewers', () => {
+    const stopped = transition(job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }), { type: 'stopped', reason: 'x' }, cfg).job;
+    const back = transition(stopped, { type: 'resume' }, cfg).job;
+    assert.equal(back.stage, 'review');
+    assert.deepEqual(back.review.pending, ['code', 'ux']);
   });
 
   it('rejects an event the stage does not take', () => {

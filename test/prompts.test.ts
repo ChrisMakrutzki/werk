@@ -47,3 +47,14 @@ describe('review prompt', () => {
     assert.match(text, /posted on the PR as a note and does not block, however severe/);
   });
 });
+
+describe('build prompt', () => {
+  const text = readFileSync(new URL('../../prompts/build.md', import.meta.url), 'utf8');
+  it('says not to guess: blocked with one question, and werk continues the session with the answer', () => {
+    assert.match(text, /Do not guess\. When you cannot go on without a person's decision or access/);
+    assert.match(text, /stop with `verdict` `blocked` and put one concrete question in `message`; werk continues this same session with the person's answer/);
+  });
+  it('lists the question tag as data', () => {
+    assert.match(text, /`<commits>`, `<question>`\)/);
+  });
+});

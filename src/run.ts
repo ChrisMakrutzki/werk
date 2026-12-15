@@ -1,18 +1,22 @@
 // `werk run`: the driver loop of skills/werk/SKILL.md as werk's own code, for projects whose agent profiles are
-// `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container, except a build in a pal space, which pal's own sandbox governs. It calls the engine in process and writes state only through `started` and `report`
-// (plus the `abandoned` journal line for an action it leaves for a person).
+// `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container. It calls the engine
+// in process and writes state only through `started`, `report` and `stopped` (plus the `abandoned` journal line for an action it
+// leaves for a person). A model agent's stdout is read as Claude Code's stream-json: a readable log per action, its session id and
+// usage, and a stop for an agent that stalls or loops.
 
-import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, statSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, lstatSync, statSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
-import { gitEnv, gitIdentityEnv, hostGitIdentity } from './git.js';
-import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
+import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
+import type { Usage } from './usage.js';
+import { logKey } from './views/model.js';
 import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
@@ -34,97 +38,36 @@ interface Child {
   done: Promise<number | null>;
 }
 
+/** What werk reads from a model agent's stdout stream. */
+interface ModelRun {
+  /** The id passed to the agent as `{session}`: the one continued, or the one generated when the command takes it. */
+  session?: string;
+  /** The `session_id` of the first stream event that has one. */
+  seen?: string;
+  /** The usage of the last `result` event. */
+  usage?: Usage;
+  loop: LoopCounter;
+  stall?: NodeJS.Timeout;
+}
+
 interface Running {
   key: string;
   action: Action;
   child: Child;
   log: string;
-  /** Sent SIGTERM by an interrupt: its result is not reported. */
+  /** Sent SIGTERM by an interrupt or a stop: its result is not reported. */
   killed: boolean;
   /** A sandboxed action that did not start: already given up and printed, nothing to report. */
   refused?: boolean;
-  /** A build in a pal space: the pal calls it waits on, instead of a child process. */
-  pal?: PalControl;
+  /** A model profile's run: its stdout is a stream. */
+  model?: ModelRun;
 }
 
-/** The pal subprocesses one pal build waits on, stoppable without touching its agent. */
-interface PalControl {
-  /** The pal agent id, once known. */
-  id: string | null;
-  stopped: boolean;
-  stop(): void;
-  /** Runs `pal args`; `env` is the environment it gets (werk's own when omitted). */
-  call(args: string[], env?: NodeJS.ProcessEnv): Promise<PalReply>;
-  /** Resolves after ms, or when stopped. */
-  sleep(ms: number): Promise<void>;
+/** How werk starts a model action: the command line, and the session id it passes. */
+interface ModelPlan {
+  command: string;
+  session?: string;
 }
-
-interface PalReply {
-  ok: boolean;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  result: any;
-  error?: string;
-}
-
-interface PalAgent {
-  id: string;
-  label: string;
-  status?: string;
-  needs_you?: boolean;
-  claude_dir?: string;
-}
-
-/** How a pal build's sequence ended: the builder's turn is over, the agent or pal is gone, or werk run was interrupted. */
-type PalEnd = 'turn' | 'gone' | 'stopped';
-
-const PAL_NUDGE = 'Write the result file as the prompt says, then stop.';
-/** Ten seconds between needs-you polls; WERK_PAL_POLL_MS shortens it for the CLI-driven tests. */
-const palPollMs = (): number => Number(process.env.WERK_PAL_POLL_MS) || 10_000;
-
-function palControl(): PalControl {
-  const children = new Set<ChildProcess>();
-  const sleepers = new Set<() => void>();
-  const ctl: PalControl = {
-    id: null,
-    stopped: false,
-    stop() {
-      ctl.stopped = true;
-      for (const c of children) c.kill('SIGTERM');
-      for (const w of sleepers) w();
-    },
-    call(args, env) {
-      if (ctl.stopped) return Promise.resolve({ ok: false, result: null, error: 'stopped' });
-      return new Promise((resolve) => {
-        const child = execFile('pal', args, { env: gitEnv(env), maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
-          children.delete(child);
-          // A failed call still answers with the envelope on stdout (a timed-out wait carries the status).
-          try {
-            const j = JSON.parse(stdout) as { ok?: boolean; result?: unknown; error?: string };
-            resolve({ ok: j.ok === true, result: j.result ?? null, error: j.error });
-          } catch {
-            resolve({ ok: false, result: null, error: (stderr.trim() || err?.message || 'unparsable output').split('\n')[0] });
-          }
-        });
-        children.add(child);
-      });
-    },
-    sleep(ms) {
-      return new Promise((resolve) => {
-        const done = (): void => {
-          clearTimeout(timer);
-          sleepers.delete(done);
-          resolve();
-        };
-        const timer = setTimeout(done, ms);
-        sleepers.add(done);
-      });
-    },
-  };
-  return ctl;
-}
-
-/** A build in a pal space: a model profile, with a runner that has spaces. */
-const palBuild = (a: Action): boolean => a.kind === 'agent' && a.stage === 'build' && a.agent?.model !== undefined && a.runner === 'pal';
 
 const key = (a: Action): string => (a.kind === 'exec' ? a.command! : a.result_file!);
 const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` : a.stage);
@@ -134,26 +77,56 @@ const say = (text: string): void => console.error(text);
 /** How long an interrupt waits for the containers to be removed before returning anyway. */
 const CLEANUP_MS = 8000;
 
-/** Runs a shell command, or the program `argv` names, in its own process group, output appended to a log file. */
-export function spawnLogged(command: string, cwd: string, logFile: string, argv?: string[]): Child {
+/**
+ * Runs a shell command, or the program `argv` names, in its own process group, output appended to a log file. With `onLine`
+ * the command's stdout is read line by line (each also appended to the log, unchanged) and only its stderr goes to the log directly.
+ */
+export function spawnLogged(command: string, cwd: string, logFile: string, argv?: string[], onLine?: (line: string) => void): Child {
   const fd = openAppendNoFollow(logFile);
   let pid: number | undefined;
+  let open = true;
+  const release = (): void => {
+    if (open) closeSync(fd);
+    open = false;
+  };
+  const stdio: ('ignore' | 'pipe' | number)[] = ['ignore', onLine ? 'pipe' : fd, fd];
   const done = new Promise<number | null>((resolve) => {
     const child = argv
-      ? spawn(argv[0]!, argv.slice(1), { cwd, env: process.env, stdio: ['ignore', fd, fd], detached: true })
-      : spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
+      ? spawn(argv[0]!, argv.slice(1), { cwd, env: process.env, stdio, detached: true })
+      : spawn(command, { cwd, env: process.env, shell: true, stdio, detached: true });
     pid = child.pid;
+    if (onLine && child.stdout) {
+      const lines = new LineSplitter();
+      const emit = (line: string): void => {
+        try {
+          writeSync(fd, `${line}\n`);
+        } catch {
+          // the log is a courtesy
+        }
+        onLine(line);
+      };
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => lines.push(chunk).forEach(emit));
+      child.stdout.on('end', () => {
+        const rest = lines.end();
+        if (rest !== null) emit(rest);
+      });
+    }
     child.on('error', (e) => {
       try {
         appendNoFollow(logFile, `\n[werk] could not start: ${e.message}\n`);
       } catch {
         // the log is a courtesy
       }
+      release();
       resolve(null);
     });
-    child.on('close', (code) => resolve(code));
+    child.on('close', (code) => {
+      release();
+      resolve(code);
+    });
   });
-  closeSync(fd);
+  if (!onLine) release();
   return { pid, done };
 }
 
@@ -183,8 +156,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const givenUp = new Set<string>();
   /** Actions rejected once this run, with the paragraph their prompt carries for the rerun. */
   const rejected = new Map<string, string>();
-  /** Pal builds sent the no-result-file nudge this run: at most once each. */
-  const nudged = new Set<string>();
+  /** The session a rejected run recorded, which its one rerun continues. */
+  const rerunSession = new Map<string, string>();
+  /** The stops in progress: an agent killed for stalling or looping, until the job is in needs-human. */
+  const stops = new Set<Promise<void>>();
   /** The in-flight or finished start of each job container, so concurrent launches share one. */
   const starts = new Map<string, Promise<{ hostOpen: boolean }>>();
   /** The starts still running. */
@@ -203,9 +178,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   let woken = new Promise<void>((r) => (wake = r));
   let hardStop = (): void => {};
   const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
-
-  /** Controls of in-flight `pal agent list` lookups for already-written results, so a signal can stop them. */
-  const lookups = new Set<PalControl>();
 
   const stopped = () => stopSignal !== null || fatal !== null || hard;
 
@@ -236,24 +208,17 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const onSignal = (sig: NodeJS.Signals) => {
     if (stopSignal === null) {
       stopSignal = sig;
-      for (const l of lookups) l.stop();
       for (const r of running.values()) {
         if (r.action.kind === 'agent') {
           r.killed = true;
-          // A pal build stops waiting on pal; its agent keeps working in its space.
-          if (r.pal) r.pal.stop();
-          else killGroup(r.child, 'SIGTERM');
+          killGroup(r.child, 'SIGTERM');
         }
       }
       cleanup = removeUsed();
       wake();
     } else {
       hard = true;
-      for (const l of lookups) l.stop();
-      for (const r of running.values()) {
-        if (r.pal) r.pal.stop();
-        else killGroup(r.child, 'SIGKILL');
-      }
+      for (const r of running.values()) killGroup(r.child, 'SIGKILL');
       hardStop();
     }
   };
@@ -271,10 +236,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const logFile = (a: Action) => join(ctx.store.jobDir(a.issue), `${a.reviewer ? `review.${a.reviewer}` : a.stage}.run.log`);
 
   /** Journals the start of an agent action; a failure is printed and ignored. */
-  function journalStarted(a: Action): void {
+  function journalStarted(a: Action, session?: string): void {
     if (a.kind !== 'agent') return;
     try {
-      engine.started(ctx, a.issue, { reviewer: a.reviewer });
+      engine.started(ctx, a.issue, { reviewer: a.reviewer, ...(session ? { session } : {}) });
     } catch (e) {
       say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
     }
@@ -283,14 +248,99 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The sandbox an action's own process runs in: an agent's profile; for a gate or check (it is werk itself, on the host) the one its commands use, which it only needs ready. */
   const sandboxOf = (a: Action): string | undefined => (a.kind === 'agent' ? a.agent!.sandbox : a.worktree ? buildSandbox(ctx.config) : undefined);
 
-  /** Journals the start and spawns the profile's command (its resume form when there is one). */
-  function launch(a: Action): Running {
-    const command = a.kind === 'exec' ? a.command! : (a.agent!.resume ?? a.agent!.command!);
+  /** Where the live log of an action goes: the job dir, not the exchange dir. A one-shot container mounts the job dir, so readers (`werk logs`, the dashboard) strip control characters and read in bounded chunks. */
+  const liveLog = (a: Action) => join(ctx.store.jobDir(a.issue), `${logKey(a.stage, a.reviewer)}.log`);
+
+  /** Appends a line to an action's readable log; a failure is ignored, the log is a courtesy. */
+  function writeLive(a: Action, line: string): void {
+    try {
+      appendNoFollow(liveLog(a), `${line}\n`);
+    } catch {
+      // the log is a courtesy
+    }
+  }
+
+  /** Journals the start and spawns the profile's command (its resume form when there is one); a model action's from its plan. */
+  function launch(a: Action, plan?: ModelPlan): Running {
+    const command = plan?.command ?? (a.kind === 'exec' ? a.command! : (a.agent!.resume ?? a.agent!.command!));
     const log = logFile(a);
     const sandbox = sandboxOf(a);
-    if (sandbox !== undefined) return launchSandboxed(a, command, sandbox, log);
-    journalStarted(a);
-    return { key: key(a), action: a, child: spawnLogged(command, a.cwd, log), log, killed: false };
+    const r: Running = { key: key(a), action: a, child: { pid: undefined, done: Promise.resolve(null) }, log, killed: false, ...(plan ? { model: { ...(plan.session ? { session: plan.session } : {}), loop: new LoopCounter() } } : {}) };
+    if (sandbox !== undefined) launchSandboxed(r, command, sandbox);
+    else {
+      journalStarted(a, plan?.session);
+      r.child = spawnLogged(command, a.cwd, log, undefined, r.model ? (line) => onLine(r, line) : undefined);
+    }
+    if (r.model) {
+      const model = r.model;
+      void r.child.done.then(() => clearTimeout(model.stall));
+    }
+    return r;
+  }
+
+  // ── a model agent's stream ───────────────────────────────────────────────
+
+  /** One stdout line of a model action: a stream event is logged readably, read for its session and usage, and watched for a stall or a loop. */
+  function onLine(r: Running, line: string): void {
+    const m = r.model!;
+    const a = r.action;
+    const event = parseEvent(line);
+    if (!event || r.killed) return;
+    m.seen ??= eventSession(event);
+    m.usage = resultUsage(event) ?? m.usage;
+    for (const l of readable(event)) writeLive(a, formatLine(l));
+    armStall(r);
+    for (const call of toolCalls(event)) {
+      if (m.loop.call(call.key) < ctx.config.run.loop_repeats) continue;
+      const text = clean(`${call.name} ${call.summary}`);
+      stopAgent(r, 'loop', `${label(a)} looped: the same tool call (${text.length > 200 ? `${text.slice(0, 200)}…` : text}) ${ctx.config.run.loop_repeats} times in a row; werk stopped it`);
+      return;
+    }
+  }
+
+  /** The stall clock: restarts at every stream event, so it first runs after the action's first one. */
+  function armStall(r: Running): void {
+    const m = r.model!;
+    clearTimeout(m.stall);
+    const minutes = ctx.config.run.stall_minutes;
+    // Node's timers wrap above 2^31-1 ms; a huge stall_minutes then means "never", not "at once".
+    m.stall = setTimeout(() => stopAgent(r, 'stall', `${label(r.action)} stalled: no event from the agent for ${minutes} minutes; werk stopped it`), Math.min(minutes * 60_000, 2_147_483_647));
+  }
+
+  /**
+   * Stops a model agent that stalled or looped: kills it (its job container too, which stops the processes inside), says why in
+   * its readable log, and hands the job to a person through `engine.stopped`. A stop is not a failure of this run.
+   */
+  function stopAgent(r: Running, why: 'stall' | 'loop', reason: string): void {
+    if (r.killed || stopSignal !== null) return;
+    const a = r.action;
+    r.killed = true;
+    clearTimeout(r.model?.stall);
+    killGroup(r.child, 'SIGTERM');
+    const inContainer = a.worktree !== null && sandboxOf(a) !== undefined;
+    if (inContainer) {
+      for (const other of running.values()) if (other !== r && other.action.issue === a.issue) other.killed = true;
+    }
+    const stop = (async () => {
+      if (inContainer) {
+        const name = containerName(ctx.root, a.issue);
+        const foreignNet = used.get(name)?.foreignNet;
+        used.delete(name);
+        starts.delete(name);
+        for (const w of await removeJobSandbox(ctx.root, a.issue, process.env, foreignNet)) say(`werk: warning: #${a.issue}: ${w}`);
+      }
+      writeLive(a, formatLine({ kind: 'werk', text: `stopped: ${reason}` }));
+      try {
+        await engine.stopped(ctx, a.issue, { stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), ...(r.model && (r.model.seen ?? r.model.session) ? { session: r.model.seen ?? r.model.session } : {}), why, reason });
+        say(`#${a.issue} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
+      } catch (e) {
+        givenUp.add(r.key);
+        if (!(e instanceof UsageError)) failed = true;
+        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+      }
+    })();
+    stops.add(stop);
+    void stop.finally(() => stops.delete(stop));
   }
 
   /** The job container of a build or review action, started once however many actions of the job ask. */
@@ -300,7 +350,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     used.set(name, entry);
     let start = starts.get(name);
     if (!start) {
-      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config, ctx.runner) });
+      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config) });
       starts.set(name, start);
       start.catch((e) => {
         if (e instanceof ForeignNetwork) entry.foreignNet = true;
@@ -315,9 +365,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   /** A sandboxed command: in the job's container when the action has a worktree, else in a one-shot container. Not started, and not journaled, when the sandbox refuses. */
-  function launchSandboxed(a: Action, command: string, sandbox: string, log: string): Running {
-    const child: Child = { pid: undefined, done: Promise.resolve(null) };
-    const r: Running = { key: key(a), action: a, child, log, killed: false };
+  function launchSandboxed(r: Running, command: string, sandbox: string): void {
+    const { action: a, child, log } = r;
     const spawnIt = async (): Promise<number | null> => {
       let argv: string[] | undefined;
       let oneShot: { name: string; envFile: string } | undefined;
@@ -358,9 +407,9 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       }
       try {
         if (r.killed) return null;
-        journalStarted(a);
+        journalStarted(a, r.model?.session);
         sayStarted(a);
-        const spawned = spawnLogged(command, a.cwd, log, argv);
+        const spawned = spawnLogged(command, a.cwd, log, argv, r.model ? (line) => onLine(r, line) : undefined);
         child.pid = spawned.pid;
         if (r.killed) killGroup(child, 'SIGTERM');
         return await spawned.done;
@@ -380,15 +429,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       r.refused = true;
       return null;
     });
-    return r;
   }
 
-  function start(a: Action): void {
-    if (palBuild(a)) {
-      running.set(key(a), palRunning(a, (ctl) => palSequence(a, ctl)));
-      return;
-    }
-    const r = launch(a);
+  function start(a: Action, plan?: ModelPlan): void {
+    const r = launch(a, plan);
     running.set(r.key, r);
     // A sandboxed action says so once its container is ready.
     if (sandboxOf(a) === undefined) sayStarted(a);
@@ -399,180 +443,29 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (${how})`);
   }
 
-  // ── pal builds ───────────────────────────────────────────────────────────
-
-  const brief = (a: Action) => engine.freshBrief(a);
-  const builderLabel = (a: Action) => `werk #${a.issue} build`;
-
-  /** The builders pal lists for this job, else a failure message. */
-  async function palList(a: Action, ctl: PalControl): Promise<PalAgent[] | string> {
-    const r = await ctl.call(['agent', 'list', '--dir', a.worktree ?? a.cwd, '--label', builderLabel(a), '--json']);
-    if (!r.ok) return r.error ?? 'failed';
-    return (Array.isArray(r.result) ? (r.result as PalAgent[]) : []).filter((x) => builderIssue(x.label) === a.issue);
-  }
-
-  /** Journals a started builder (a failure is printed and ignored) with the pal id as its session. */
-  function palStarted(a: Action, id: string, claudeDir?: unknown): void {
-    try {
-      engine.started(ctx, a.issue, { session: id, ...(typeof claudeDir === 'string' && claudeDir !== '' && isAbsolute(claudeDir) ? { claudeDir } : {}) });
-    } catch (e) {
-      say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
-    }
-  }
-
-  /** Step 4: waits for the builder's turn; a needs_you wait polls until answered, a timeout waits again. */
-  async function palAwait(a: Action, ctl: PalControl, id: string, afterStart: boolean): Promise<PalEnd> {
-    let after = afterStart;
-    for (;;) {
-      const r = await ctl.call(['agent', 'wait', id, ...(after ? ['--after-start'] : []), '--timeout', '3600', '--json']);
-      if (ctl.stopped) return 'stopped';
-      after = false;
-      if (r.result?.needs_you === true) {
-        const end = await palNeedsYou(a, ctl, id);
-        if (end) return end;
-        continue;
-      }
-      if (r.ok) return 'turn';
-      if (r.result?.status === 'working') continue; // pal's own timeout: a builder may work for hours
-      say(`#${a.issue} ${label(a)}: pal agent wait ${id} failed: ${r.error ?? 'failed'}`);
-      return 'gone';
-    }
-  }
-
-  /** Step 5: journals the wait once, then polls until the builder is answered; null when it is. */
-  async function palNeedsYou(a: Action, ctl: PalControl, id: string): Promise<PalEnd | null> {
-    ctx.journal.append(a.issue, { kind: 'needs-you', stage: a.stage, session: id });
-    say(`#${a.issue} ${label(a)}: needs you in pal (${id}); pal agent read ${id} shows the prompt`);
-    for (;;) {
-      await ctl.sleep(palPollMs());
-      if (ctl.stopped) return 'stopped';
-      const list = await palList(a, ctl);
-      if (ctl.stopped) return 'stopped';
-      if (typeof list === 'string') {
-        say(`#${a.issue} ${label(a)}: pal agent list failed: ${list}`);
-        return 'gone';
-      }
-      const agent = list.find((x) => x.id === id);
-      if (!agent) {
-        say(`#${a.issue} ${label(a)}: pal agent ${id} is gone`);
-        return 'gone';
-      }
-      if (agent.needs_you !== true) return null;
-    }
-  }
-
-  /** Sends the builder a message, then awaits its turn; a failed send is the agent being gone. */
-  async function palSend(a: Action, ctl: PalControl, id: string, text: string): Promise<PalEnd> {
-    const r = await ctl.call(['agent', 'send', id, text, '--json']);
-    if (ctl.stopped) return 'stopped';
-    if (!r.ok) {
-      say(`#${a.issue} ${label(a)}: pal agent send ${id} failed: ${r.error ?? 'failed'}`);
-      return 'gone';
-    }
-    return palAwait(a, ctl, id, true);
-  }
-
-  /** Step 2: a new builder in the job's space. */
-  async function palStart(a: Action, ctl: PalControl): Promise<PalEnd> {
-    // The host's git identity goes along, so a commit works inside pal's container.
-    const env = { ...process.env, ...gitIdentityEnv(await hostGitIdentity(ctx.root)) };
-    const r = await ctl.call(['-C', a.worktree ?? a.cwd, 'agent', 'start', ctx.config.run.pal_agent, '--model', a.agent!.model!, '--task', brief(a), '--label', builderLabel(a), '--json'], env);
-    if (ctl.stopped) return 'stopped';
-    const id = (r.result as { id?: unknown } | null)?.id;
-    if (!r.ok || typeof id !== 'string') {
-      say(`#${a.issue} ${label(a)}: pal agent start failed: ${r.error ?? 'no id'}`);
-      return 'gone';
-    }
-    ctl.id = id;
-    palStarted(a, id, (r.result as { claude_dir?: unknown }).claude_dir);
-    say(`#${a.issue} ${label(a)}: started in pal (${id})`);
-    return palAwait(a, ctl, id, true);
-  }
+  // ── model profiles ───────────────────────────────────────────────────────
 
   /**
-   * The check before a pal build starts or continues an agent: why the action is refused, else null. A profile with `sandbox`
-   * runs only when pal's own sandbox applies and the host has a git identity; werk's `[sandboxes.<name>]` does not run the builder, only the job's repo commands.
-   * When pal's sandbox applies the build runs sandboxed, which is journaled once per job.
+   * How a model action starts: its resume form when there is a session to continue (and `model_resume`), else a fresh run with a
+   * session id of werk's own for `{session}`. `rerun` is werk's own rejection of the first run: it continues that run's session
+   * with the rejection paragraph in its brief. Null without `[run] model_command`.
    */
-  async function palSandboxGate(a: Action): Promise<string | null> {
-    const ctl = palControl();
-    lookups.add(ctl);
-    let status: engine.PalSandboxStatus;
-    try {
-      const r = await ctl.call(['-C', ctx.root, 'host', '--json']);
-      status = engine.palSandboxStatus(r);
-    } finally {
-      lookups.delete(ctl);
-    }
-    if (stopped()) return null;
-    const sandbox = a.agent!.sandbox;
-    if (!status.applies) return sandbox !== undefined ? status.reason : null;
-    if (sandbox !== undefined) {
-      const id = await hostGitIdentity(ctx.root);
-      if (!id.name) return 'git user.name is not set; a commit in the container would fail';
-      if (!id.email) return 'git user.email is not set; a commit in the container would fail';
-    }
-    if (!ctx.journal.read().some((e) => e.issue === a.issue && e.kind === 'pal-sandbox')) ctx.journal.append(a.issue, { kind: 'pal-sandbox', stage: 'build', ...(sandbox !== undefined ? { sandbox } : {}) });
-    return null;
-  }
-
-  /** Whether a pal build may start or continue an agent; a refusal is printed, and the action is left alone for this run. */
-  async function palAllowed(a: Action): Promise<boolean> {
-    const why = await palSandboxGate(a);
-    if (stopped()) return false;
-    if (why === null) return true;
-    say(`#${a.issue} ${label(a)}: sandbox ${a.agent!.sandbox}: ${why}`);
-    givenUp.add(key(a));
-    failed = true;
-    return false;
-  }
-
-  /** Steps 1 to 4 for a build action: find the builder, else start one. */
-  async function palSequence(a: Action, ctl: PalControl): Promise<PalEnd> {
-    const list = await palList(a, ctl);
-    if (ctl.stopped) return 'stopped';
-    if (typeof list === 'string') {
-      say(`#${a.issue} ${label(a)}: pal agent list failed: ${list}`);
-      return 'gone';
-    }
-    const found = list.find((x) => x.id === a.session) ?? list[0];
-    if (!found) return palStart(a, ctl);
-    ctl.id = found.id;
-    if (found.needs_you === true) {
-      const end = await palNeedsYou(a, ctl, found.id);
-      return end ?? palAwait(a, ctl, found.id, false);
-    }
-    if (found.status === 'working') {
-      say(`#${a.issue} ${label(a)}: awaiting builder in pal (${found.id})`);
-      return palAwait(a, ctl, found.id, false);
-    }
-    const sent = await ctl.call(['agent', 'send', found.id, engine.continueBrief(a), '--json']);
-    if (ctl.stopped) return 'stopped';
-    if (!sent.ok) return palStart(a, ctl);
-    palStarted(a, found.id, found.claude_dir);
-    say(`#${a.issue} ${label(a)}: continued in pal (${found.id})`);
-    return palAwait(a, ctl, found.id, true);
-  }
-
-  /** A running pal build: `child.done` is the whole sequence, 0 for a finished turn, 1 for a builder given up, null when interrupted. */
-  function palRunning(a: Action, steps: (ctl: PalControl) => Promise<PalEnd>): Running {
-    const ctl = palControl();
-    const done = steps(ctl).then((end) => (end === 'turn' ? 0 : end === 'gone' ? 1 : null));
-    return { key: key(a), action: a, child: { pid: undefined, done }, log: logFile(a), killed: false, pal: ctl };
-  }
-
-  /** The id of the builder pal finds for an action, for reporting a result file that was already there. */
-  async function palFindId(a: Action): Promise<string | null> {
-    const ctl = palControl();
-    lookups.add(ctl);
-    let list: Awaited<ReturnType<typeof palList>>;
-    try {
-      list = await palList(a, ctl);
-    } finally {
-      lookups.delete(ctl);
-    }
-    if (typeof list === 'string') return null;
-    return (list.find((x) => x.id === a.session) ?? list[0])?.id ?? null;
+  function modelPlan(a: Action, rerun?: { paragraph: string; session?: string }): ModelPlan | null {
+    const run = ctx.config.run;
+    const cont = rerun ? (rerun.session ?? null) : a.session;
+    const fresh = randomUUID();
+    const answer = a.return === 'answer' && a.answer !== undefined ? `\n\nA person answered your question: ${a.answer}` : '';
+    const continued = `${engine.continueBrief(a)}${rerun ? ` ${rerun.paragraph}` : ''}${answer}`;
+    const m = engine.modelCommand(
+      run,
+      a.agent!.model!,
+      { prompt_file: a.prompt_file!, result_file: a.result_file!, worktree: a.cwd, job_dir: ctx.store.exchangeDir(a.issue, a.worktree ?? undefined), usage_file: ctx.store.usageFile(a.issue, a.stage, a.reviewer, a.worktree ?? undefined) },
+      cont,
+      { fresh: { session: fresh, brief: engine.freshBrief(a) }, continued },
+    );
+    if (m === null) return null;
+    if (m.resume !== undefined) return { command: m.resume, session: cont! };
+    return { command: m.command, ...(run.model_command!.includes('{session}') ? { session: fresh } : {}) };
   }
 
   // ── handling ─────────────────────────────────────────────────────────────
@@ -594,12 +487,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const markHandled = (a: Action) => handled.set(key(a), mtime(a.result_file!));
 
   /** Reports a finished agent action; a first rejection starts it again, a second leaves it for a person. */
-  async function finishAgent(a: Action, pal: string | null = null): Promise<void> {
+  async function finishAgent(a: Action, session?: string, usage?: Usage): Promise<void> {
     const k = key(a);
     const own = checkOwn(a);
     if (own === null) {
       try {
-        const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(pal ? { session: pal } : {}) });
+        const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(session ? { session } : {}), ...(usage ? { usage } : {}) });
         markHandled(a);
         if (out.counted) say(`#${a.issue} ${label(a)}: already counted with the round, now ${out.stage}`);
         else say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
@@ -627,12 +520,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         return;
       }
       rejected.set(k, paragraph);
-      if (pal) {
-        // The builder still sits in its space: it gets the rejection there, the prompt file stays as it is.
-        say(`#${a.issue} ${label(a)}: result rejected, sent to the builder`);
-        running.set(k, palRunning(a, (ctl) => ((ctl.id = pal), palSend(a, ctl, pal, paragraph))));
-        return;
-      }
       try {
         // The folder is re-checked right before the append: the agent may have swapped it or the file for a link.
         ctx.store.exchangeDir(a.issue, a.worktree ?? undefined);
@@ -644,10 +531,11 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         return;
       }
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
-      if (palBuild(a)) {
-        // No builder to send it to: a new one starts, so pal's sandbox is checked again.
-        if (!(await palAllowed(a))) return;
-        running.set(k, palRunning(a, (ctl) => palSequence(a, ctl)));
+      if (a.agent!.model !== undefined) {
+        // The rerun continues the session the first run recorded, when there is one.
+        const plan = modelPlan(a, { paragraph, ...(session ? { session } : {}) });
+        if (plan === null) return;
+        running.set(k, launch(a, plan));
         return;
       }
       running.set(k, launch(a));
@@ -686,24 +574,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       return;
     }
     if (r.killed) return;
-    if (r.pal) {
-      if (code !== 0) {
-        // The agent or pal is gone: state stays as it is and the action is left for this run.
-        givenUp.add(r.key);
-        failed = true;
-        return;
-      }
-      const id = r.pal.id!;
-      if (!existsSync(a.result_file!) && !nudged.has(r.key) && !stopped()) {
-        nudged.add(r.key);
-        say(`#${a.issue} ${label(a)}: nudged (no result file)`);
-        running.set(r.key, palRunning(a, (ctl) => ((ctl.id = id), palSend(a, ctl, id, PAL_NUDGE))));
-        return;
-      }
-      await finishAgent(a, id);
-      return;
-    }
-    await finishAgent(a);
+    await finishAgent(a, r.model ? (r.model.seen ?? r.model.session) : undefined, r.model?.usage);
   }
 
   /** Waits for any running action to finish and handles it. */
@@ -717,7 +588,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   function restoreParagraphs(): void {
     for (const [k, paragraph] of rejected) {
       const r = running.get(k);
-      if (r?.pal) continue; // a pal builder got the paragraph as a message
       const file = r?.action.prompt_file;
       if (!file || !existsSync(file)) continue;
       try {
@@ -739,6 +609,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   async function loop(): Promise<void> {
     while (!stopped()) {
+      // A stopped agent's job is in needs-human before the next pass looks at it.
+      await Promise.all(stops);
       /** An already-written result file was reported this pass: the next stage is only known to `next`. */
       let reported = false;
       let actions: Action[];
@@ -755,37 +627,22 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (running.has(k) || givenUp.has(k)) continue;
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
-          if (a.agent!.model !== undefined && !palBuild(a)) {
-            const m = engine.modelCommand(
-              ctx.config.run,
-              a.agent!.model,
-              {
-                prompt_file: a.prompt_file!,
-                result_file: a.result_file!,
-                worktree: a.cwd,
-                job_dir: ctx.store.exchangeDir(a.issue, a.worktree ?? undefined),
-                usage_file: ctx.store.usageFile(a.issue, a.stage, a.reviewer, a.worktree ?? undefined),
-              },
-              a.session,
-            );
-            if (m === null) {
+          let plan: ModelPlan | undefined;
+          if (a.agent!.model !== undefined) {
+            const p = modelPlan(a);
+            if (p === null) {
               fail(`profile "${a.agent!.profile}" uses a model ("${a.agent!.model}"); set [run] model_command to run model profiles under werk run`, 2);
               break;
             }
-            a.agent = { ...a.agent!, ...m };
+            plan = p;
           }
           if (existsSync(a.result_file!)) {
-            const found = palBuild(a) ? await palFindId(a) : null;
-            // A signal interrupted the lookup: leave the result for the next run to report.
-            if (stopped()) break;
-            await finishAgent(a, found);
+            await finishAgent(a);
             reported = true;
             continue;
           }
-          if (palBuild(a) && !(await palAllowed(a))) {
-            if (stopped()) break;
-            continue;
-          }
+          start(a, plan);
+          continue;
         }
         start(a);
       }
@@ -795,7 +652,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         break;
       }
       if (running.size === 0) {
-        if (reported) continue;
+        if (reported || stops.size) continue;
         if (engine.status(ctx).some((j) => mine(j.issue) && j.waiting_on === 'checks')) {
           await sleep(checksInterval);
           continue;
@@ -806,6 +663,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     }
     // Nothing more starts; what still runs is waited for.
     while (running.size && !hard) await waitOne();
+    await Promise.all(stops);
   }
 
   await Promise.race([loop(), hardStopped]);
