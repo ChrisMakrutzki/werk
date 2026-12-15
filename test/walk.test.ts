@@ -1807,6 +1807,72 @@ describe('behind check', () => {
     ok('report', '91');
     assert.equal(stage(91), 'needs-human');
   });
+
+  it('the behind check reads through an answer to a conflict return', () => {
+    const behind = join(fixture(), 'behind');
+    const c = toBuild(92, 'answered');
+    writeFileSync(join(behind, '92'), '');
+    const stateFile = join(root, '.werk', 'state', '92.json');
+    write(stateFile, { ...JSON.parse(readFileSync(stateFile, 'utf8')), feedback: { kind: 'answer', question: 'q', answer: 'a', prior: { kind: 'conflict' } } });
+    write(c.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    const r = werk('report', '92');
+    assert.equal(r.code, 2);
+    assert.match(r.out.error, /branch is behind/);
+    assert.equal(stage(92), 'build');
+  });
+});
+
+describe('answered build prompt', () => {
+  let outer: string;
+  const stage = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).stage;
+  /** Takes an issue to build with `feedback` as the return it works from, has the builder stop with a question, and resumes it with an answer; returns the build prompt. */
+  function answered(n: number, feedback: object) {
+    addIssue(n, 'ready');
+    const [intake] = ok('next', '--only', String(n));
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug: `answered-${n}`, risk: 'low', flags: [] });
+    ok('report', String(n));
+    const [spec] = ok('next', '--only', String(n));
+    write(spec.result_file, { spec_markdown: '# Spec' });
+    ok('report', String(n));
+    const [build] = ok('next', '--only', String(n));
+    const stateFile = join(root, '.werk', 'state', `${n}.json`);
+    write(stateFile, { ...JSON.parse(readFileSync(stateFile, 'utf8')), feedback });
+    write(build.result_file, { verdict: 'blocked', message: 'Postgres or SQLite?' });
+    ok('report', String(n));
+    assert.equal(stage(n), 'needs-human');
+    ok('resume', String(n), '--answer', 'SQLite, please');
+    const [again] = ok('next', '--only', String(n));
+    assert.equal(again.return, 'answer');
+    return readFileSync(again.prompt_file, 'utf8');
+  }
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-answered-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('holds the question, the answer and the review findings the builder was working from', () => {
+    const prompt = answered(95, { kind: 'review', findings: [{ file: 'src/db.ts', line: 3, severity: 'must', summary: 'close the handle', reviewer: 'code' }] });
+    assert.match(prompt, /Postgres or SQLite\?/);
+    assert.match(prompt, /The answer: SQLite, please/);
+    assert.match(prompt, /<findings>[\s\S]*\[must\] src\/db\.ts:3 \(code\): close the handle/);
+    assert.ok(prompt.indexOf('The answer:') < prompt.indexOf('What you were working from'), 'the answer comes first');
+    assert.equal(prompt.split('Commits so far on the branch').length - 1, 1);
+  });
+
+  it('holds the answer and the gate log after a gate return', () => {
+    const prompt = answered(96, { kind: 'gate', log: 'boom in the check' });
+    assert.match(prompt, /The answer: SQLite, please/);
+    assert.match(prompt, /<gate-log>[\s\S]*boom in the check/);
+    assert.equal(prompt.split('Commits so far on the branch').length - 1, 1);
+  });
 });
 
 describe('carried commits', () => {
