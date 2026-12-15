@@ -2747,13 +2747,20 @@ describe('symlinks planted by a container', () => {
   });
 
   it('a dangling spec.md link is an error naming the path, not "(no spec)"', () => {
-    plant(state(92, 'spec.md'));
+    addIssue(124, 'ready');
+    const [intake] = ok('next', '--only', '124');
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug: 'dangling-spec', risk: 'low', flags: [] });
+    ok('report', '124');
+    const [spec] = ok('next', '--only', '124');
+    write(spec.result_file, { spec_markdown: '# Spec\n\nThe spec.' });
+    assert.equal(ok('report', '124').stage, 'build');
+    plant(state(124, 'spec.md'));
     rmSync(victim);
-    const r = werk('next', '--only', '92');
+    const r = werk('next', '--only', '124');
     assert.notEqual(r.code, 0);
     assert.match(r.out.error ?? r.stderr, /spec\.md is not a regular file/);
     assert.doesNotMatch(JSON.stringify(r.out), /\(no spec\)/);
-    rmSync(state(92, 'spec.md'));
+    rmSync(state(124, 'spec.md'));
   });
 
   it('gate.log link is replaced, the target untouched', () => {
