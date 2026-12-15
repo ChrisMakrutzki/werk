@@ -406,13 +406,15 @@ export class WtWorktrees implements Worktrees {
   async create(branch: string) {
     const base = await this.defaultBranch();
     await git(this.root, 'fetch', '--quiet', 'origin', base);
+    // No --no-hooks: wt reads project hooks from the worktree it runs in, here the main checkout (the user's own, which no job writes), not the new worktree.
+    // Users rely on pre-start/post-start there for setup such as `npm ci`.
     const r = JSON.parse(await guarded(this.root, 'wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json'])) as { path: string };
     return { path: r.path };
   }
 
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
-    const args = ['-C', this.root, 'remove', path, '--foreground', '--yes', '--force', opts.deleteBranch ? '--force-delete' : '--no-delete-branch'];
+    const args = ['-C', this.root, 'remove', path, '--foreground', '--yes', '--no-hooks', '--force', opts.deleteBranch ? '--force-delete' : '--no-delete-branch'];
     // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
     if (!opts.dryRun) {
       await assertSafe(path);
@@ -459,6 +461,7 @@ export class PalWorktrees implements Worktrees {
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     // After a merge the job's leftovers may be uncommitted (--force) and the branch goes; on drop both stay.
+    // `pal space remove` runs wt's remove hooks from the main checkout and the user's config, and has no flag to skip them.
     const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force', '--delete-branch'] : ['--keep-branch'])];
     // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
     if (!opts.dryRun) {

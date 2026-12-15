@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, unsafeGitConfig } from '../src/git.js';
+import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
 let dir: string;
 let work: string;
@@ -429,6 +429,39 @@ describe('repo hooks and repo config', () => {
     const worktrees = new GitWorktrees(root, async () => 'main');
     await assert.rejects(worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: true }), (e) => e instanceof UnsafeGitConfigError && e.dir === path);
     assert.ok(existsSync(path), 'nothing removed');
+  });
+
+  it("removes a wt worktree without hooks, and creates one with the main checkout's", async () => {
+    const root = scenario('wt', () => {});
+    const bin = join(dir, 'wt-bin');
+    const log = join(dir, 'wt-argv.log');
+    const created = join(dir, 'wt-created');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'wt'), `#!/bin/sh\nnode -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> '${log}'\nif [ "$3" = switch ]; then mkdir -p '${created}'; echo '{"path": "${created}"}'; fi\n`);
+    chmodSync(join(bin, 'wt'), 0o755);
+    const logged = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}:${savedPath}`;
+    try {
+      const worktrees = new WtWorktrees(root, async () => 'main');
+      assert.deepEqual(await worktrees.create('job-branch'), { path: created });
+      assert.deepEqual(logged(), [['-C', root, 'switch', '--create', 'job-branch', '--base', 'origin/main', '--no-cd', '--yes', '--format', 'json']]);
+
+      const path = join(dir, 'wt-linked');
+      git(root, 'worktree', 'add', '-q', '-b', 'linked', path);
+      rmSync(log);
+      await worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: true });
+      assert.deepEqual(logged(), [['-C', root, 'remove', path, '--foreground', '--yes', '--no-hooks', '--force', '--force-delete']]);
+      rmSync(log);
+      await worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: false });
+      assert.deepEqual(logged(), [['-C', root, 'remove', path, '--foreground', '--yes', '--no-hooks', '--force', '--no-delete-branch']]);
+      rmSync(log);
+      const described = await worktrees.remove(path, 'linked', { dryRun: true, deleteBranch: true });
+      assert.deepEqual(logged(), []);
+      assert.ok(described.includes('--no-hooks'));
+    } finally {
+      process.env.PATH = savedPath;
+    }
   });
 
   it('keeps git status out of a repo nested in the worktree, and adds to config already in the environment', () => {
