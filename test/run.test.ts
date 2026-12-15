@@ -1140,7 +1140,7 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(!existsSync(join(root, '.werk', 'state', '7.start.lock')), 'the lock is released');
     });
 
-    it('leaves a running agent\'s prompt alone in next, and rewrites it once the process is gone', async () => {
+    it('leaves a running agent\'s prompt alone in next, also once the process is gone while the journal says it runs', async () => {
       setup(claudeSandboxed());
       toBuild();
       mark('claude-stall');
@@ -1156,8 +1156,9 @@ describe('werk run, sandboxed profiles', () => {
       const r = await exited;
       assert.equal(r.code, 143, r.err);
       assert.ok(!existsSync(markerFile(7, 'build')));
+      // `started` is journaled and no report followed, so the journal says it still runs and next leaves the prompt alone.
       assert.equal(werk('next', '--only', '7').code, 0);
-      assert.doesNotMatch(prompt(a), /KEEP THIS/);
+      assert.match(prompt(a), /KEEP THIS/);
     });
 
     it('ignores a marker whose process is gone', () => {
