@@ -27,14 +27,24 @@ export interface Checks {
   detail: string;
 }
 
-/** What only the slow timers know: PR checks by PR number, pal agents by issue (builders). */
+/** What only the slow timers know: PR checks by PR number, and each running agent's last tool call by `agentKey`. */
 export interface Live {
   checks: Map<number, Checks>;
-  pal: Map<number, { id: string; status: string }>;
+  lastTool: Map<string, string>;
 }
 
 export function emptyLive(): Live {
-  return { checks: new Map(), pal: new Map() };
+  return { checks: new Map(), lastTool: new Map() };
+}
+
+/** The key of a running agent: issue, stage and reviewer. */
+export function agentKey(a: { issue: number; stage: string; reviewer?: string }): string {
+  return `${a.issue}|${a.stage}|${a.reviewer ?? ''}`;
+}
+
+/** The name of an agent's live log in the job's state dir: `<stage>.log`, `review.<reviewer>.log`. */
+export function logKey(stage: string, reviewer?: string): string {
+  return reviewer ? `review.${reviewer}` : stage;
 }
 
 export interface Snapshot {
@@ -113,8 +123,8 @@ export interface RunningAgent {
   command?: string;
   session?: string;
   started: string;
-  /** From pal (builders it runs): working, idle, needs you; undefined without pal. */
-  status?: string;
+  /** The text of the last `tool` line of its live log; set from `live`. */
+  lastTool?: string;
 }
 
 /**
@@ -157,43 +167,10 @@ export function runningAgents(entries: JournalEntry[], live?: Live): RunningAgen
   }
   const out = [...running.values()];
   for (const a of out) {
-    const pal = a.stage === 'build' ? live?.pal.get(a.issue) : undefined;
-    if (pal) a.status = pal.status;
+    const tool = live?.lastTool.get(agentKey(a));
+    if (tool) a.lastTool = tool;
   }
   return out;
-}
-
-/** One agent as `pal agent list --json` reports it. */
-export interface PalAgent {
-  id: string;
-  label: string;
-  status: string;
-  needs_you?: boolean;
-  dir?: string;
-}
-
-/** The issue a pal agent label names as its build ("<space> / werk #N build"), else null. */
-export function builderIssue(label: string): number | null {
-  const m = /(?:^|\/ )werk #(\d+) build$/.exec(label);
-  return m ? Number(m[1]) : null;
-}
-
-/** werk's builders among pal's agents, by issue: labelled "werk #N build" (pal puts "<space> / " before it), in the job's worktree. */
-export function palBuilders(agents: PalAgent[], jobs: Job[]): Map<number, { id: string; status: string }> {
-  const out = new Map<number, { id: string; status: string }>();
-  for (const a of agents) {
-    const issue = builderIssue(a.label);
-    if (issue === null) continue;
-    const job = jobs.find((j) => j.issue === issue);
-    if (job?.worktree && a.dir && a.dir !== job.worktree) continue;
-    out.set(issue, { id: a.id, status: a.needs_you ? 'needs you' : a.status });
-  }
-  return out;
-}
-
-/** pal's word for an agent waiting on a prompt or question, shown as "needs you". */
-export function palStatus(status: string): string {
-  return /block|need|wait|prompt/i.test(status) ? 'needs you' : status;
 }
 
 /** A running agent's mark: a spinner frame per tick, or a dot where nothing animates (print, tests). */
@@ -207,9 +184,9 @@ export const SPIN_MS = 100;
 /** The views take clicks and the wheel; pointer moves would only redraw. Shift (Option in iTerm2) still selects text. */
 export const MOUSE = { motion: false } as const;
 
-/** Whether a project has an agent at work (not one waiting on a person): what the spinner turns for. */
+/** Whether a project has an agent at work: what the spinner turns for. */
 export function busy(s: Snapshot, live: Live): boolean {
-  return runningAgents(s.entries, live).some((a) => !(a.status && palStatus(a.status) === 'needs you'));
+  return runningAgents(s.entries, live).length > 0;
 }
 
 export function age(fromIso: string | null, now: number): string {
@@ -263,9 +240,6 @@ export function detailSections(s: Snapshot, row: JobRow, live: Live): DetailSect
   if (j.pr) out.push(`PR ${j.pr.url}${row.checks ? ` · checks ${row.checks.state}: ${row.checks.detail}` : ''}`);
   if (j.branch) out.push(`branch ${j.branch}`);
   if (j.worktree) out.push(`worktree ${j.worktree}`);
-  if (j.space) out.push(`space ${j.space}`);
-  const pal = live.pal.get(j.issue);
-  if (pal) out.push(`pal builder ${pal.id} (${palStatus(pal.status)})`);
   const sessions = Object.entries(j.sessions);
   if (sessions.length) out.push(`sessions ${sessions.map(([k, v]) => `${k}=${v}`).join(', ')}`);
   if (j.review.pending?.length) out.push(`reviewers this round: ${j.review.pending.join(', ')}`);
@@ -337,9 +311,8 @@ export function fullGateLog(root: string, issue: number): string[] {
 /** A tab's label: the project, its jobs in progress, and a mark when a person or a builder waits. */
 export function tabLabel(model: { snap: Snapshot; live: Live }): string {
   const rows = jobRows(model.snap, model.live, false);
-  const needs = runningAgents(model.snap.entries, model.live).some((a) => a.status && palStatus(a.status) === 'needs you');
   const person = rows.some((r) => r.actor === 'person');
-  return `${model.snap.project} ${rows.length}${needs ? ' · needs you' : person ? ' · waiting on you' : ''}`;
+  return `${model.snap.project} ${rows.length}${person ? ' · waiting on you' : ''}`;
 }
 
 // ── tiles ──────────────────────────────────────────────────────────────────

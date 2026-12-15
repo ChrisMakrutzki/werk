@@ -9,7 +9,7 @@ import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
 import { reviewerProfile } from '../routing.js';
 import type { Job, Stage } from '../types.js';
-import { age, type Live, palStatus, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
+import { age, type Live, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
 /** How a cell is drawn: `p:<profile>` in that profile's colour, `lit` for a reviewer of the current round. */
 export type Role = '' | 'text' | 'muted' | 'line' | 'frame' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | 'werk' | `p:${string}`;
@@ -67,7 +67,7 @@ export interface FactoryInput {
   entries: JournalEntry[];
   width: number;
   now: number;
-  /** How werk runs agents here, e.g. "pal in rex": resolved by the caller, which may ask pal. */
+  /** How werk makes worktrees here, e.g. "auto → plain, wt on PATH": resolved by the caller. */
   runner: string;
   live?: Live;
   /** Journal lines in the log strip. */
@@ -132,10 +132,7 @@ export function textMeter(value: number, n: number): string {
 function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null, as?: Role): Span[] {
   const tone: Role = as ?? `p:${profile}`;
   if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
-  const status = a.status ? palStatus(a.status) : 'running';
-  // A builder waiting on a person must read in full, so it goes without its age.
-  if (status === 'needs you') return [{ text: `#${job.issue}`, role: 'bold' }, { text: narrow ? ' needs you' : ' ◆ needs you', role: 'you' }];
-  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)} ${status === 'running' ? '' : status}`.trimEnd(), role: tone }];
+  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)}`, role: tone }];
   if (usual) {
     // Its run against the stage's usual time, full at twice that: past it gold, past twice it red.
     const ratio = (now - Date.parse(a.started)) / usual;
@@ -149,7 +146,7 @@ function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile
   return [
     { text: `#${job.issue}`, role: 'bold' },
     { text: ` ${age(a.started, now)} ` },
-    { text: `${spin(tick)} ${status}`, role: tone },
+    { text: `${spin(tick)} running`, role: tone },
   ];
 }
 
@@ -470,7 +467,6 @@ export function layout(input: FactoryInput): Diagram {
   const builders = running.filter((a) => a.stage === 'build').length;
   const reviewing = running.filter((a) => a.stage === 'review').length;
   const checks = jobs.filter((j) => j.stage === 'ready-to-merge' && config.merge.auto !== 'never').length;
-  const needsYou = running.filter((a) => a.status && palStatus(a.status) === 'needs you').length;
   const status: [string, number | string, Role][] = [
     ['builders', `${builders}/${config.concurrency}`, builders ? `p:${config.stages.build.agent}` : 'muted'],
     ['reviewers', reviewing, reviewing ? 'lit' : 'muted'],
@@ -480,10 +476,7 @@ export function layout(input: FactoryInput): Diagram {
   labels.push({
     x: 1,
     y: ly,
-    spans: [
-      ...status.flatMap(([k, v, role]): Span[] => [{ text: `${k} `, role: 'muted' }, { text: `[${v}]`, role }, { text: '  ' }]),
-      needsYou ? { text: ` needs you [${needsYou}] `, role: 'alert' } : { text: 'needs you [0]', role: 'muted' },
-    ],
+    spans: status.flatMap(([k, v, role]): Span[] => [{ text: `${k} `, role: 'muted' }, { text: `[${v}]`, role }, { text: '  ' }]),
   });
   ly += 1;
   const n = input.logLines ?? 5;

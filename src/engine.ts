@@ -1,14 +1,13 @@
 // Commands on top of the state machine: performs effects, renders prompts,
 // builds actions. Every board, git and PR call goes through the ports.
 
-import { execFileSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
-import { dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
-import { parse as parseToml } from 'smol-toml';
+import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { agentInJobContainer, buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
-import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
+import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { Journal, type JournalEvent } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition, unposted } from './machine.js';
@@ -40,129 +39,28 @@ export function makeCtx(root: string, config: Config): Ctx {
   const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
-    return {
-      root,
-      config,
-      store,
-      journal,
-      source: new FixtureSource(dir),
-      worktrees: new FixtureWorktrees(dir),
-      forge: new FixtureForge(dir),
-      // A fixture drives the pal path in tests when the config asks for pal; worktrees stay fixtures.
-      runner: config.runner === 'pal' ? 'pal' : 'fixture',
-    };
+    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), forge: new FixtureForge(dir), runner: 'fixture' };
   }
   const forge = new GitHubForge(root);
-  const runner = resolveRunner(config, root);
+  const runner = resolveRunner(config);
   const defaultBranch = () => forge.defaultBranch();
-  const worktrees =
-    runner.worktrees === 'pal'
-      ? new PalWorktrees(root, defaultBranch)
-      : runner.worktrees === 'wt'
-        ? new WtWorktrees(root, defaultBranch)
-        : new GitWorktrees(root, defaultBranch);
+  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
   return { root, config, store, journal, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
 }
 
 export interface RunnerChoice {
-  name: 'pal' | 'plain';
-  worktrees: 'pal' | 'wt' | 'git';
+  name: 'plain';
+  worktrees: 'wt' | 'git';
   why: string;
 }
 
-/** The terminal app pal detects (`pal host`): rex, herdr-app or none; null when this pal is too old to say. */
-function palHost(root: string): string | null {
-  try {
-    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
-    return (JSON.parse(out) as { result: { host: string } }).result.host;
-  } catch {
-    return null;
-  }
-}
-
-/** Whether pal's own sandbox applies to the project's spaces: `reason` says why not. */
-export type PalSandboxStatus = { applies: true } | { applies: false; reason: string };
-
-/** The sandbox status in a `pal host --json` reply (`ok`, `result`, `error` of its envelope). */
-export function palSandboxStatus(reply: { ok: boolean; result: unknown; error?: string }): PalSandboxStatus {
-  if (!reply.ok) return { applies: false, reason: `pal host failed: ${(reply.error ?? 'failed').split('\n')[0]}` };
-  const sandbox = (reply.result as { sandbox?: { available?: unknown; configured?: unknown } | null } | null)?.sandbox;
-  if (sandbox === undefined || sandbox === null || typeof sandbox !== 'object') return { applies: false, reason: 'pal reports no sandbox status; update pal' };
-  if (sandbox.available !== true) return { applies: false, reason: "pal's sandbox is not available" };
-  if (sandbox.configured !== true) return { applies: false, reason: "pal's sandbox is not configured (add [sandbox] to .pal/config.toml)" };
-  return { applies: true };
-}
-
-/** `pal -C root host --json`, read synchronously (for `werk doctor`). */
-export function readPalSandbox(root: string): PalSandboxStatus {
-  try {
-    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
-    const j = JSON.parse(out) as { ok?: boolean; result?: unknown; error?: string };
-    return palSandboxStatus({ ok: j.ok === true, result: j.result ?? null, error: j.error });
-  } catch (e) {
-    const stdout = (e as { stdout?: string }).stdout;
-    try {
-      const j = JSON.parse(stdout ?? '') as { error?: string };
-      return palSandboxStatus({ ok: false, result: null, error: j.error });
-    } catch {
-      return palSandboxStatus({ ok: false, result: null, error: (e as Error).message });
-    }
-  }
-}
-
-/** The `[sandbox]` fields of pal's config that werk compares in `werk doctor`. */
-export interface PalSandboxConfig {
-  image?: string;
-  env: string[];
-}
-
-function palSandboxFields(sandbox: unknown): PalSandboxConfig | null {
-  if (sandbox === null || typeof sandbox !== 'object') return null;
-  const { image, env } = sandbox as { image?: unknown; env?: unknown };
-  const hasImage = typeof image === 'string';
-  const hasEnv = Array.isArray(env) && env.every((e) => typeof e === 'string');
-  if (!hasImage && !hasEnv) return null;
-  return { ...(hasImage ? { image } : {}), env: hasEnv ? (env as string[]) : [] };
-}
-
-/** Pal's `[sandbox]` image and env: from `pal host --json` when it reports them, else the main checkout's `.pal/config.toml`. Null when neither has them; never throws. */
-export function readPalSandboxConfig(root: string, env: NodeJS.ProcessEnv = process.env): PalSandboxConfig | null {
-  try {
-    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(env) });
-    const j = JSON.parse(out) as { ok?: boolean; result?: { sandbox?: unknown } | null };
-    if (j.ok === true) {
-      const fromHost = palSandboxFields(j.result?.sandbox);
-      if (fromHost !== null) return fromHost;
-    }
-  } catch {
-    // fall back to the file
-  }
-  try {
-    const toml = parseToml(readFileSync(join(root, '.pal', 'config.toml'), 'utf8')) as { sandbox?: unknown };
-    if (toml.sandbox === null || typeof toml.sandbox !== 'object') return null;
-    const { image, env: names } = toml.sandbox as { image?: unknown; env?: unknown };
-    return { ...(typeof image === 'string' ? { image } : {}), env: Array.isArray(names) ? names.filter((n): n is string => typeof n === 'string') : [] };
-  } catch {
-    return null;
-  }
-}
-
-/** auto picks pal when pal is on PATH and detects an app, else plain. */
-export function resolveRunner(config: Config, root: string, path = process.env.PATH): RunnerChoice {
-  let autoNote = '';
-  if (config.runner !== 'plain') {
-    const onPath = which('pal', path) !== null;
-    const host = onPath ? palHost(root) : null;
-    if (host && host !== 'none') return { name: 'pal', worktrees: 'pal', why: `${config.runner === 'auto' ? 'auto → ' : ''}pal in ${host}` };
-    const reason = !onPath ? 'pal is not on PATH' : host === null ? 'pal is too old (no `pal host`); update it' : 'pal detects no terminal app here (Rex or the herdr app)';
-    if (config.runner === 'pal') throw new UsageError(`runner "pal": ${reason}`);
-    if (config.runner === 'auto' && onPath && host === null) autoNote = `; ${reason}`;
-  }
+/** Worktrees through `wt` when it is on PATH, else `git worktree add`; "auto" and "plain" mean the same. */
+export function resolveRunner(config: Pick<Config, 'runner'>, path = process.env.PATH): RunnerChoice {
   const wt = which('wt', path) !== null;
   return {
     name: 'plain',
     worktrees: wt ? 'wt' : 'git',
-    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}${autoNote}`,
+    why: `${config.runner === 'auto' ? 'auto → ' : ''}plain, ${wt ? 'wt on PATH' : 'wt not on PATH, git worktree'}`,
   };
 }
 
@@ -201,7 +99,6 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
       const w = await ctx.worktrees.create(job.branch!, n);
       job.worktree = w.path;
       await excludeExchangeDir(w.path);
-      if (w.space) job.space = w.space;
       return;
     }
     case 'push':
@@ -315,15 +212,15 @@ export interface Action {
   agent?: AgentSpec;
   command?: string;
   worktree: string | null;
-  /** The runner's space holding the worktree (pal): where a build agent runs. */
-  space: string | null;
   /** Working directory for the agent or command: the worktree, else the main checkout. */
   cwd: string;
   prompt_file?: string;
   result_file?: string;
   session: string | null;
   /** Why this stage runs again: what returned the job. Null on a first run. A driver that continues an agent says it in the brief (`continueBrief`). */
-  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | 'repro' | 'mutation' | null;
+  return: 'gate' | 'review' | 'conflict' | 'behind' | 'carried' | 'round' | 'rebased' | 'repro' | 'mutation' | 'answer' | null;
+  /** For an `answer` return: what the person said to the builder's question. */
+  answer?: string;
   runner: string;
 }
 
@@ -336,6 +233,7 @@ const RETURN_WHY: Record<NonNullable<Action['return']>, string> = {
   repro: 'the check passed, but no test you added or changed fails without your change; werk removed your previous result file, so write it again when you are done',
   mutation: 'the check passed, but mutants of lines you changed survived the tests; werk removed your previous result file, so write it again when you are done',
   rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
+  answer: 'you stopped with a question and a person answered it',
   round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
 };
 
@@ -365,12 +263,22 @@ export function agentSpec(name: string, p: Profile, vars: Record<string, string>
   return spec;
 }
 
-/** The command line `werk run` runs a model profile with: `[run] model_command`, and its resume form for a session. */
-export function modelCommand(run: Pick<Config['run'], 'model_command' | 'model_resume'>, model: string, vars: Record<string, string>, session: string | null): { command: string; resume?: string } | null {
+/**
+ * The command line `werk run` runs a model profile with: `[run] model_command`, and its resume form for a session.
+ * `{session}` in `model_command` is `fresh.session` (the id werk generated), in `model_resume` the session to continue;
+ * `{brief}` is the prompt sent as the agent's first message: `fresh.brief`, `continued` for the resume form.
+ */
+export function modelCommand(
+  run: Pick<Config['run'], 'model_command' | 'model_resume'>,
+  model: string,
+  vars: Record<string, string>,
+  session: string | null,
+  briefs: { fresh?: { session: string; brief: string }; continued?: string } = {},
+): { command: string; resume?: string } | null {
   if (run.model_command === undefined) return null;
   const all = { ...vars, model };
-  const spec: { command: string; resume?: string } = { command: fill(run.model_command, all) };
-  if (run.model_resume && session) spec.resume = fill(run.model_resume, { ...all, session });
+  const spec: { command: string; resume?: string } = { command: fill(run.model_command, { ...all, ...(briefs.fresh ? { session: briefs.fresh.session, brief: briefs.fresh.brief } : {}) }) };
+  if (run.model_resume && session) spec.resume = fill(run.model_resume, { ...all, session, ...(briefs.continued !== undefined ? { brief: briefs.continued } : {}) });
   return spec;
 }
 
@@ -448,6 +356,9 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'mutation.log')}):\n\n${data('mutation-log', tail(f.log, 200))}` : '';
     return `This is a return: the check passed, but these mutants of lines the branch changed survived the tests. werk runs \`${ctx.config.verify.mutation}\` on the changed lines; each mutant below is a small change to your code that no test noticed:\n\n${data('mutants', shown.join('\n'))}\n\nAdd or tighten tests so each one fails: a test that passes with the mutant does not pin the behaviour. Do not change the code under test just to kill a mutant, unless the mutant shows the code is wrong.${log}\n\nCommits so far on the branch:\n\n${commits}`;
   }
+  if (f.kind === 'answer') {
+    return `This is a return: you stopped with a question, and a person answered it. Continue from where you stopped.\n\nYour question:\n\n${data('question', f.question)}\n\nThe answer: ${f.answer}\n\nCommits so far on the branch:\n\n${commits}`;
+  }
   // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
   if (f.kind === 'rebased') return '';
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
@@ -477,7 +388,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   const n = job.issue;
   const issue = await ctx.source.get(n);
   const cwd = job.worktree ?? root;
-  const base = { issue: n, worktree: job.worktree ?? null, space: job.space ?? null, cwd, runner: ctx.runner };
+  const base = { issue: n, worktree: job.worktree ?? null, cwd, runner: ctx.runner };
 
   if (job.stage === 'review') {
     const diffBase = await ctx.forge.diffBase();
@@ -578,6 +489,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       session,
       // `rebased` feedback never reaches build: a gate failure replaces it with `gate`.
       return: stage === 'build' && job.feedback?.kind !== 'rebased' ? (job.feedback?.kind ?? null) : null,
+      ...(stage === 'build' && job.feedback?.kind === 'answer' ? { answer: job.feedback.answer } : {}),
     },
   ];
 }
@@ -592,7 +504,6 @@ async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
         kind: 'exec',
         command: `werk -C ${shellQuote(ctx.root)} gate ${job.issue}`,
         worktree: job.worktree ?? null,
-        space: job.space ?? null,
         cwd: ctx.root,
         session: null,
         return: null,
@@ -795,11 +706,12 @@ function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: stri
 }
 
 /**
- * The tokens an agent run used, for its report: what the driver says, else the usage file its command wrote
- * (read once), else Claude Code's transcripts since the run started. None for a review round reported whole.
+ * The tokens an agent run used, for its report: what the driver says, else the `result` event of the agent's stream (`werk run`),
+ * else the usage file its command wrote (read once), else Claude Code's transcripts since the run started. None for a review round reported whole.
  */
 function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session: string | undefined): Usage | undefined {
   if (opts.tokens !== undefined) return { tokens: opts.tokens, source: 'driver' };
+  if (opts.usage !== undefined) return opts.usage;
   if (stage === 'review' && !opts.reviewer) return undefined;
   const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree); // re-checks the folder right before the read and the remove
   if (existsSync(file)) {
@@ -820,13 +732,8 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session
   const cwd = job.worktree ?? ctx.root;
   const sess = session ?? (opts.reviewer ? job.sessions[`review:${opts.reviewer}`] : job.sessions[stage]) ?? (started.kind === 'started' ? started.session : undefined);
   const profile = started.kind === 'started' && started.profile !== undefined ? ctx.config.agents[started.profile] : undefined;
-  const claudeDir = started.kind === 'started' && stage === 'build' ? started.claude_dir : undefined;
-  let configDir: string | undefined;
-  if (claudeDir !== undefined) configDir = claudeDir;
-  else if (stage === 'build' && (ctx.journal.read().some((e) => e.issue === job.issue && e.kind === 'pal-sandbox') || (ctx.runner === 'pal' && profile?.model !== undefined && !!profile.sandbox))) {
-    // pal sandboxed the build but reported no Claude config dir: the usage is unknown, never a guessed dir.
-    return undefined;
-  } else if (profile?.sandbox !== undefined) configDir = claudeConfigDir(ctx.root, job.issue);
+  // A sandboxed agent's sessions are in the job's own Claude config dir, on the host.
+  const configDir = profile?.sandbox !== undefined ? claudeConfigDir(ctx.root, job.issue) : undefined;
   const paths = findTranscripts({ root: ctx.root, cwd, session: sess, worktreeScan: stage === 'build' && job.worktree !== undefined, ...(configDir !== undefined ? { configDir } : {}) });
   return transcriptUsage(paths, Date.parse(started.at), Date.now()) ?? undefined;
 }
@@ -838,6 +745,8 @@ export interface ReportOptions {
   failed?: boolean;
   /** The run's tokens, from a driver that knows them. */
   tokens?: number;
+  /** The usage of the last `result` event of the agent's stream, from `werk run`; `tokens` wins over it. */
+  usage?: Usage;
 }
 
 function checkReviewerMessage(name: string): string {
@@ -1009,7 +918,7 @@ async function readyContainer(ctx: Ctx, n: number, worktree: string): Promise<vo
   const sandboxName = buildSandbox(ctx.config);
   if (sandboxName === undefined) return;
   try {
-    await readyJobContainer({ root: ctx.root, config: ctx.config, sandboxName, issue: n, worktree, log: join(ctx.store.jobDir(n), 'container-setup.log'), token: agentInJobContainer(ctx.config, ctx.runner) });
+    await readyJobContainer({ root: ctx.root, config: ctx.config, sandboxName, issue: n, worktree, log: join(ctx.store.jobDir(n), 'container-setup.log'), token: agentInJobContainer(ctx.config) });
   } catch (e) {
     if (e instanceof SandboxRefusal) throw new SandboxRefusal(`sandbox ${sandboxName}: ${e.message}`);
     throw e;
@@ -1485,13 +1394,9 @@ export function findingLines(findings: { reviewer: string; severity: string; fil
 }
 
 /** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
-export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string; claudeDir?: string }): { issue: number; stage: Stage; reviewer?: string } {
+export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
   const job = jobOrFail(ctx, n);
   if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
-  if (opts.claudeDir !== undefined) {
-    if (job.stage !== 'build') throw new UsageError(`--claude-dir only applies to the build stage; issue #${n} is in "${job.stage}"`);
-    if (opts.claudeDir === '' || !isAbsolute(opts.claudeDir)) throw new UsageError('--claude-dir needs an absolute path');
-  }
   let profile: string;
   if (job.stage === 'review') {
     const r = ctx.config.reviewers.find((x) => x.name === opts.reviewer);
@@ -1510,22 +1415,47 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
     stage: job.stage,
     ...(opts.reviewer ? { reviewer: opts.reviewer } : {}),
     ...(opts.session ? { session: opts.session } : {}),
-    ...(opts.claudeDir ? { claude_dir: opts.claudeDir } : {}),
     profile,
     ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }),
   });
   return { issue: n, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}) };
 }
 
-export async function resume(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
-  return refusing(ctx, () => n, () => resumeJob(ctx, n));
+/**
+ * `werk run` stopped a model agent that stalled or looped: the job goes to needs-human with the reason, the agent's session
+ * kept so `resume` can continue it. `stage` is the stage of the action the agent ran for.
+ */
+export async function stopped(ctx: Ctx, n: number, opts: { stage?: Stage; reviewer?: string; session?: string; why: 'stall' | 'loop'; reason: string }): Promise<{ issue: number; stage: Stage }> {
+  return refusing(ctx, () => n, () =>
+    ctx.store.withLock(n, async () => {
+      const job = jobOrFail(ctx, n);
+      if (STAGE_KIND[job.stage] !== 'agent' || (opts.stage !== undefined && job.stage !== opts.stage)) {
+        throw new UsageError(`issue #${n} is in stage "${job.stage}"${opts.stage ? `, no longer in "${opts.stage}"` : ', which runs no agent'}; the stopped agent's result is not reported`);
+      }
+      if (job.stage === 'review' && !(opts.reviewer && (job.review.pending ?? []).includes(opts.reviewer))) {
+        throw new UsageError(`reviewer "${opts.reviewer ?? ''}" is not in the review round of #${n} any more`);
+      }
+      if (opts.session) job.sessions[job.stage === 'review' ? `review:${opts.reviewer}` : job.stage] = opts.session;
+      ctx.journal.append(n, { kind: 'stopped', stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), why: opts.why, reason: opts.reason, ...(opts.session ? { session: opts.session } : {}) });
+      const after = await advance(ctx, job, { type: 'stopped', reason: opts.reason });
+      return { issue: n, stage: after.stage };
+    }),
+  );
 }
 
-async function resumeJob(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
+export async function resume(ctx: Ctx, n: number, answer?: string): Promise<{ issue: number; stage: Stage }> {
+  return refusing(ctx, () => n, () => resumeJob(ctx, n, answer));
+}
+
+async function resumeJob(ctx: Ctx, n: number, answer: string | undefined): Promise<{ issue: number; stage: Stage }> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     if (job.stage !== 'needs-human') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "needs-human"`);
-    const after = await advance(ctx, job, { type: 'resume' });
+    if (answer !== undefined) {
+      if (job.left !== 'build') throw new UsageError('--answer only applies to a job that left build');
+      if (answer.trim() === '') throw new UsageError('--answer needs a non-empty answer');
+    }
+    const after = await advance(ctx, job, answer === undefined ? { type: 'resume' } : { type: 'resume', answer });
     return { issue: n, stage: after.stage };
   });
 }

@@ -14,7 +14,7 @@ import { formatTokens } from '../usage.js';
 import { drawJobDetail, drawScrollDialog, TILES_FROM } from './dashboard.js';
 import { type Box, type Diagram, type FactoryInput, layout, type Link, type Raster, rasterize, type Role, toText } from './factory-layout.js';
 import { type LiveProject, startLive } from './live.js';
-import { busy, journalStats, kpis, type Live, MOUSE, palStatus, runningAgents, type Snapshot, SPIN_MS } from './model.js';
+import { busy, journalStats, kpis, type Live, MOUSE, runningAgents, type Snapshot, SPIN_MS } from './model.js';
 import { drawTabBar, type MultiUi, tabKey } from './tabs.js';
 import { ACTOR_STYLE, ANSI, NEON } from './theme.js';
 import { drawTiles, TILE_ROWS } from './tiles.js';
@@ -266,13 +266,12 @@ function borderColour(b: Box, profiles: string[]): number {
   return b.border === 'you' ? ANSI.magenta : ANSI.grey;
 }
 
-/** Boxes with an agent at work, not waiting on a person: they pulse between the two tones of their colour. */
+/** Boxes with an agent at work: they pulse between the two tones of their colour. */
 function drawPulse(frame: Frame, t: FactoryTab, area: Rect, top: number): void {
   if (Math.floor(frame.time / PULSE_MS) % 2 === 0) return;
   const d = t.diagram!;
   const ids = new Set<string>();
   for (const a of runningAgents(t.project.snap.entries, t.project.live)) {
-    if (a.status && palStatus(a.status) === 'needs you') continue;
     ids.add(a.stage === 'review' && a.reviewer ? `review:${a.reviewer}` : a.stage);
   }
   for (const b of d.boxes) if (ids.has(b.id)) paintBorder(frame, area, top, b, { fg: OTHER_TONE[borderColour(b, d.profiles)], bold: true });
@@ -512,7 +511,7 @@ export async function runFactory(roots: string[]): Promise<number> {
     t.ui.tick = (t.ui.tick ?? 0) + 1;
     app?.redraw();
   }, SPIN_MS);
-  const stopAll = () => {
+  const stopView = () => {
     clearInterval(spinner);
     tabs.forEach((t) => t.project.stop());
   };
@@ -525,13 +524,13 @@ export async function runFactory(roots: string[]): Promise<number> {
     },
     keys: (key) =>
       factoriesKeys(key, tabs, multi, rows, () => {
-        stopAll();
+        stopView();
         app!.stop();
       }),
-    onSignal: stopAll,
+    onSignal: stopView,
   });
   const code = await app.done();
-  stopAll();
+  stopView();
   return code;
 }
 
@@ -539,7 +538,7 @@ export async function runFactory(roots: string[]): Promise<number> {
 export function printFactory(root: string, width: number): string {
   const config = loadConfig(root);
   const ctx = makeCtx(root, config);
-  const runner = ctx.runner === 'fixture' ? 'fixture' : resolveRunner(config, root).why;
+  const runner = ctx.runner === 'fixture' ? 'fixture' : resolveRunner(config).why;
   const input: FactoryInput = { config, jobs: new StateStore(root).all(), entries: new Journal(root).read(), width, now: Date.now(), runner };
   return toText(rasterize(layout(input)));
 }

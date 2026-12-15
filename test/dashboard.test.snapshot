@@ -1,6 +1,6 @@
 exports[`dashboard > renders a job in every stage (120 columns) 1`] = `
 [
-  " werk  sandbox   9 jobs  2 agents  1 on checks  3 on you   1 needs you        24h ▁▄▄▁▇ ▅▁▄▃▂█  ● agent  ● werk  ● you",
+  " werk  sandbox   9 jobs  2 agents  1 on checks  3 on you                      24h ▁▄▄▁▇ ▅▁▄▃▂█  ● agent  ● werk  ● you",
   "  Board",
   "  intake 1 › spec 1 › approve 1 › build 1 › gate 1 › review 1 › merge 1  ┊  you 2  ┊  done 1   rej 1",
   "",
@@ -22,8 +22,8 @@ exports[`dashboard > renders a job in every stage (120 columns) 1`] = `
   "",
   "",
   "  Agents 2                                                          Log",
-  "  #    Agent           Profile       Running Status      vs usual   11:05:00  #19  ready → done [claim]",
-  " ▸#13  build           strong · opus     12m ◆ needs you ████▍░░░   11:10:00  #20  ready → rejected [claim]",
+  "  #    Agent           Profile       Running Last tool   vs usual   11:05:00  #19  ready → done [claim]",
+  " ▸#13  build           strong · opus     12m Bash npm t… ████▍░░░   11:10:00  #20  ready → rejected [claim]",
   "  #15  review security strong · opus      2m             ██░░░░░░   11:48:00  #13  started build: profile strong,",
   "                                                                                   model opus, session block:abc",
   "                                                                    11:57:00  #15  started review (code): profile",
@@ -33,13 +33,13 @@ exports[`dashboard > renders a job in every stage (120 columns) 1`] = `
   "                                                                    11:59:00  #15  report review (code): valid;",
   "                                                                                   waiting for security               ┃",
   "",
-  " tab pane · enter detail · o PR · g space · l log · / filter · s stats · f finished · ? help · q quit"
+  " tab pane · enter detail · o PR · l log · / filter · s stats · f finished · ? help · q quit"
 ]
 `;
 
 exports[`dashboard > renders at 80 columns 1`] = `
 [
-  " werk  sandbox   9 jobs  2 agents  3 on you   1 needs you",
+  " werk  sandbox   9 jobs  2 agents  3 on you             ● agent  ● werk  ● you",
   "  Board",
   "  intake 1 › spec 1 › approve 1 › build 1 › gate 1 › review 1 › merge 1",
   "  you 2  ┊  done 1   rej 1",
@@ -57,9 +57,9 @@ exports[`dashboard > renders at 80 columns 1`] = `
   "  #18   Issue 18 in needs… needs-human       1h00m you           #108   …",
   "",
   "  Agents 2                                    Log",
-  "  #    Agent           Model      Running                    (code): profile",
-  " ▸#13  build           opus           12m ◆                  fast, model haiku",
-  "  #15  review security opus            2m     11:58:00  #15  started review",
+  "  #    Agent           Model        Running                  (code): profile",
+  " ▸#13  build           opus             12m                  fast, model haiku",
+  "  #15  review security opus              2m   11:58:00  #15  started review",
   "                                                             (security):",
   "                                                             profile strong,",
   "                                                             model opus",

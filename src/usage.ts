@@ -1,5 +1,5 @@
-// Token usage of one agent run, journaled with its report. Three sources, first found wins: the driver
-// (`werk report --tokens`), a usage file the agent's command wrote (`{usage_file}`), or Claude Code's own
+// Token usage of one agent run, journaled with its report. Four sources, first found wins: the driver
+// (`werk report --tokens`), the `result` event of the agent's stream under `werk run`, a usage file the agent's command wrote (`{usage_file}`), or Claude Code's own
 // session transcripts, found by the session handle or, for a build, by the worktree the builder ran in.
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -16,7 +16,7 @@ export interface Usage {
   cost_usd?: number;
   /** The model that used most of it, as the transcript names it. */
   model?: string;
-  source: 'driver' | 'file' | 'transcript';
+  source: 'driver' | 'stream' | 'file' | 'transcript';
 }
 
 interface ApiUsage {
@@ -26,7 +26,7 @@ interface ApiUsage {
   cache_creation_input_tokens?: number;
 }
 
-function fromApi(u: ApiUsage): Omit<Usage, 'source'> {
+export function fromApi(u: ApiUsage): Omit<Usage, 'source'> {
   const input = u.input_tokens ?? 0;
   const output = u.output_tokens ?? 0;
   const cache_read = u.cache_read_input_tokens ?? 0;

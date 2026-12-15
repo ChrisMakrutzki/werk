@@ -64,7 +64,7 @@ describe('usage', () => {
       writeFileSync(join(builder, 's1.jsonl'), '');
       writeFileSync(join(builder, 's1', 'subagents', 'agent-x.jsonl'), '');
       assert.deepEqual(findTranscripts({ root, cwd: root, session: 'abc123', worktreeScan: false }), [join(sub, 'agent-abc123.jsonl')]);
-      assert.deepEqual(findTranscripts({ root, cwd: wt, session: 'block:pal', worktreeScan: true }).sort(), [join(builder, 's1.jsonl'), join(builder, 's1', 'subagents', 'agent-x.jsonl')]);
+      assert.deepEqual(findTranscripts({ root, cwd: wt, session: 'block:abc', worktreeScan: true }).sort(), [join(builder, 's1.jsonl'), join(builder, 's1', 'subagents', 'agent-x.jsonl')]);
       assert.deepEqual(findTranscripts({ root, cwd: wt, session: null, worktreeScan: false }), []);
       // A driver started in the parent folder: found in another project folder.
       const parent = join(claudeProjectDir('/work'), 'driver-session', 'subagents');

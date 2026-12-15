@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, palSandboxDriftChecks, sandboxChecks } from '../src/doctor.js';
-import { agentSpec, dependsOn, modelCommand, palSandboxStatus, readPalSandboxConfig } from '../src/engine.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
+import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -181,11 +181,9 @@ describe('review.should config', () => {
 });
 
 describe('run config', () => {
-  it('defaults pal_agent and rejects a bad type', () => {
-    assert.equal(parseConfig({ ...BASE_CONFIG }).run.pal_agent, 'claude --permission-mode auto');
-    assert.equal(parseConfig({ ...BASE_CONFIG, run: {} }).run.pal_agent, 'claude --permission-mode auto');
-    assert.equal(parseConfig({ ...BASE_CONFIG, run: { pal_agent: 'x --y' } }).run.pal_agent, 'x --y');
-    assert.throws(() => parseConfig({ ...BASE_CONFIG, run: { pal_agent: 3 } }), ConfigError);
+  it('has no pal_agent: the key is refused, whatever its value', () => {
+    for (const v of ['x --y', 3, '']) assert.throws(() => parseConfig({ ...BASE_CONFIG, run: { pal_agent: v } }), (e) => e instanceof ConfigError && /run\.pal_agent is no longer supported/.test(e.message));
+    assert.equal('pal_agent' in parseConfig({ ...BASE_CONFIG }).run, false);
     assert.throws(() => parseConfig({ ...BASE_CONFIG, run: { other: 1 } }), ConfigError);
   });
 });
@@ -342,11 +340,46 @@ describe('agent profiles', () => {
 
 describe('[run] config', () => {
   it('is optional and strict', () => {
-    assert.deepEqual(config().run, { pal_agent: 'claude --permission-mode auto' });
+    assert.deepEqual(config().run, { stall_minutes: 15, loop_repeats: 5 });
     assert.equal(config({ run: { model_command: 'a {model}' } }).run.model_command, 'a {model}');
     assert.throws(() => config({ run: { model_resume: 'a {session}' } }), (e) => e instanceof ConfigError && /"model_resume" needs "model_command"/.test(e.message));
     assert.throws(() => config({ run: { model_command: 'a', other: 'x' } }), ConfigError);
     assert.throws(() => config({ run: { model_command: '' } }), ConfigError);
+  });
+  it('has stall_minutes (positive, fractions allowed, default 15) and loop_repeats (an integer, 2 or more, default 5)', () => {
+    assert.equal(config().run.stall_minutes, 15);
+    assert.equal(config().run.loop_repeats, 5);
+    assert.equal(config({ run: { stall_minutes: 0.5 } }).run.stall_minutes, 0.5);
+    assert.equal(config({ run: { loop_repeats: 2 } }).run.loop_repeats, 2);
+    for (const bad of [0, -1, '15']) assert.throws(() => config({ run: { stall_minutes: bad } }), (e) => e instanceof ConfigError && /run\.stall_minutes/.test(e.message), `stall_minutes ${bad}`);
+    for (const bad of [1, 0, -2, 2.5]) assert.throws(() => config({ run: { loop_repeats: bad } }), (e) => e instanceof ConfigError && /run\.loop_repeats/.test(e.message), `loop_repeats ${bad}`);
+  });
+  it('refuses the removed pal keys with their own messages', () => {
+    assert.throws(() => config({ run: { pal_agent: 'claude' } }), (e) => e instanceof ConfigError && e.message.includes('run.pal_agent is no longer supported: werk runs without pal; remove it'));
+    assert.throws(() => config({ runner: 'pal' }), (e) => e instanceof ConfigError && e.message.includes('runner "pal" is no longer supported: werk runs without pal; use "auto" or "plain", or drop the key'));
+    assert.throws(() => config({ runner: 'screen' }), (e) => e instanceof ConfigError && /runner: expected "auto" or "plain"/.test(e.message));
+  });
+  it('takes runner auto and plain, auto by default; both pick worktrees alike', () => {
+    assert.equal(config().runner, 'auto');
+    assert.equal(config({ runner: 'auto' }).runner, 'auto');
+    assert.equal(config({ runner: 'plain' }).runner, 'plain');
+    const bin = mkdtempSync(join(tmpdir(), 'werk-bin-'));
+    try {
+      writeFileSync(join(bin, 'wt'), '#!/bin/sh\n');
+      chmodSync(join(bin, 'wt'), 0o755);
+      assert.deepEqual(resolveRunner(config({ runner: 'auto' }), bin), { name: 'plain', worktrees: 'wt', why: 'auto → plain, wt on PATH' });
+      assert.deepEqual(resolveRunner(config({ runner: 'plain' }), bin), { name: 'plain', worktrees: 'wt', why: 'plain, wt on PATH' });
+      assert.deepEqual(resolveRunner(config({ runner: 'auto' }), '/nonexistent'), { name: 'plain', worktrees: 'git', why: 'auto → plain, wt not on PATH, git worktree' });
+      assert.equal(resolveRunner(config({ runner: 'plain' }), '/nonexistent').why, 'plain, wt not on PATH, git worktree');
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+  it('fills {session} and {brief} in model_command and in model_resume', () => {
+    const run = { model_command: 'a --session-id {session} --m {model} {brief}', model_resume: 'a --resume {session} --m {model} {brief}' };
+    const briefs = { fresh: { session: 'new-id', brief: 'Read it.' }, continued: "Read it again. It's changed." };
+    assert.deepEqual(modelCommand(run, 'x', {}, null, briefs), { command: "a --session-id new-id --m x 'Read it.'" });
+    assert.deepEqual(modelCommand(run, 'x', {}, 'old-id', briefs), { command: "a --session-id new-id --m x 'Read it.'", resume: "a --resume old-id --m x 'Read it again. It'\\''s changed.'" });
   });
   it('fills a model command, quoted, and resumes only with a session', () => {
     const run = { model_command: 'a --m {model} {prompt_file}', model_resume: 'a r {session} --m {model}' };
@@ -369,6 +402,58 @@ describe('[run] config', () => {
       assert.match(bad!.detail, /no-such-cmd-xyz/);
       assert.equal((await check('[run]\nmodel_command = "sh -c true"\n'))?.ok, true);
       assert.equal(await check(''), undefined);
+      // Two warnings, never failures: no stream, and no session to continue.
+      const warns = async (extra: string) => {
+        writeFileSync(join(dir, '.werk', 'config.toml'), base + extra);
+        return (await doctor(dir)).filter((c) => c.name === 'run model_command stream' || c.name === 'run model_command session');
+      };
+      const both = await warns('[run]\nmodel_command = "sh -c true"\n');
+      assert.deepEqual(both.map((c) => [c.name, c.ok, c.warn]), [['run model_command stream', true, true], ['run model_command session', true, true]]);
+      assert.equal(both[0]!.detail, 'no live log, stall or loop detection under werk run; use --output-format stream-json --verbose');
+      assert.equal(both[1]!.detail, "werk cannot continue an agent's session; returns start fresh");
+      assert.deepEqual((await warns('[run]\nmodel_command = "sh -c true --output-format stream-json {session}"\n')).map((c) => c.name), []);
+      assert.deepEqual((await warns('[run]\nmodel_command = "sh -c true stream-json"\n')).map((c) => c.name), ['run model_command session']);
+      assert.deepEqual((await warns('[run]\nmodel_command = "sh -c true {session}"\n')).map((c) => c.name), ['run model_command stream']);
+      assert.deepEqual(await warns(''), [], 'nothing without model_command');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('doctor without pal', () => {
+  it('has no pal rows, and its runner row passes with a PATH that has neither pal nor wt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+    const bin = mkdtempSync(join(tmpdir(), 'werk-doctor-bin-'));
+    const savedPath = process.env.PATH;
+    try {
+      const git = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+      symlinkSync(git, join(bin, 'git'));
+      mkdirSync(join(dir, '.werk'));
+      writeFileSync(join(dir, '.werk', 'config.toml'), 'concurrency = 1\nrunner = "plain"\n[agents.m]\nmodel = "m"\n[source]\nkind = "github-project"\nowner = "o"\nnumber = 1\n[source.status]\nready = "R"\nin_progress = "I"\nneeds_info = "N"\nspec_review = "S"\napproved = "A"\nneeds_human = "H"\nready_to_merge = "M"\ndone = "D"\nrejected = "X"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n');
+      process.env.PATH = bin;
+      const checks = await doctor(dir);
+      assert.deepEqual(checks.filter((c) => /pal/i.test(c.name)), []);
+      const runner = checks.find((c) => c.name === 'runner');
+      assert.equal(runner?.ok, true);
+      assert.equal(runner?.detail, 'plain, wt not on PATH, git worktree');
+    } finally {
+      process.env.PATH = savedPath;
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+  it('fails the config row on runner = "pal" and on run.pal_agent', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+    try {
+      mkdirSync(join(dir, '.werk'));
+      const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+      writeFileSync(join(dir, '.werk', 'config.toml'), `runner = "pal"\n${base}`);
+      const row = (await doctor(dir)).find((c) => c.name === 'config');
+      assert.equal(row?.ok, false);
+      assert.match(row!.detail, /runner "pal" is no longer supported/);
+      writeFileSync(join(dir, '.werk', 'config.toml'), `${base}[run]\npal_agent = "claude"\n`);
+      assert.match((await doctor(dir)).find((c) => c.name === 'config')!.detail, /run\.pal_agent is no longer supported/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -665,19 +750,15 @@ describe('sandboxes', () => {
       assert.equal(buildSandbox(config(agents({ command: 'x' }))), undefined);
       assert.equal(buildSandbox(config(agents({ command: 'x' }, { model: 'm', sandbox: 'box' }))), undefined, 'a reviewer profile alone does not count');
     });
-    it('runs the builder in werk\'s container except for a model build under pal', () => {
-      const model = config(agents({ model: 'm', sandbox: 'box' }));
-      const command = config(agents({ command: 'x', sandbox: 'box' }));
-      assert.equal(builderInContainer(model, 'plain'), true);
-      assert.equal(builderInContainer(model, 'pal'), false);
-      assert.equal(builderInContainer(command, 'pal'), true);
-      assert.equal(builderInContainer(config(agents({ model: 'm' })), 'plain'), false);
+    it('runs the builder in werk\'s container when its profile has a sandbox', () => {
+      assert.equal(builderInContainer(config(agents({ model: 'm', sandbox: 'box' }))), true);
+      assert.equal(builderInContainer(config(agents({ command: 'x', sandbox: 'box' }))), true);
+      assert.equal(builderInContainer(config(agents({ model: 'm' }))), false);
     });
     it('needs the token in the container when a builder or a sandboxed reviewer runs in it', () => {
-      const pal = config(agents({ model: 'm', sandbox: 'box' }));
-      assert.equal(agentInJobContainer(pal, 'pal'), false, 'only repo commands run there');
-      assert.equal(agentInJobContainer(pal, 'plain'), true);
-      assert.equal(agentInJobContainer(config(agents({ model: 'm', sandbox: 'box' }, { model: 'm', sandbox: 'box' })), 'pal'), true, 'the code reviewer is sandboxed');
+      assert.equal(agentInJobContainer(config(agents({ model: 'm', sandbox: 'box' }))), true);
+      assert.equal(agentInJobContainer(config(agents({ model: 'm' }, { model: 'm', sandbox: 'box' }))), true, 'the code reviewer is sandboxed');
+      assert.equal(agentInJobContainer(config(agents({ command: 'x' }))), false);
     });
   });
   it('refuses bad combinations and values', () => {
@@ -905,39 +986,17 @@ describe('sandboxes', () => {
           ...over,
         });
       it('warns without model_command', () => {
-        const [c, ...more] = modelSandboxChecks(modelCfg(), 'plain');
+        const [c, ...more] = modelSandboxChecks(modelCfg());
         assert.equal(more.length, 0);
         assert.equal(c!.ok, true);
         assert.equal(c!.warn, true);
         assert.match(c!.detail, /no \[run\] model_command/);
-        assert.doesNotMatch(c!.detail, /pal space/);
       });
-      it('gives no row with model_command and the plain runner', () => {
-        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'plain'), []);
-        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), null), []);
-      });
-      it("warns when pal's sandbox does not apply, and joins the reasons", () => {
-        const cfg = modelCfg({ model_command: 'a {model}' });
-        const [c] = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: false } } }));
-        assert.equal(c!.warn, true);
-        assert.equal(c!.detail, "pal's sandbox is not configured (add [sandbox] to .pal/config.toml): `werk run` refuses the build");
-        const unavailable = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { sandbox: { available: false, configured: true } } }));
-        assert.match(unavailable[0]!.detail, /^pal's sandbox is not available: /);
-        const none = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { host: 'rex' } }));
-        assert.match(none[0]!.detail, /^pal reports no sandbox status; update pal: /);
-        assert.match(modelSandboxChecks(modelCfg(), 'pal', { applies: false, reason: 'pal host failed: boom' })[0]!.detail, /no \[run\] model_command.*; pal host failed: boom: /);
-      });
-      it("gives no pal warning when pal's sandbox applies, or for a plain runner", () => {
-        const applies = palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: true } } });
-        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'pal', applies), []);
-        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'plain', { applies: false, reason: 'x' }), []);
-      });
-      it('reads the status of pal host: a failed call says why', () => {
-        assert.deepEqual(palSandboxStatus({ ok: false, result: null, error: 'boom\nmore' }), { applies: false, reason: 'pal host failed: boom' });
-        assert.deepEqual(palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: true } } }), { applies: true });
+      it('gives no row with model_command', () => {
+        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' })), []);
       });
       it('gives no row when the profile has no sandbox', () => {
-        assert.deepEqual(modelSandboxChecks(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm' } } }), 'pal'), []);
+        assert.deepEqual(modelSandboxChecks(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm' } } })), []);
       });
       it('shows the sandbox in its profile row', async () => {
         const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
@@ -950,83 +1009,6 @@ describe('sandboxes', () => {
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
-      });
-    });
-
-    describe('pal sandbox drift', () => {
-      const cfg = (build: Record<string, unknown> = { model: 'm', sandbox: 'box' }) =>
-        config({ agents: { ...BASE_CONFIG.agents, fast: build }, sandboxes: { box: {} }, stages: { ...BASE_CONFIG.stages, build: { agent: 'fast' } } });
-      const GIT = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'];
-      const image = sandboxImage('box', {} as never, '/x/myrepo');
-      const agreeing = { image, env: ['CLAUDE_CODE_OAUTH_TOKEN', ...GIT] };
-      it('gives no row when the configs agree', () => {
-        assert.deepEqual(palSandboxDriftChecks(cfg(), '/x/myrepo', agreeing), []);
-      });
-      it('warns when the image differs, naming both', () => {
-        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { ...agreeing, image: 'ubuntu:24.04' });
-        assert.equal(cs.length, 1);
-        assert.deepEqual({ name: cs[0]!.name, ok: cs[0]!.ok, warn: cs[0]!.warn }, { name: 'pal sandbox', ok: true, warn: true });
-        assert.match(cs[0]!.detail, /"ubuntu:24\.04".*"werk-myrepo"/);
-        assert.match(palSandboxDriftChecks(cfg(), '/x/myrepo', { env: agreeing.env })[0]!.detail, /image is not set.*"werk-myrepo"/);
-      });
-      it('warns when the token is not listed', () => {
-        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image, env: GIT });
-        assert.equal(cs.length, 1);
-        assert.match(cs[0]!.detail, /CLAUDE_CODE_OAUTH_TOKEN/);
-      });
-      it('warns once, listing only the missing git names', () => {
-        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image, env: ['CLAUDE_CODE_OAUTH_TOKEN', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'] });
-        assert.equal(cs.length, 1);
-        assert.match(cs[0]!.detail, /lacks GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL;/);
-        assert.doesNotMatch(cs[0]!.detail, /GIT_AUTHOR/);
-      });
-      it('reports each drift in order, never as a failure', () => {
-        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image: 'other', env: [] });
-        assert.equal(cs.length, 3);
-        assert.deepEqual(cs.map((c) => c.ok), [true, true, true]);
-        assert.match(cs[0]!.detail, /image/);
-        assert.match(cs[1]!.detail, /CLAUDE_CODE_OAUTH_TOKEN/);
-        assert.match(cs[2]!.detail, /GIT_AUTHOR_NAME/);
-      });
-      it('gives no row without a pal config, a sandbox, or on a command profile', () => {
-        assert.deepEqual(palSandboxDriftChecks(cfg(), '/x/myrepo', null), []);
-        assert.deepEqual(palSandboxDriftChecks(cfg({ model: 'm' }), '/x/myrepo', { env: [] }), []);
-        assert.deepEqual(palSandboxDriftChecks(cfg({ command: 'x', sandbox: 'box' }), '/x/myrepo', { env: [] }), []);
-      });
-      it('adds no pal sandbox row to doctor when no sandbox is used', async () => {
-        await withDir(async ({ dir }) => {
-          writeFileSync(join(dir, '.werk', 'config.toml'), 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n');
-          assert.equal((await doctor(dir)).find((c) => c.name === 'pal sandbox'), undefined);
-        });
-      });
-    });
-
-    describe('readPalSandboxConfig', () => {
-      const withPal = (reply: string, toml: string | null, fn: (dir: string, env: NodeJS.ProcessEnv) => void) =>
-        withDir(async ({ dir, env }) => {
-          tool(dir, 'pal', `echo '${reply}'`);
-          if (toml !== null) {
-            mkdirSync(join(dir, '.pal'));
-            writeFileSync(join(dir, '.pal', 'config.toml'), toml);
-          }
-          fn(dir, env());
-        });
-      it('uses the sandbox that pal host reports', () =>
-        withPal('{"ok":true,"result":{"sandbox":{"available":true,"configured":true,"image":"img","env":["A","B"]}}}', '[sandbox]\nimage = "file"\n', (dir, env) => {
-          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'img', env: ['A', 'B'] });
-        }));
-      it('falls back to .pal/config.toml when host reports no config', () =>
-        withPal('{"ok":true,"result":{"sandbox":{"available":true,"configured":true}}}', '[sandbox]\nimage = "file"\nenv = ["X"]\n', (dir, env) => {
-          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'file', env: ['X'] });
-        }));
-      it('takes a missing env as empty', () =>
-        withPal('{"ok":false}', '[sandbox]\nimage = "file"\n', (dir, env) => {
-          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'file', env: [] });
-        }));
-      it('gives null without a [sandbox] table, without a file, or with invalid TOML', async () => {
-        await withPal('{"ok":true,"result":{}}', '[other]\nx = 1\n', (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
-        await withPal('{"ok":true,"result":{}}', null, (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
-        await withPal('not json', '[sandbox\n', (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
       });
     });
   });

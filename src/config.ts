@@ -187,7 +187,15 @@ const Source = z.discriminatedUnion('kind', [
 export const Config = z
   .object({
     concurrency: z.number().int().positive().default(3),
-    runner: z.enum(['auto', 'pal', 'plain']).default('auto'),
+    /** "auto" and "plain" mean the same: worktrees through `wt` when it is on PATH, else `git worktree`. */
+    runner: z
+      .unknown()
+      .transform((v, ctx): 'auto' | 'plain' => {
+        if (v === 'auto' || v === 'plain') return v;
+        ctx.addIssue({ code: 'custom', message: v === 'pal' ? 'runner "pal" is no longer supported: werk runs without pal; use "auto" or "plain", or drop the key' : 'expected "auto" or "plain"' });
+        return z.NEVER;
+      })
+      .default('auto'),
     branch: z.string().default('{type}/{slug}-#{issue}'),
     conventions: z.array(RepoPath).default([]),
     agents: z.record(z.string(), Profile),
@@ -232,11 +240,16 @@ export const Config = z
       .object({
         model_command: z.string().min(1).optional(),
         model_resume: z.string().min(1).optional(),
-        /** The agent command `pal agent start` runs for a `werk run` builder; pal adds the model. */
-        pal_agent: z.string().min(1).default('claude --permission-mode auto'),
+        /** Minutes without an event from a model agent before `werk run` stops it and hands the job to a person. */
+        stall_minutes: z.number().positive().default(15),
+        /** How many identical tool calls in a row make `werk run` stop a model agent. */
+        loop_repeats: z.number().int().min(2).default(5),
+        /** Removed key: only here to say so. */
+        pal_agent: z.unknown().optional(),
       })
       .strict()
       .superRefine((r, ctx) => {
+        if (r.pal_agent !== undefined) ctx.addIssue({ code: 'custom', path: ['pal_agent'], message: 'run.pal_agent is no longer supported: werk runs without pal; remove it' });
         if (r.model_resume !== undefined && r.model_command === undefined) {
           ctx.addIssue({ code: 'custom', path: ['model_resume'], message: '"model_resume" needs "model_command"' });
         }
@@ -349,18 +362,17 @@ export function buildSandbox(config: Pick<Config, 'agents' | 'stages'>): string 
   return profileFor(config, config.stages.build.agent).sandbox;
 }
 
-/** Whether the builder runs in werk's job container: a sandboxed build profile, except a model build under the pal runner, which pal's own sandbox governs. */
-export function builderInContainer(config: Pick<Config, 'agents' | 'stages'>, runner: string): boolean {
-  const p = profileFor(config, config.stages.build.agent);
-  return p.sandbox !== undefined && !(p.model !== undefined && runner === 'pal');
+/** Whether the builder runs in werk's job container: its profile has a sandbox. */
+export function builderInContainer(config: Pick<Config, 'agents' | 'stages'>): boolean {
+  return profileFor(config, config.stages.build.agent).sandbox !== undefined;
 }
 
 /**
  * Whether an agent runs in werk's job container and so needs the Claude token there: the builder, or a reviewer's profile
- * with a sandbox. A container that only runs repo commands (a pal build, no sandboxed reviewer) gets no token.
+ * with a sandbox.
  */
-export function agentInJobContainer(config: Pick<Config, 'agents' | 'stages' | 'reviewers'>, runner: string): boolean {
-  if (builderInContainer(config, runner)) return true;
+export function agentInJobContainer(config: Pick<Config, 'agents' | 'stages' | 'reviewers'>): boolean {
+  if (builderInContainer(config)) return true;
   return config.reviewers.some((r) => [r.agent, r.agent_high_risk].some((a) => a !== undefined && config.agents[a]?.sandbox !== undefined));
 }
 

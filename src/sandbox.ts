@@ -567,7 +567,7 @@ export interface JobStart {
   worktree: string;
   /** The action's `.run.log`, where `setup` writes its output. */
   log: string;
-  /** False for a container that only runs repo commands (a pal build): it gets no `CLAUDE_CODE_OAUTH_TOKEN`. Default true. */
+  /** False for a container that only runs repo commands (no agent runs in it): it gets no `CLAUDE_CODE_OAUTH_TOKEN`. Default true. */
   token?: boolean;
 }
 

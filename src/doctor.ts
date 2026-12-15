@@ -3,7 +3,7 @@
 import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
-import { CHECK_PLACEHOLDERS, type PalSandboxConfig, type PalSandboxStatus, readPalSandbox, readPalSandboxConfig, resolveRunner } from './engine.js';
+import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
@@ -47,33 +47,13 @@ async function attempt(name: string, fn: () => Promise<string>): Promise<Check> 
   }
 }
 
-/** One warning per sandboxed model profile that cannot run sandboxed. `runner` is null when it could not be resolved. */
-export function modelSandboxChecks(config: Config, runner: 'pal' | 'plain' | null, palSandbox: PalSandboxStatus | null = null): Check[] {
+/** One warning per sandboxed model profile that cannot run sandboxed. */
+export function modelSandboxChecks(config: Config): Check[] {
   const checks: Check[] = [];
   for (const [name, p] of Object.entries(config.agents)) {
     if (p.model === undefined || p.sandbox === undefined) continue;
-    const reasons: string[] = [];
-    if (config.run.model_command === undefined) reasons.push('no [run] model_command: `werk run` refuses it, and `/werk` leaves sandboxed actions alone');
-    if (runner === 'pal' && config.stages.build.agent === name && palSandbox !== null && !palSandbox.applies) reasons.push(`${palSandbox.reason}: \`werk run\` refuses the build`);
-    if (reasons.length) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: reasons.join('; ') });
+    if (config.run.model_command === undefined) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: 'no [run] model_command: `werk run` refuses it, and `/werk` leaves sandboxed actions alone' });
   }
-  return checks;
-}
-
-const PAL_GIT_IDENTITY = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'];
-
-/** Warnings where pal's `[sandbox]` (which governs the sandboxed build under pal) differs from what werk expects. `pal` is null when pal has no sandbox config. */
-export function palSandboxDriftChecks(config: Config, root: string, pal: PalSandboxConfig | null): Check[] {
-  const profile = config.agents[config.stages.build.agent];
-  if (pal === null || profile?.model === undefined || profile.sandbox === undefined) return [];
-  const warn = (detail: string): Check => ({ name: 'pal sandbox', ok: true, warn: true, detail });
-  const checks: Check[] = [];
-  const name = profile.sandbox;
-  const image = sandboxImage(name, config.sandboxes[name]!, root);
-  if (pal.image !== image) checks.push(warn(`pal's [sandbox] image ${pal.image === undefined ? 'is not set' : `"${pal.image}"`} differs from sandbox ${name}'s "${image}"`));
-  if (!pal.env.includes('CLAUDE_CODE_OAUTH_TOKEN')) checks.push(warn("pal's [sandbox] env lacks CLAUDE_CODE_OAUTH_TOKEN; the sandboxed builder cannot log in"));
-  const missing = PAL_GIT_IDENTITY.filter((n) => !pal.env.includes(n));
-  if (missing.length) checks.push(warn(`pal's [sandbox] env lacks ${missing.join(', ')}; a commit in the container fails`));
   return checks;
 }
 
@@ -94,7 +74,14 @@ function runCheck(config: Config, root: string): Check[] {
   if (model_command === undefined) return [];
   const words = [firstWord(model_command), ...(model_resume ? [firstWord(model_resume)] : [])];
   const missing = [...new Set(words)].filter((w) => !executable(w, root));
-  return [missing.length ? { name: 'run model_command', ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: 'run model_command', ok: true, detail: `command ${words[0]}` }];
+  const checks: Check[] = [missing.length ? { name: 'run model_command', ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: 'run model_command', ok: true, detail: `command ${words[0]}` }];
+  if (!model_command.includes('stream-json')) {
+    checks.push({ name: 'run model_command stream', ok: true, warn: true, detail: 'no live log, stall or loop detection under werk run; use --output-format stream-json --verbose' });
+  }
+  if (!model_command.includes('{session}')) {
+    checks.push({ name: 'run model_command session', ok: true, warn: true, detail: "werk cannot continue an agent's session; returns start fresh" });
+  }
+  return checks;
 }
 
 function promptCheck(config: Config, root: string): Check {
@@ -347,28 +334,13 @@ export async function doctor(root: string): Promise<Check[]> {
   checks.push(...(await sandboxChecks(config, root)));
 
   if (config.source.kind === 'fixture') {
-    checks.push(...modelSandboxChecks(config, config.runner === 'pal' ? 'pal' : 'plain'));
+    checks.push(...modelSandboxChecks(config));
     return checks;
   }
   const source = config.source;
 
-  let runner: ReturnType<typeof resolveRunner> | null = null;
-  checks.push(
-    await attempt('runner', async () => {
-      runner = resolveRunner(config, root);
-      return runner.why;
-    }),
-  );
-  const runnerName: 'pal' | 'plain' | null = (runner as ReturnType<typeof resolveRunner> | null)?.name ?? null;
-  checks.push(...modelSandboxChecks(config, runnerName, runnerName === 'pal' ? readPalSandbox(root) : null));
-  const buildProfile = config.agents[config.stages.build.agent];
-  if (buildProfile?.model !== undefined && buildProfile.sandbox !== undefined && config.runner !== 'plain' && which('pal') !== null) {
-    checks.push(...palSandboxDriftChecks(config, root, readPalSandboxConfig(root)));
-  }
-  if (runnerName === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
-    const word = firstWord(config.run.pal_agent);
-    checks.push(executable(word, root) ? { name: 'pal agent', ok: true, detail: config.run.pal_agent } : { name: 'pal agent', ok: false, detail: `run.pal_agent: ${word} is not on PATH` });
-  }
+  checks.push(await attempt('runner', async () => resolveRunner(config).why));
+  checks.push(...modelSandboxChecks(config));
   const env = await environmentChecks(root);
   checks.push(...env.checks);
   if (!env.ghReady) return checks;

@@ -45,7 +45,7 @@ const advisory = (): Config => {
   return c;
 };
 
-const empty = (config: Config, width: number): Diagram => layout({ config, jobs: [], entries: [], width, now: NOW, runner: 'auto → pal in rex' });
+const empty = (config: Config, width: number): Diagram => layout({ config, jobs: [], entries: [], width, now: NOW, runner: 'auto → plain, wt on PATH' });
 const text = (d: Diagram) => toText(rasterize(d));
 const boxText = (b: Box) => b.lines.map((l) => l.map((s) => s.text).join('')).join('\n');
 
@@ -55,7 +55,7 @@ after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
 function live(width: number) {
   const { snap, live, root } = fixtureProject();
   roots.push(root);
-  return layout({ config: custom(), jobs: snap.jobs, entries: snap.entries, width, now: snap.now, runner: 'auto → pal in rex', live });
+  return layout({ config: custom(), jobs: snap.jobs, entries: snap.entries, width, now: snap.now, runner: 'auto → plain, wt on PATH', live });
 }
 
 function overlaps(a: Box, b: Box): boolean {
@@ -63,7 +63,7 @@ function overlaps(a: Box, b: Box): boolean {
 }
 
 describe('factory layout', () => {
-  for (const [name, config] of [['sandbox', () => fixture('sandbox')], ['pal', () => fixture('pal')], ['custom', custom], ['advisory', advisory]] as const) {
+  for (const [name, config] of [['sandbox', () => fixture('sandbox')], ['custom', custom], ['advisory', advisory]] as const) {
     for (const width of [120, 80]) {
       it(`draws the ${name} config at ${width} columns`, (t) => {
         const d = empty(config(), width);
@@ -109,7 +109,7 @@ describe('factory layout', () => {
     assert.match(boxText(by('merge')), /werk: low risk/);
     assert.deepEqual(d.profiles, ['fast', 'strong', 'codex']);
     assert.ok(!empty(fixture('sandbox'), 120).boxes.some((b) => b.id === 'spec-review'), 'no spec review without approval = "human"');
-    assert.match(text(d), /driver \/werk · runner auto → pal in rex · concurrency 2/);
+    assert.match(text(d), /driver \/werk · runner auto → plain, wt on PATH · concurrency 2/);
   });
 
   it('overlays the live state: jobs in their boxes, running agents, lit reviewers, counts, log', (t) => {
@@ -118,7 +118,7 @@ describe('factory layout', () => {
     const by = (id: string) => d.boxes.find((b) => b.id === id)!;
     assert.match(boxText(by('intake')), /#10 ◌ queued/);
     assert.match(boxText(by('spec-review')), /#12/);
-    assert.match(boxText(by('build')), /#13 ◆ needs you/);
+    assert.match(boxText(by('build')), /#13 ● 12m/);
     assert.match(boxText(by('gate')), /#14 ◌ queued/);
     assert.match(boxText(by('review:code')), /#15 ✓ reported/);
     assert.match(boxText(by('review:security')), /#15 2m ● running/);
@@ -128,7 +128,7 @@ describe('factory layout', () => {
     assert.match(boxText(by('needs-you')), /#17 answer, card to ready/);
     assert.match(boxText(by('needs-you')), /#18 werk resume 18 · gate failed 3 times/);
     assert.match(boxText(by('done')), /done 1/);
-    assert.match(text(d), /builders \[1\/2\]  reviewers \[1\]  gate \[0\]  waiting on checks \[1\]   needs you \[1\]/);
+    assert.match(text(d), /builders \[1\/2\]  reviewers \[1\]  gate \[0\]  waiting on checks \[1\]/);
     assert.match(boxText(by('log')), /report review \(code\): valid; waiting for security/);
   });
 
@@ -136,7 +136,7 @@ describe('factory layout', () => {
     const d = live(80);
     t.assert.snapshot(text(d).split('\n'));
     const build = d.boxes.find((b) => b.id === 'build')!;
-    assert.match(boxText(build), /^codex\n#13 needs you$/);
+    assert.match(boxText(build), /^codex\n#13 12m$/);
   });
 });
 
@@ -321,13 +321,13 @@ describe('factory across projects', () => {
     });
     app.settle();
     const screen = () => app.screen().join('\n');
-    assert.match(app.screen()[0]!, /1 pal 0.*2 werk-sandbox 9 · needs you/);
+    assert.match(app.screen()[0]!, /1 pal 0.*2 werk-sandbox 9 · waiting on you/);
     assert.match(app.screen()[1]!, /driver \/werk/, 'the view starts under the tab bar');
     assert.match(app.screen().at(-1)!, /\[ \] project · click job or box · q quit · ↑↓ scroll \(1–28 of \d+\)/);
     assert.doesNotMatch(screen(), /#13/);
     app.press(']');
     app.settle();
-    assert.match(screen(), /#13 ◆ needs you/);
+    assert.match(screen(), /#13 ● 12m/);
     app.wheel(10, 10, 'down');
     app.settle();
     assert.equal(tabs[1]!.ui.top, 3, 'the wheel scrolls three rows');
@@ -394,7 +394,7 @@ describe('factory motion and detail', () => {
     assert.equal(v.ui.moves!.length, 0);
   });
 
-  it('pulses a box with an agent at work, not one that waits on you', () => {
+  it('pulses a box with an agent at work', () => {
     const v = view();
     const cornerFg = (title: string) => {
       const t = v.at(`─ ${title} `);
@@ -404,7 +404,7 @@ describe('factory motion and detail', () => {
     v.app.advance(PULSE_MS);
     v.redraw();
     assert.notEqual(cornerFg('review security'), before[0], 'the running reviewer swaps tone');
-    assert.equal(cornerFg('build'), before[1], 'the builder that needs you stays');
+    assert.notEqual(cornerFg('build'), before[1], 'the builder swaps tone too');
   });
 
   it('a click opens a box or a job; t traces the job, esc clears it', () => {
@@ -417,7 +417,7 @@ describe('factory motion and detail', () => {
     v.app.press('escape');
     v.app.settle();
     assert.equal(v.ui.box, null);
-    const job = v.at('#13 ◆');
+    const job = v.at('#13 ●');
     v.app.click(job.x + 1, job.y);
     v.app.settle();
     assert.equal(v.ui.detail, 13);
@@ -435,7 +435,7 @@ describe('factory motion and detail', () => {
   it('shows the gate runs and a builder against its usual time', () => {
     const { snap, live, root } = fixtureProject();
     roots.push(root);
-    live.pal.delete(13);
+    live.lastTool.clear();
     const gate = (min: number, pass: boolean) => ({ at: new Date(NOW - min * 60e3).toISOString(), issue: 14, kind: 'gate' as const, pass, duration_ms: 1, log: 'g' });
     const d = layout({ config: snap.config, jobs: snap.jobs, entries: [...snap.entries, gate(30, false), gate(20, true)], width: 120, now: NOW, runner: 'fixture', live });
     const text = toText(rasterize(d));

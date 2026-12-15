@@ -9,7 +9,7 @@ import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
 
 /**
- * Command-level config for every git, gh, wt and pal process werk starts; git, every git those tools run and a repo nested
+ * Command-level config for every git, gh and wt process werk starts; git, every git those tools run and a repo nested
  * in the worktree honour it over the repo's. No hook runs, and the program keys with a fixed name stay off even when the
  * repo's config changes between werk's check and the run.
  */
@@ -48,14 +48,6 @@ export async function hostGitIdentity(root: string): Promise<Partial<GitIdentity
     }
   };
   return { name: await get('user.name'), email: await get('user.email') };
-}
-
-/** The `GIT_*` author and committer variables for an identity; a value that is unset is left out. */
-export function gitIdentityEnv(id: Partial<GitIdentity>): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  if (id.name) Object.assign(out, { GIT_AUTHOR_NAME: id.name, GIT_COMMITTER_NAME: id.name });
-  if (id.email) Object.assign(out, { GIT_AUTHOR_EMAIL: id.email, GIT_COMMITTER_EMAIL: id.email });
-  return out;
 }
 
 /** Config keys that name a program git runs; git lowercases section and key, a subsection keeps its case. */
@@ -107,7 +99,7 @@ async function assertSafe(...dirs: string[]): Promise<void> {
   }
 }
 
-/** Runs a git, gh, wt or pal process for the repo at `dir`: refuses when its config names a program, and never runs its hooks. */
+/** Runs a git, gh or wt process for the repo at `dir`: refuses when its config names a program, and never runs its hooks. */
 async function guarded(dir: string, file: string, args: string[], opts: RunOptions = {}): Promise<string> {
   await assertSafe(dir);
   return run(file, args, { ...opts, env: gitEnv(opts.env) });
@@ -434,56 +426,6 @@ export class WtWorktrees implements Worktrees {
       await guarded(this.root, 'wt', args);
     }
     return `wt ${args.join(' ')}${branch ? ` (branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'})` : ''}`;
-  }
-}
-
-interface PalResult<T> {
-  ok: boolean;
-  result: T;
-  error?: string;
-}
-
-/** Runs a pal command with --json; pal reports failures in the JSON as well as the exit code. */
-async function pal<T>(root: string, args: string[], env?: NodeJS.ProcessEnv): Promise<T> {
-  let out: string;
-  try {
-    out = await guarded(root, 'pal', [...args, '--json'], env ? { env } : {});
-  } catch (e) {
-    if (e instanceof UnsafeGitConfigError) throw e;
-    const stdout = (e as { stdout?: string }).stdout ?? '';
-    const msg = stdout ? (JSON.parse(stdout) as PalResult<unknown>).error : undefined;
-    throw new Error(`pal ${args.join(' ')}: ${msg ?? (e as Error).message}`);
-  }
-  return (JSON.parse(out) as PalResult<T>).result;
-}
-
-/** pal: each worktree gets its own space in the terminal app, where the build agent runs. */
-export class PalWorktrees implements Worktrees {
-  constructor(
-    private root: string,
-    private defaultBranch: () => Promise<string>,
-  ) {}
-
-  async create(branch: string) {
-    // --base origin/<default>: pal fetches it first, so the branch starts from the remote's tip.
-    const base = await this.defaultBranch();
-    // The host's git identity goes along, so pal's container has it however pal opens it.
-    const env = { ...process.env, ...gitIdentityEnv(await hostGitIdentity(this.root)) };
-    const r = await pal<{ path: string; space_id: string }>(this.root, ['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus'], env);
-    return { path: r.path, space: r.space_id };
-  }
-
-  async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
-    if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
-    // After a merge the job's leftovers may be uncommitted (--force) and the branch goes; on drop both stay.
-    // `pal space remove` runs wt's remove hooks from the main checkout and the user's config, and has no flag to skip them.
-    const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force', '--delete-branch'] : ['--keep-branch'])];
-    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
-    if (!opts.dryRun) {
-      await assertSafe(path);
-      await pal(this.root, args);
-    }
-    return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'}` : ''})`;
   }
 }
 
