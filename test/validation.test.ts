@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
-import { ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
+import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, palSandboxDriftChecks, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, palSandboxStatus, readPalSandboxConfig } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
@@ -652,6 +652,33 @@ describe('sandboxes', () => {
     assert.equal(c.agents.cli!.sandbox, 'agent');
     assert.deepEqual(config(withSandbox()).sandboxes.agent!.env, []);
     assert.deepEqual(config().sandboxes, {});
+  });
+  describe('the build sandbox', () => {
+    const agents = (build: Record<string, unknown>, review: Record<string, unknown> = { model: 'm-fast' }) => ({
+      agents: { ...BASE_CONFIG.agents, builder: build, fast: review },
+      stages: { ...BASE_CONFIG.stages, build: { agent: 'builder' } },
+      sandboxes: { box: {} },
+    });
+    it('names the sandbox of the build profile whatever the runner: the job is sandboxed', () => {
+      assert.equal(buildSandbox(config(agents({ command: 'x', sandbox: 'box' }))), 'box');
+      assert.equal(buildSandbox(config(agents({ model: 'm', sandbox: 'box' }))), 'box');
+      assert.equal(buildSandbox(config(agents({ command: 'x' }))), undefined);
+      assert.equal(buildSandbox(config(agents({ command: 'x' }, { model: 'm', sandbox: 'box' }))), undefined, 'a reviewer profile alone does not count');
+    });
+    it('runs the builder in werk\'s container except for a model build under pal', () => {
+      const model = config(agents({ model: 'm', sandbox: 'box' }));
+      const command = config(agents({ command: 'x', sandbox: 'box' }));
+      assert.equal(builderInContainer(model, 'plain'), true);
+      assert.equal(builderInContainer(model, 'pal'), false);
+      assert.equal(builderInContainer(command, 'pal'), true);
+      assert.equal(builderInContainer(config(agents({ model: 'm' })), 'plain'), false);
+    });
+    it('needs the token in the container when a builder or a sandboxed reviewer runs in it', () => {
+      const pal = config(agents({ model: 'm', sandbox: 'box' }));
+      assert.equal(agentInJobContainer(pal, 'pal'), false, 'only repo commands run there');
+      assert.equal(agentInJobContainer(pal, 'plain'), true);
+      assert.equal(agentInJobContainer(config(agents({ model: 'm', sandbox: 'box' }, { model: 'm', sandbox: 'box' })), 'pal'), true, 'the code reviewer is sandboxed');
+    });
   });
   it('refuses bad combinations and values', () => {
     assert.equal(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'agent' } }, sandboxes: { agent: {} } }).agents.fast!.sandbox, 'agent');

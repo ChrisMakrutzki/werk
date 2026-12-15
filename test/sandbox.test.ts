@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -221,14 +221,14 @@ describe('container names', () => {
 
 describe('container argv', () => {
   const sandbox = { cpus: 2, memory: '4G', mounts: [{ path: '/opt/cache', readonly: true }, { path: '/opt/out', readonly: false }] };
-  const job = { name: 'werk-w-7', volume: 'werk-w-7-node_modules', network: 'werk-w-7', image: 'werk-w', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude' };
+  const job = { name: 'werk-w-7', volume: 'werk-w-7-node_modules', network: 'werk-w-7', image: 'werk-w', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude', verifyDir: '/r/.werk/state/7/verify' };
   const bind = (p: string, ro = false) => ['--mount', `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`];
 
   it('starts the job container detached with every mount at its host path', () => {
     assert.deepEqual(jobRunArgs(job), [
       'run', '-d', '--name', 'werk-w-7', '--network', 'werk-w-7', '--no-dns', '--cpus', '2', '--memory', '4G',
       ...bind('/wt/w-7'), ...bind('/r/.git'), ...bind('/r/.git/hooks', true), ...bind('/r/.git/info', true),
-      ...bind('/r/.werk/state/7/claude'), ...bind('/opt/cache', true), ...bind('/opt/out'),
+      ...bind('/r/.werk/state/7/claude'), ...bind('/r/.werk/state/7/verify'), ...bind('/opt/cache', true), ...bind('/opt/out'),
       '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules',
       'werk-w', 'sleep', 'infinity',
     ]);
@@ -236,11 +236,17 @@ describe('container argv', () => {
 
   it('leaves the git mounts and unset limits out', () => {
     const args = jobRunArgs({ ...job, commonDir: undefined, sandbox: { mounts: [] } });
-    assert.deepEqual(args, ['run', '-d', '--name', 'werk-w-7', '--network', 'werk-w-7', '--no-dns', ...bind('/wt/w-7'), ...bind(job.configDir), '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules', 'werk-w', 'sleep', 'infinity']);
+    assert.deepEqual(args, ['run', '-d', '--name', 'werk-w-7', '--network', 'werk-w-7', '--no-dns', ...bind('/wt/w-7'), ...bind(job.configDir), ...bind(job.verifyDir), '-v', 'werk-w-7-node_modules:/wt/w-7/node_modules', 'werk-w', 'sleep', 'infinity']);
   });
 
   it('refuses a mount path with a comma', () => {
     assert.throws(() => jobRunArgs({ ...job, sandbox: { mounts: [{ path: '/a,b', readonly: true }] } }), SandboxRefusal);
+  });
+
+  it('execs a repo command with the env file, the token blanked, the WERK variables and a timeout wrapper', () => {
+    assert.deepEqual(commandExecArgs('werk-w-7', '/f.env', '/wt/w-7', { WERK_ISSUE: '7', WERK_REVIEWER: 'lint' }, 30, 'npm test'), [
+      'exec', '--env-file', '/f.env', '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=lint', '-w', '/wt/w-7', 'werk-w-7', 'timeout', '-k', '10', '30', 'sh', '-c', 'npm test',
+    ]);
   });
 
   it('execs a shell command in the job container with the env file', () => {
@@ -287,6 +293,10 @@ describe('env file content', () => {
 
   it('refuses a missing token, a missing git identity and a newline in a value', () => {
     assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy), /CLAUDE_CODE_OAUTH_TOKEN/);
+    const without = envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy, false);
+    assert.ok(!without.includes('CLAUDE_CODE_OAUTH_TOKEN'), 'a container that only runs repo commands gets no token and needs none');
+    assert.ok(without.includes('GIT_AUTHOR_NAME=Ada'));
+    assert.ok(!envFileContent({ env: [] }, host, git, '/c', proxy, false).includes(host.CLAUDE_CODE_OAUTH_TOKEN!), 'not even when the host has one');
     assert.throws(() => envFileContent({ env: [] }, host, { email: 'a@b' }, '/c', proxy), /user\.name/);
     assert.throws(() => envFileContent({ env: [] }, host, { name: 'Ada' }, '/c', proxy), /user\.email/);
     assert.throws(() => envFileContent({ env: [] }, host, { ...git, name: 'Ada\nEvil=1' }, '/c', proxy), /GIT_AUTHOR_NAME contains a newline/);
