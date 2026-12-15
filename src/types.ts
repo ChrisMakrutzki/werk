@@ -135,7 +135,7 @@ export interface Job {
     counted?: string[];
     /** The current round follows werk's own rebase of the branch, not a builder turn; cleared when the round completes. */
     rebased?: boolean;
-    /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder. */
+    /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder; the gate drops those a later build addressed. */
     findings?: (ReviewFinding & { reviewer: string })[];
     /** Findings sent to the builder by the latest round, judged when the job next passes the gate into review; `head` is the branch head the reviewers saw. */
     answering?: { head?: string; findings: (ReviewFinding & { reviewer: string })[] };

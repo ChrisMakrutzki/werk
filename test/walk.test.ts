@@ -1438,6 +1438,36 @@ describe('review findings in the journal', () => {
   });
 });
 
+describe('kept findings the gate judges addressed', () => {
+  const kept = (n: number) => ok('status', '--all').find((j: any) => j.issue === n).findings?.map((f: any) => `${f.file}:${f.line}`) ?? [];
+
+  it('are dropped from status, the others stay', () => {
+    toReview(42, ['security']);
+    const actions = ok('next', '--only', '42');
+    const byReviewer = (name: string) => actions.find((a: any) => a.reviewer === name);
+    write(byReviewer('code').result_file, { verdict: 'changes', findings: [{ file: 'a.ts', line: 10, severity: 'must', summary: 'off by one' }] });
+    write(byReviewer('security').result_file, {
+      verdict: 'approve',
+      findings: [
+        { file: 'b.ts', line: 40, severity: 'should', summary: 'rename this' },
+        { file: 'c.ts', line: 5, severity: 'should', summary: 'extract this' },
+      ],
+    });
+    assert.equal(ok('report', '42').stage, 'build');
+    assert.deepEqual(kept(42), ['b.ts:40', 'c.ts:5']);
+    mkdirSync(join(fixture(), 'ranges'), { recursive: true });
+    writeFileSync(join(fixture(), 'ranges', '42.txt'), 'a.ts:9-11\nb.ts:39-41\n');
+    const [b] = ok('next', '--only', '42');
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '42');
+    assert.equal(ok('gate', '42').stage, 'review');
+    assert.deepEqual(kept(42), ['c.ts:5']);
+    const judged = (ok('log', '42') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder').map((e) => [e.file, e.addressed]);
+    assert.deepEqual(judged, [['a.ts', true], ['b.ts', true], ['c.ts', false]]);
+    ok('drop', '42');
+  });
+});
+
 describe('a finding already posted to the PR', () => {
   it('is not posted or journaled again when the same reviewer approves with it after a conflict', () => {
     toReview(41, []);
