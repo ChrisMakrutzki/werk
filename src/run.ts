@@ -1,5 +1,5 @@
 // `werk run`: the driver loop of skills/werk/SKILL.md as werk's own code, for projects whose agent profiles are
-// `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container. It calls the engine in process and writes state only through `started` and `report`
+// `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container, except a build in a pal space, which pal's own sandbox governs. It calls the engine in process and writes state only through `started` and `report`
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
@@ -9,7 +9,7 @@ import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
 import { appendNoFollow, openAppendNoFollow } from './exec.js';
-import { gitEnv } from './git.js';
+import { gitEnv, gitIdentityEnv, hostGitIdentity } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
@@ -53,7 +53,8 @@ interface PalControl {
   id: string | null;
   stopped: boolean;
   stop(): void;
-  call(args: string[]): Promise<PalReply>;
+  /** Runs `pal args`; `env` is the environment it gets (werk's own when omitted). */
+  call(args: string[], env?: NodeJS.ProcessEnv): Promise<PalReply>;
   /** Resolves after ms, or when stopped. */
   sleep(ms: number): Promise<void>;
 }
@@ -90,10 +91,10 @@ function palControl(): PalControl {
       for (const c of children) c.kill('SIGTERM');
       for (const w of sleepers) w();
     },
-    call(args) {
+    call(args, env) {
       if (ctl.stopped) return Promise.resolve({ ok: false, result: null, error: 'stopped' });
       return new Promise((resolve) => {
-        const child = execFile('pal', args, { env: gitEnv(), maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+        const child = execFile('pal', args, { env: gitEnv(env), maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
           children.delete(child);
           // A failed call still answers with the envelope on stdout (a timed-out wait carries the status).
           try {
@@ -461,7 +462,9 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   /** Step 2: a new builder in the job's space. */
   async function palStart(a: Action, ctl: PalControl): Promise<PalEnd> {
-    const r = await ctl.call(['-C', a.worktree ?? a.cwd, 'agent', 'start', ctx.config.run.pal_agent, '--model', a.agent!.model!, '--task', brief(a), '--label', builderLabel(a), '--json']);
+    // The host's git identity goes along, so a commit works inside pal's container.
+    const env = { ...process.env, ...gitIdentityEnv(await hostGitIdentity(ctx.root)) };
+    const r = await ctl.call(['-C', a.worktree ?? a.cwd, 'agent', 'start', ctx.config.run.pal_agent, '--model', a.agent!.model!, '--task', brief(a), '--label', builderLabel(a), '--json'], env);
     if (ctl.stopped) return 'stopped';
     const id = (r.result as { id?: unknown } | null)?.id;
     if (!r.ok || typeof id !== 'string') {
@@ -472,6 +475,44 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     palStarted(a, id);
     say(`#${a.issue} ${label(a)}: started in pal (${id})`);
     return palAwait(a, ctl, id, true);
+  }
+
+  /**
+   * The check before a pal build starts or continues an agent: why the action is refused, else null. A profile with `sandbox`
+   * runs only when pal's own sandbox applies and the host has a git identity; werk's `[sandboxes.<name>]` is not applied.
+   * When pal's sandbox applies the build runs sandboxed, which is journaled once per job.
+   */
+  async function palSandboxGate(a: Action): Promise<string | null> {
+    const ctl = palControl();
+    lookups.add(ctl);
+    let status: engine.PalSandboxStatus;
+    try {
+      const r = await ctl.call(['-C', ctx.root, 'host', '--json']);
+      status = engine.palSandboxStatus(r);
+    } finally {
+      lookups.delete(ctl);
+    }
+    if (stopped()) return null;
+    const sandbox = a.agent!.sandbox;
+    if (!status.applies) return sandbox !== undefined ? status.reason : null;
+    if (sandbox !== undefined) {
+      const id = await hostGitIdentity(ctx.root);
+      if (!id.name) return 'git user.name is not set; a commit in the container would fail';
+      if (!id.email) return 'git user.email is not set; a commit in the container would fail';
+    }
+    if (!ctx.journal.read().some((e) => e.issue === a.issue && e.kind === 'pal-sandbox')) ctx.journal.append(a.issue, { kind: 'pal-sandbox', stage: 'build', ...(sandbox !== undefined ? { sandbox } : {}) });
+    return null;
+  }
+
+  /** Whether a pal build may start or continue an agent; a refusal is printed, and the action is left alone for this run. */
+  async function palAllowed(a: Action): Promise<boolean> {
+    const why = await palSandboxGate(a);
+    if (stopped()) return false;
+    if (why === null) return true;
+    say(`#${a.issue} ${label(a)}: sandbox ${a.agent!.sandbox}: ${why}`);
+    givenUp.add(key(a));
+    failed = true;
+    return false;
   }
 
   /** Steps 1 to 4 for a build action: find the builder, else start one. */
@@ -576,8 +617,13 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       }
       appendFileSync(a.prompt_file!, `\n\n${paragraph}\n`);
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
-      const r = palBuild(a) ? palRunning(a, (ctl) => palSequence(a, ctl)) : launch(a);
-      running.set(k, r);
+      if (palBuild(a)) {
+        // No builder to send it to: a new one starts, so pal's sandbox is checked again.
+        if (!(await palAllowed(a))) return;
+        running.set(k, palRunning(a, (ctl) => palSequence(a, ctl)));
+        return;
+      }
+      running.set(k, launch(a));
       return;
     }
 
@@ -676,10 +722,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (running.has(k) || givenUp.has(k)) continue;
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
-          if (palBuild(a) && a.agent!.sandbox !== undefined) {
-            fail(`profile "${a.agent!.profile}" has sandbox "${a.agent!.sandbox}"; a build in a pal space cannot run sandboxed yet; set runner = "plain" with [run] model_command, or drop the sandbox`, 2);
-            break;
-          }
           if (a.agent!.model !== undefined && !palBuild(a)) {
             const m = engine.modelCommand(
               ctx.config.run,
@@ -705,6 +747,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
             if (stopped()) break;
             await finishAgent(a, found);
             reported = true;
+            continue;
+          }
+          if (palBuild(a) && !(await palAllowed(a))) {
+            if (stopped()) break;
             continue;
           }
         }

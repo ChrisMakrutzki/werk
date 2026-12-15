@@ -79,6 +79,36 @@ function palHost(root: string): string | null {
   }
 }
 
+/** Whether pal's own sandbox applies to the project's spaces: `reason` says why not. */
+export type PalSandboxStatus = { applies: true } | { applies: false; reason: string };
+
+/** The sandbox status in a `pal host --json` reply (`ok`, `result`, `error` of its envelope). */
+export function palSandboxStatus(reply: { ok: boolean; result: unknown; error?: string }): PalSandboxStatus {
+  if (!reply.ok) return { applies: false, reason: `pal host failed: ${(reply.error ?? 'failed').split('\n')[0]}` };
+  const sandbox = (reply.result as { sandbox?: { available?: unknown; configured?: unknown } | null } | null)?.sandbox;
+  if (sandbox === undefined || sandbox === null || typeof sandbox !== 'object') return { applies: false, reason: 'pal reports no sandbox status; update pal' };
+  if (sandbox.available !== true) return { applies: false, reason: "pal's sandbox is not available" };
+  if (sandbox.configured !== true) return { applies: false, reason: "pal's sandbox is not configured (add [sandbox] to .pal/config.toml)" };
+  return { applies: true };
+}
+
+/** `pal -C root host --json`, read synchronously (for `werk doctor`). */
+export function readPalSandbox(root: string): PalSandboxStatus {
+  try {
+    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
+    const j = JSON.parse(out) as { ok?: boolean; result?: unknown; error?: string };
+    return palSandboxStatus({ ok: j.ok === true, result: j.result ?? null, error: j.error });
+  } catch (e) {
+    const stdout = (e as { stdout?: string }).stdout;
+    try {
+      const j = JSON.parse(stdout ?? '') as { error?: string };
+      return palSandboxStatus({ ok: false, result: null, error: j.error });
+    } catch {
+      return palSandboxStatus({ ok: false, result: null, error: (e as Error).message });
+    }
+  }
+}
+
 /** auto picks pal when pal is on PATH and detects an app, else plain. */
 export function resolveRunner(config: Config, root: string, path = process.env.PATH): RunnerChoice {
   let autoNote = '';

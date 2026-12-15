@@ -5,7 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
 import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.js';
-import { gitEnv } from './git.js';
+import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
@@ -100,12 +100,6 @@ export const claudeConfigDir = (root: string, issue: number): string => join(res
 
 /** The env file of the job container, or of a one-shot's stage. */
 export const envFilePath = (root: string, issue: number, stage?: string): string => join(resolve(root), '.werk', 'state', String(issue), stage ? `container.${stage}.env` : 'container.env');
-
-/** The git user a commit in the container needs, read from the host. */
-export interface GitIdentity {
-  name: string;
-  email: string;
-}
 
 /**
  * The env file's content: exactly the keys a sandboxed agent gets, and nothing else from the host. `host` is werk's
@@ -209,18 +203,6 @@ export function containerBin(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 const firstLine = (e: unknown): string => (e instanceof ExecError ? e.stderr.trim() || e.stdout.trim() || e.message : (e as Error).message).split('\n')[0]!;
-
-/** `user.name` and `user.email` as git reads them in the project root. */
-export async function hostGitIdentity(root: string): Promise<Partial<GitIdentity>> {
-  const get = async (key: string): Promise<string | undefined> => {
-    try {
-      return (await run('git', ['-C', root, 'config', key], { env: gitEnv() })).trim() || undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  return { name: await get('user.name'), email: await get('user.email') };
-}
 
 /** The env file content for a sandbox of the project, written to `file`. */
 export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env): Promise<void> {
