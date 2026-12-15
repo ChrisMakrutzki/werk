@@ -761,6 +761,44 @@ rows.push(
   },
 );
 
+const otherKept = { reviewer: 'ux', file: 'b.ts', line: 40, severity: 'should' as const, summary: 'extract' };
+const gatingKept = (over: Partial<Job> = {}, findings = [keptCode, otherKept]) =>
+  job('gate', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: { code: 'approve', ux: 'approve' }, pending: null, findings }, ...over });
+const droppedRow = (name: string, event: Row['event'], expected: Job['review']['findings'], from = gatingKept()): Row => ({
+  name,
+  from,
+  event,
+  to: 'review',
+  effects: ['push', 'update-pr'],
+  check: (j) => assert.deepEqual(j.review.findings, expected),
+});
+const gatePass = (addressed?: (typeof keptCode)[]): Row['event'] => ({ type: 'gate', pass: true, log: '', ...(addressed ? { addressed } : {}) });
+
+rows.push(
+  droppedRow('gate pass with an addressed kept finding drops only that one', gatePass([keptCode]), [otherKept]),
+  droppedRow('gate pass with every kept finding addressed leaves none', gatePass([keptCode, otherKept]), undefined),
+  droppedRow('gate pass without addressed keeps the findings', gatePass(), [keptCode, otherKept]),
+  ...(['reviewer', 'file', 'line', 'summary', 'severity'] as const).map((key) =>
+    droppedRow(`gate pass whose addressed finding differs in ${key} keeps the kept finding`, gatePass([{ ...keptCode, [key]: key === 'line' ? 4 : key === 'severity' ? 'must' : 'x' }]), [keptCode, otherKept]),
+  ),
+  {
+    name: 'a failing gate keeps the kept findings even with addressed set',
+    from: gatingKept(),
+    event: { type: 'gate', pass: false, log: 'x', addressed: [keptCode] },
+    to: 'build',
+    effects: [],
+    check: (j) => assert.deepEqual(j.review.findings, [keptCode, otherKept]),
+  },
+  {
+    name: 'the unchanged-rebase gate pass keeps the kept findings even with addressed set',
+    from: gatingKept({ feedback: { kind: 'rebased', from: 'abc123' } }),
+    event: { type: 'gate', pass: true, log: '', unchanged: true, addressed: [keptCode] },
+    to: 'ready-to-merge',
+    effects: ['push'],
+    check: (j) => assert.deepEqual(j.review.findings, [keptCode, otherKept]),
+  },
+);
+
 const withShould = (should: 'comment' | 'fix' | 'file', limit = 2) => config({ review: { should }, limits: { gate_attempts: 3, review_rounds: limit, stop_on_repeated_must: false } });
 const fixCfg = withShould('fix');
 const fileCfg = withShould('file');
