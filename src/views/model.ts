@@ -229,10 +229,10 @@ export function logLines(entries: JournalEntry[], n = 500): string[] {
 }
 
 function readTail(file: string, lines: number): string[] | null {
-  if (!lstatSync(file, { throwIfNoEntry: false })) return null;
   // A link, FIFO or other non-regular file (a container can write these) shows its error, never the target's content.
   let text: string;
   try {
+    if (!lstatSync(file, { throwIfNoEntry: false })) return null;
     text = readFileNoFollow(file);
   } catch (e) {
     return [(e as Error).message];

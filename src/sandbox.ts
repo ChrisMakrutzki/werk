@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { connect, createServer } from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
-import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.js';
+import { ExecError, openAppendNoFollow, readFileNoFollow, run, runStreamed, which } from './exec.js';
 import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
 
@@ -122,7 +123,7 @@ export const envFilePath = (root: string, issue: number, stage?: string, env: No
   join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : 'container.env');
 
 /** Creates `path` as a plain directory when missing, then refuses unless it is a real directory (no link followed) owned by the user. */
-export function ensureOwnDir(path: string): void {
+export function ensureOwnDir(path: string): Stats {
   try {
     mkdirSync(path);
   } catch (e) {
@@ -130,6 +131,18 @@ export function ensureOwnDir(path: string): void {
   }
   const st = lstatSync(path);
   if (!st.isDirectory() || st.uid !== process.getuid!()) throw new SandboxRefusal(`${path} is not a directory owned by you; refusing to mount it`);
+  return st;
+}
+
+/** Refuses when `path` is no longer the directory `before` described (swapped for a link, a file or another directory). */
+function assertUnchanged(path: string, before: Stats): void {
+  let now: Stats | undefined;
+  try {
+    now = lstatSync(path);
+  } catch {
+    now = undefined;
+  }
+  if (!now || !now.isDirectory() || now.dev !== before.dev || now.ino !== before.ino) throw new SandboxRefusal(`${path} changed while the container started; refusing it`);
 }
 
 /**
@@ -606,11 +619,15 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
       // not a git worktree (fixture)
     }
     try {
-      if (commonDir !== undefined) for (const d of ['hooks', 'info']) ensureOwnDir(join(commonDir, d));
-      ensureOwnDir(claudeConfigDir(o.root, o.issue));
-      ensureOwnDir(verifyDir(o.root, o.issue));
+      const checked: [string, Stats][] = [];
+      const own = (path: string) => checked.push([path, ensureOwnDir(path)]);
+      if (commonDir !== undefined) for (const d of ['hooks', 'info']) own(join(commonDir, d));
+      own(claudeConfigDir(o.root, o.issue));
+      own(verifyDir(o.root, o.issue));
       const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue), verifyDir: verifyDir(o.root, o.issue) });
       await run(bin, argv, { env });
+      // Another container may have swapped a mount source between the check and the mount.
+      for (const [path, before] of checked) assertUnchanged(path, before);
     } catch (e) {
       return fail(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
     }
@@ -629,10 +646,10 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
 }
 
 /** Whether the proxy the job's env file names accepts connections: one a live `werk run` started does, one of a finished process does not. */
-async function proxyAlive(envFile: string): Promise<boolean> {
+export async function proxyAlive(envFile: string): Promise<boolean> {
   let url: URL;
   try {
-    url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(envFile, 'utf8'))![1]!);
+    url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileNoFollow(envFile))![1]!);
   } catch {
     return false;
   }

@@ -3,13 +3,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, verifyDir, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyAlive, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -248,6 +249,53 @@ describe('startJobContainer', () => {
     assert.ok(!/^run /m.test(readFileSync(log, 'utf8')), 'no container run');
     assert.deepEqual(readdirSync(outside), []);
     assert.ok(!existsSync(envFilePath(repo, 7, undefined, env)));
+  });
+});
+
+describe('startJobContainer mount race', () => {
+  for (const swap of ['a symlink', 'a fresh directory']) it(`refuses a git hooks dir replaced by ${swap} during container run, removing the container`, async () => {
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Ada']);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'ada@example.com']);
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    const hooks = join(repo, '.git', 'hooks');
+    const log = join(root, 'container.log');
+    mkdirSync(join(root, 'bin'));
+    const replace = swap === 'a symlink' ? `ln -s "${outside}" "${hooks}"` : `mkdir "${hooks}"`;
+    writeFileSync(
+      join(root, 'bin', 'container'),
+      `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) exit 1;;\n  "run -d"*) rm -rf "${hooks}"; ${replace};;\nesac\n`,
+    );
+    chmodSync(join(root, 'bin', 'container'), 0o755);
+    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+    const cfg = withSandboxes({ box: {} });
+    await assert.rejects(startJobContainer({ root: repo, config: cfg, sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env), (e: Error) => e instanceof SandboxRefusal && e.message.includes(hooks) && e.message.includes('changed'));
+    const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean);
+    const run = calls.findIndex((c) => c.startsWith('run -d'));
+    assert.ok(run >= 0 && calls.findIndex((c) => c === `delete --force ${containerName(repo, 7)}`) > run, calls.join('\n'));
+    assert.ok(!calls.some((c) => c.startsWith('exec ')), 'no probe, no setup');
+    assert.ok(!existsSync(envFilePath(repo, 7, undefined, env)));
+    assert.deepEqual(readdirSync(outside), []);
+  });
+});
+
+describe('proxyAlive', () => {
+  it('is true for a regular env file, false for a link to it or a missing one', async () => {
+    const server = createServer();
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    try {
+      const file = join(root, 'container.env');
+      writeFileSync(file, `HTTP_PROXY=http://127.0.0.1:${(server.address() as AddressInfo).port}\n`);
+      symlinkSync(file, join(root, 'link.env'));
+      assert.equal(await proxyAlive(file), true);
+      assert.equal(await proxyAlive(join(root, 'link.env')), false);
+      assert.equal(await proxyAlive(join(root, 'missing.env')), false);
+    } finally {
+      server.close();
+    }
   });
 });
 
