@@ -13,7 +13,7 @@ export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** file-issue: the number of the issue werk opened. */ filed?: number }
-  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; profile?: string; model?: string; command?: string }
+  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; claude_dir?: string; profile?: string; model?: string; command?: string }
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }

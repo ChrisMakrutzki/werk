@@ -4,7 +4,7 @@
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, rmSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
@@ -71,6 +71,7 @@ interface PalAgent {
   label: string;
   status?: string;
   needs_you?: boolean;
+  claude_dir?: string;
 }
 
 /** How a pal build's sequence ended: the builder's turn is over, the agent or pal is gone, or werk run was interrupted. */
@@ -400,9 +401,9 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   /** Journals a started builder (a failure is printed and ignored) with the pal id as its session. */
-  function palStarted(a: Action, id: string): void {
+  function palStarted(a: Action, id: string, claudeDir?: unknown): void {
     try {
-      engine.started(ctx, a.issue, { session: id });
+      engine.started(ctx, a.issue, { session: id, ...(typeof claudeDir === 'string' && claudeDir !== '' && isAbsolute(claudeDir) ? { claudeDir } : {}) });
     } catch (e) {
       say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
     }
@@ -472,7 +473,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       return 'gone';
     }
     ctl.id = id;
-    palStarted(a, id);
+    palStarted(a, id, (r.result as { claude_dir?: unknown }).claude_dir);
     say(`#${a.issue} ${label(a)}: started in pal (${id})`);
     return palAwait(a, ctl, id, true);
   }
@@ -537,7 +538,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     const sent = await ctl.call(['agent', 'send', found.id, engine.continueBrief(a), '--json']);
     if (ctl.stopped) return 'stopped';
     if (!sent.ok) return palStart(a, ctl);
-    palStarted(a, found.id);
+    palStarted(a, found.id, found.claude_dir);
     say(`#${a.issue} ${label(a)}: continued in pal (${found.id})`);
     return palAwait(a, ctl, found.id, true);
   }

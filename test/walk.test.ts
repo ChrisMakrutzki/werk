@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { shellQuote } from '../src/engine.js';
+import { claudeProjectDir } from '../src/usage.js';
 import { newJob } from '../src/types.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -1306,6 +1307,61 @@ describe('from a job worktree', () => {
       assert.equal(r.code, 0, r.stderr);
       assert.ok(JSON.parse(r.out).some((j: any) => j.issue === 9));
     }
+  });
+});
+
+describe('a recorded Claude config dir', () => {
+  let saved: string;
+  let dir: string;
+  const wt = () => join(root, 'wt');
+  const started = () => (ok('log', '9') as any[]).filter((e) => e.kind === 'started');
+  before(() => {
+    saved = root;
+    root = realpathSync(mkdtempSync(join(tmpdir(), 'werk-walk-cdir-')));
+    dir = join(root, 'pal-claude');
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    mkdirSync(wt());
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    for (const n of [8, 9, 10]) addIssue(n, 'in_progress');
+    const intake = { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] };
+    write(join(root, '.werk', 'state', '8.json'), { ...newJob(8), stage: 'intake' });
+    write(join(root, '.werk', 'state', '9.json'), { ...newJob(9), stage: 'build', branch: 'fix/w-#9', worktree: wt(), intake });
+    write(join(root, '.werk', 'state', '10.json'), { ...newJob(10), stage: 'review', branch: 'fix/w-#10', worktree: wt(), intake, review: { verdicts: {}, pending: ['code'] } });
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  it('exits 2 and journals nothing for a relative dir, outside build, or with --reviewer', () => {
+    assert.equal(werk('started', '9', '--claude-dir', 'rel/dir').code, 2);
+    assert.equal(werk('started', '9', '--claude-dir', '').code, 2);
+    assert.equal(werk('started', '8', '--claude-dir', dir).code, 2, 'intake');
+    assert.equal(werk('started', '10', '--reviewer', 'code', '--claude-dir', dir).code, 2, 'review');
+    assert.equal(werk('started', '9', '--reviewer', 'code', '--claude-dir', dir).code, 2, 'build with --reviewer');
+    for (const n of ['8', '9', '10']) assert.equal((ok('log', n) as any[]).filter((e) => e.kind === 'started').length, 0, `#${n}`);
+  });
+
+  it('journals the dir and reads the build usage from it', () => {
+    ok('started', '9', '--session', 's', '--claude-dir', dir);
+    assert.deepEqual(started().map((e) => [e.session, e.claude_dir]), [['s', dir]]);
+    const project = claudeProjectDir(wt(), dir);
+    mkdirSync(project, { recursive: true });
+    const line = (id: string, input: number) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { id, usage: { input_tokens: input, output_tokens: 20 } } });
+    writeFileSync(join(project, 's.jsonl'), `${line('m1', 100)}\n`);
+    // The user's own config dir holds a decoy that must not count.
+    const decoy = claudeProjectDir(wt(), join(root, 'claude'));
+    mkdirSync(decoy, { recursive: true });
+    writeFileSync(join(decoy, 'x.jsonl'), `${line('m2', 5000)}\n`);
+    const [a] = ok('next', '--only', '9');
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B' });
+    ok('report', '9');
+    const report = (ok('log', '9') as any[]).filter((e) => e.kind === 'report').at(-1);
+    assert.equal(report.usage.source, 'transcript');
+    assert.equal(report.usage.tokens, 120);
   });
 });
 
