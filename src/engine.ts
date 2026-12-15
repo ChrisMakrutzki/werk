@@ -233,7 +233,7 @@ export interface AgentSpec {
   model?: string;
   command?: string;
   resume?: string;
-  /** The `[sandboxes.<name>]` the command runs in; only `werk run` runs it, in a container. */
+  /** The `[sandboxes.<name>]` the profile runs in, a command profile or a model profile; only `werk run` runs it, in a container (a model profile needs `[run] model_command`). */
   sandbox?: string;
 }
 
@@ -291,7 +291,7 @@ function fill(line: string, vars: Record<string, string>): string {
 }
 
 export function agentSpec(name: string, p: Profile, vars: Record<string, string>, session: string | null): AgentSpec {
-  if (p.model !== undefined) return { profile: name, model: p.model };
+  if (p.model !== undefined) return { profile: name, model: p.model, ...(p.sandbox !== undefined ? { sandbox: p.sandbox } : {}) };
   const spec: AgentSpec = { profile: name, command: fill(p.command!, vars), ...(p.sandbox !== undefined ? { sandbox: p.sandbox } : {}) };
   if (p.resume && session) spec.resume = fill(p.resume, { ...vars, session });
   return spec;

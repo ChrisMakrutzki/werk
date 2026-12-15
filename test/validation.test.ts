@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, fileCountCheck, flagCheck, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
@@ -330,6 +330,7 @@ describe('review routing', () => {
 describe('agent profiles', () => {
   it('passes a model through untouched', () => {
     assert.deepEqual(agentSpec('fast', { model: 'x y' }, {}, null), { profile: 'fast', model: 'x y' });
+    assert.deepEqual(agentSpec('fast', { model: 'x y', sandbox: 'box' }, {}, null), { profile: 'fast', model: 'x y', sandbox: 'box' });
   });
   it('fills command placeholders, quoted', () => {
     const s = agentSpec('o', { command: 'a --p {prompt_file} {worktree}', resume: 'a r {session} {prompt_file}' }, { prompt_file: '/x y/p.md', worktree: '/w' }, null);
@@ -653,7 +654,8 @@ describe('sandboxes', () => {
     assert.deepEqual(config().sandboxes, {});
   });
   it('refuses bad combinations and values', () => {
-    refused({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'agent' } }, sandboxes: { agent: {} } }, /agents\.fast\.sandbox: "sandbox" needs "command"/);
+    assert.equal(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'agent' } }, sandboxes: { agent: {} } }).agents.fast!.sandbox, 'agent');
+    refused({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'nope' } }, sandboxes: { agent: {} } }, /agents\.fast\.sandbox: no sandbox named "nope"/);
     refused(withSandbox({}, { command: 'x', sandbox: 'nope' }), /agents\.cli\.sandbox: no sandbox named "nope"/);
     refused(withSandbox({ runtime: 'docker' }), /sandboxes\.agent\.runtime/);
     refused(withSandbox({ bogus: 1 }), /sandboxes\.agent/);
@@ -848,6 +850,49 @@ describe('sandboxes', () => {
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
+    });
+    describe('a sandboxed model profile', () => {
+      const modelCfg = (run: Record<string, unknown> = {}, over: Record<string, unknown> = {}) =>
+        config({
+          agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'agent' } },
+          sandboxes: { agent: {} },
+          stages: { ...BASE_CONFIG.stages, build: { agent: 'fast' } },
+          run,
+          ...over,
+        });
+      it('warns without model_command', () => {
+        const [c, ...more] = modelSandboxChecks(modelCfg(), 'plain');
+        assert.equal(more.length, 0);
+        assert.equal(c!.ok, true);
+        assert.equal(c!.warn, true);
+        assert.match(c!.detail, /no \[run\] model_command/);
+        assert.doesNotMatch(c!.detail, /pal space/);
+      });
+      it('gives no row with model_command and the plain runner', () => {
+        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'plain'), []);
+        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), null), []);
+      });
+      it('warns about a build in a pal space, and joins the reasons', () => {
+        const [c] = modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'pal');
+        assert.equal(c!.warn, true);
+        assert.match(c!.detail, /^a build in a pal space cannot run sandboxed yet/);
+        assert.match(modelSandboxChecks(modelCfg(), 'pal')[0]!.detail, /no \[run\] model_command.*; a build in a pal space/);
+      });
+      it('gives no row when the profile has no sandbox', () => {
+        assert.deepEqual(modelSandboxChecks(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm' } } }), 'pal'), []);
+      });
+      it('shows the sandbox in its profile row', async () => {
+        const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+        try {
+          mkdirSync(join(dir, '.werk'));
+          writeFileSync(join(dir, '.werk', 'config.toml'), 'concurrency = 1\n[agents.m]\nmodel = "m"\nsandbox = "box"\n[sandboxes.box]\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n');
+          const checks = await doctor(dir);
+          assert.equal(checks.find((c) => c.name === 'profile m')?.detail, 'model m, sandbox box');
+          assert.equal(checks.find((c) => c.name === 'profile m sandbox')?.warn, true);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
     });
   });
 });

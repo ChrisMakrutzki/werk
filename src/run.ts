@@ -1,5 +1,5 @@
 // `werk run`: the driver loop of skills/werk/SKILL.md as werk's own code, for projects whose agent profiles are
-// `command` profiles, or model profiles with `[run] model_command`. It calls the engine in process and writes state only through `started` and `report`
+// `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container. It calls the engine in process and writes state only through `started` and `report`
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
@@ -651,6 +651,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (running.has(k) || givenUp.has(k)) continue;
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
+          if (palBuild(a) && a.agent!.sandbox !== undefined) {
+            fail(`profile "${a.agent!.profile}" has sandbox "${a.agent!.sandbox}"; a build in a pal space cannot run sandboxed yet; set runner = "plain" with [run] model_command, or drop the sandbox`, 2);
+            break;
+          }
           if (a.agent!.model !== undefined && !palBuild(a)) {
             const m = engine.modelCommand(
               ctx.config.run,

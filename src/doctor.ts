@@ -47,11 +47,24 @@ async function attempt(name: string, fn: () => Promise<string>): Promise<Check> 
   }
 }
 
+/** One warning per sandboxed model profile that cannot run sandboxed. `runner` is null when it could not be resolved. */
+export function modelSandboxChecks(config: Config, runner: 'pal' | 'plain' | null): Check[] {
+  const checks: Check[] = [];
+  for (const [name, p] of Object.entries(config.agents)) {
+    if (p.model === undefined || p.sandbox === undefined) continue;
+    const reasons: string[] = [];
+    if (config.run.model_command === undefined) reasons.push('no [run] model_command: `werk run` refuses it, and `/werk` leaves sandboxed actions alone');
+    if (runner === 'pal' && config.stages.build.agent === name) reasons.push('a build in a pal space cannot run sandboxed yet, and `werk run` refuses it');
+    if (reasons.length) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: reasons.join('; ') });
+  }
+  return checks;
+}
+
 function profileChecks(config: Config, root: string): Check[] {
   return Object.entries(config.agents).map(([name, p]) => {
     const check = `profile ${name}`;
     if (p.model !== undefined) {
-      return p.model.trim() ? { name: check, ok: true, detail: `model ${p.model}` } : { name: check, ok: false, detail: 'model is empty; set it in .werk/config.toml or .werk/config.local.toml' };
+      return p.model.trim() ? { name: check, ok: true, detail: `model ${p.model}${p.sandbox !== undefined ? `, sandbox ${p.sandbox}` : ''}` } : { name: check, ok: false, detail: 'model is empty; set it in .werk/config.toml or .werk/config.local.toml' };
     }
     const words = [firstWord(p.command!), ...(p.resume ? [firstWord(p.resume)] : [])];
     const missing = [...new Set(words)].filter((w) => !executable(w, root));
@@ -301,10 +314,20 @@ export async function doctor(root: string): Promise<Check[]> {
 
   checks.push(...(await sandboxChecks(config, root)));
 
-  if (config.source.kind === 'fixture') return checks;
+  if (config.source.kind === 'fixture') {
+    checks.push(...modelSandboxChecks(config, config.runner === 'pal' ? 'pal' : 'plain'));
+    return checks;
+  }
   const source = config.source;
 
   checks.push(await attempt('runner', async () => resolveRunner(config, root).why));
+  let runnerName: 'pal' | 'plain' | null = null;
+  try {
+    runnerName = resolveRunner(config, root).name;
+  } catch {
+    // the runner check above names the failure
+  }
+  checks.push(...modelSandboxChecks(config, runnerName));
   try {
     if (resolveRunner(config, root).name === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
       const word = firstWord(config.run.pal_agent);
