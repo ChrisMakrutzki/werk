@@ -3,7 +3,7 @@
 import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
-import { CHECK_PLACEHOLDERS, type PalSandboxStatus, readPalSandbox, resolveRunner } from './engine.js';
+import { CHECK_PLACEHOLDERS, type PalSandboxConfig, type PalSandboxStatus, readPalSandbox, readPalSandboxConfig, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
@@ -57,6 +57,23 @@ export function modelSandboxChecks(config: Config, runner: 'pal' | 'plain' | nul
     if (runner === 'pal' && config.stages.build.agent === name && palSandbox !== null && !palSandbox.applies) reasons.push(`${palSandbox.reason}: \`werk run\` refuses the build`);
     if (reasons.length) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: reasons.join('; ') });
   }
+  return checks;
+}
+
+const PAL_GIT_IDENTITY = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'];
+
+/** Warnings where pal's `[sandbox]` (which governs the sandboxed build under pal) differs from what werk expects. `pal` is null when pal has no sandbox config. */
+export function palSandboxDriftChecks(config: Config, root: string, pal: PalSandboxConfig | null): Check[] {
+  const profile = config.agents[config.stages.build.agent];
+  if (pal === null || profile?.model === undefined || profile.sandbox === undefined) return [];
+  const warn = (detail: string): Check => ({ name: 'pal sandbox', ok: true, warn: true, detail });
+  const checks: Check[] = [];
+  const name = profile.sandbox;
+  const image = sandboxImage(name, config.sandboxes[name]!, root);
+  if (pal.image !== image) checks.push(warn(`pal's [sandbox] image ${pal.image === undefined ? 'is not set' : `"${pal.image}"`} differs from sandbox ${name}'s "${image}"`));
+  if (!pal.env.includes('CLAUDE_CODE_OAUTH_TOKEN')) checks.push(warn("pal's [sandbox] env lacks CLAUDE_CODE_OAUTH_TOKEN; the sandboxed builder cannot log in"));
+  const missing = PAL_GIT_IDENTITY.filter((n) => !pal.env.includes(n));
+  if (missing.length) checks.push(warn(`pal's [sandbox] env lacks ${missing.join(', ')}; a commit in the container fails`));
   return checks;
 }
 
@@ -343,6 +360,10 @@ export async function doctor(root: string): Promise<Check[]> {
     // the runner check above names the failure
   }
   checks.push(...modelSandboxChecks(config, runnerName, runnerName === 'pal' ? readPalSandbox(root) : null));
+  const buildProfile = config.agents[config.stages.build.agent];
+  if (buildProfile?.model !== undefined && buildProfile.sandbox !== undefined && config.runner !== 'plain' && which('pal') !== null) {
+    checks.push(...palSandboxDriftChecks(config, root, readPalSandboxConfig(root)));
+  }
   try {
     if (resolveRunner(config, root).name === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
       const word = firstWord(config.run.pal_agent);
