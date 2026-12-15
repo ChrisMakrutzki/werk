@@ -352,25 +352,22 @@ export async function doctor(root: string): Promise<Check[]> {
   }
   const source = config.source;
 
-  checks.push(await attempt('runner', async () => resolveRunner(config, root).why));
-  let runnerName: 'pal' | 'plain' | null = null;
-  try {
-    runnerName = resolveRunner(config, root).name;
-  } catch {
-    // the runner check above names the failure
-  }
+  let runner: ReturnType<typeof resolveRunner> | null = null;
+  checks.push(
+    await attempt('runner', async () => {
+      runner = resolveRunner(config, root);
+      return runner.why;
+    }),
+  );
+  const runnerName: 'pal' | 'plain' | null = (runner as ReturnType<typeof resolveRunner> | null)?.name ?? null;
   checks.push(...modelSandboxChecks(config, runnerName, runnerName === 'pal' ? readPalSandbox(root) : null));
   const buildProfile = config.agents[config.stages.build.agent];
   if (buildProfile?.model !== undefined && buildProfile.sandbox !== undefined && config.runner !== 'plain' && which('pal') !== null) {
     checks.push(...palSandboxDriftChecks(config, root, readPalSandboxConfig(root)));
   }
-  try {
-    if (resolveRunner(config, root).name === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
-      const word = firstWord(config.run.pal_agent);
-      checks.push(executable(word, root) ? { name: 'pal agent', ok: true, detail: config.run.pal_agent } : { name: 'pal agent', ok: false, detail: `run.pal_agent: ${word} is not on PATH` });
-    }
-  } catch {
-    // the runner check above names the failure
+  if (runnerName === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
+    const word = firstWord(config.run.pal_agent);
+    checks.push(executable(word, root) ? { name: 'pal agent', ok: true, detail: config.run.pal_agent } : { name: 'pal agent', ok: false, detail: `run.pal_agent: ${word} is not on PATH` });
   }
   const env = await environmentChecks(root);
   checks.push(...env.checks);

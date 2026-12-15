@@ -3,7 +3,7 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, lstatSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
@@ -13,7 +13,7 @@ import { gitEnv, gitIdentityEnv, hostGitIdentity } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
-import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
+import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostPortsWarning, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -192,7 +192,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The jobs whose host-port warning was printed this run. */
   const hostWarned = new Set<number>();
   /** The containers this run started or reused, until they are removed: name → issue, whether it is a job container, its env file. */
-  const used = new Map<string, { issue: number; job: boolean; envFile: string }>();
+  const used = new Map<string, { issue: number; job: boolean; envFile: string; foreignNet?: boolean }>();
   let cleanup: Promise<void> | null = null;
 
   let failed = false;
@@ -218,7 +218,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
           [...used]
             .filter(([, u]) => u.job === job)
             .map(async ([name, u]) => {
-              const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue) : await removeOneShot(name, u.envFile).then((w) => (w ? [w] : []));
+              const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue, process.env, u.foreignNet) : await removeOneShot(name, u.envFile).then((w) => (w ? [w] : []));
               for (const w of warnings) say(`werk: warning: #${u.issue}: ${w}`);
             }),
         );
@@ -296,11 +296,15 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The job container of a build or review action, started once however many actions of the job ask. */
   function ensureJobContainer(a: Action, sandbox: string, log: string): Promise<{ hostOpen: boolean }> {
     const name = containerName(ctx.root, a.issue);
-    used.set(name, { issue: a.issue, job: true, envFile: envFilePath(ctx.root, a.issue) });
+    const entry = used.get(name) ?? { issue: a.issue, job: true, envFile: envFilePath(ctx.root, a.issue), foreignNet: false };
+    used.set(name, entry);
     let start = starts.get(name);
     if (!start) {
       start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config, ctx.runner) });
       starts.set(name, start);
+      start.catch((e) => {
+        if (e instanceof ForeignNetwork) entry.foreignNet = true;
+      });
       const settled = start.then(
         () => void starting.delete(settled),
         () => void starting.delete(settled),

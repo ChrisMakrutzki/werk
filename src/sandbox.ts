@@ -88,6 +88,9 @@ export async function runSandboxBuild(plan: { steps: BuildStep[]; stop: string[]
 /** Why a sandboxed action cannot start; `werk run` prints it as `#<n> <stage>: sandbox <name>: <reason>`. */
 export class SandboxRefusal extends Error {}
 
+/** The job's network exists but is not werk's: the refusal is kept, the network is left alone. */
+export class ForeignNetwork extends SandboxRefusal {}
+
 export const containerName = (root: string, issue: number): string => `werk-${repoSlug(root)}-${issue}`;
 export const volumeName = (root: string, issue: number): string => `${containerName(root, issue)}-node_modules`;
 /** The job's own network: the same name as its container. */
@@ -277,23 +280,16 @@ export async function ensureJobNetwork(bin: string, name: string, env: NodeJS.Pr
       return refuse(firstLine(e));
     }
   }
-  let status: { ipv4Gateway?: unknown; ipv4Subnet?: unknown } | undefined;
+  let entry: { status?: { ipv4Gateway?: unknown; ipv4Subnet?: unknown }; config?: { mode?: unknown }; configuration?: { mode?: unknown }; mode?: unknown } | undefined;
   try {
-    const list = JSON.parse(out) as { status?: typeof status }[] | { status?: typeof status };
-    status = (Array.isArray(list) ? list[0] : list)?.status;
+    const parsed = JSON.parse(out) as unknown;
+    entry = (Array.isArray(parsed) ? parsed[0] : parsed) as typeof entry;
   } catch {
     return refuse('network inspect did not print JSON');
   }
-  const entry = ((): { config?: { mode?: unknown }; configuration?: { mode?: unknown }; mode?: unknown } | undefined => {
-    try {
-      const l = JSON.parse(out) as unknown;
-      return (Array.isArray(l) ? l[0] : l) as never;
-    } catch {
-      return undefined;
-    }
-  })();
+  const status = entry?.status;
   const mode = entry?.config?.mode ?? entry?.configuration?.mode ?? entry?.mode;
-  if (mode !== undefined && String(mode).toLowerCase() !== 'hostonly') return refuse(`it exists but is not an internal (hostOnly) network (mode ${String(mode)}); delete it with: container network delete ${name}`);
+  if (mode !== undefined && String(mode).toLowerCase() !== 'hostonly') throw new ForeignNetwork(`could not create network ${name}: it exists but is not an internal (hostOnly) network (mode ${String(mode)}); delete it with: container network delete ${name}`);
   const gateway = status?.ipv4Gateway;
   const subnet = status?.ipv4Subnet;
   if (typeof gateway !== 'string' || !IPV4.test(gateway)) return refuse('network inspect has no ipv4Gateway');
@@ -483,14 +479,14 @@ async function deleteVolume(bin: string, name: string, env: NodeJS.ProcessEnv): 
 }
 
 /** Removes a job's container, its volume, its network and its env file, and closes its proxy; warnings for what failed, never a throw. */
-export async function removeJobSandbox(root: string, issue: number, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+export async function removeJobSandbox(root: string, issue: number, env: NodeJS.ProcessEnv = process.env, keepNetwork = false): Promise<string[]> {
   const name = containerName(root, issue);
   const warnings: string[] = [];
   await closeProxy(name);
   const bin = which('container', env.PATH);
   if (!bin) warnings.push(`container is not on PATH; could not remove container ${name}`);
   else {
-    for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env), await deleteNetwork(bin, networkName(root, issue), env)]) if (w) warnings.push(w);
+    for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
   }
   try {
     rmSync(envFilePath(root, issue), { force: true });
@@ -540,9 +536,9 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   const envFile = envFilePath(o.root, o.issue);
   const name = containerName(o.root, o.issue);
   const volume = volumeName(o.root, o.issue);
-  const fail = async (reason: string): Promise<never> => {
-    await removeJobSandbox(o.root, o.issue, env);
-    throw new SandboxRefusal(reason);
+  const fail = async (reason: string, foreign = false): Promise<never> => {
+    await removeJobSandbox(o.root, o.issue, env, foreign);
+    throw foreign ? new ForeignNetwork(reason) : new SandboxRefusal(reason);
   };
 
   await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
@@ -552,7 +548,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   try {
     net = await ensureJobNetwork(bin, networkName(o.root, o.issue), env);
   } catch (e) {
-    return fail((e as Error).message);
+    return fail((e as Error).message, e instanceof ForeignNetwork);
   }
   const fresh = state !== 'running';
   if (fresh) {
@@ -649,18 +645,18 @@ export async function prepareOneShot(o: { root: string; config: Config; sandboxN
   const name = oneShotName(o.root, o.issue, o.stage);
   const network = networkName(o.root, o.issue);
   await checkEnvFile(o.root, o.issue, sandbox, env);
-  const undo = async (reason: string): Promise<never> => {
+  const undo = async (reason: string, foreign = false): Promise<never> => {
     await closeProxy(name);
     await deleteContainer(bin, name, env);
     rmSync(envFile, { force: true });
-    await deleteNetwork(bin, network, env);
+    if (!foreign) await deleteNetwork(bin, network, env);
     throw new SandboxRefusal(reason);
   };
   let net: JobNetwork;
   try {
     net = await ensureJobNetwork(bin, network, env);
   } catch (e) {
-    return undo((e as Error).message);
+    return undo((e as Error).message, e instanceof ForeignNetwork);
   }
   try {
     await run(bin, oneShotArgs({ name, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network, root: resolve(o.root), stateDir: dirname(claudeConfigDir(o.root, o.issue)) }), { env });
