@@ -1117,6 +1117,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
     const answering = current.review.answering;
     const unaddressed: (ReviewFinding & { reviewer: string })[] = [];
     const addressedFindings: (ReviewFinding & { reviewer: string })[] = [];
+    const addressedReviewers: string[] = [];
     if (pass && !carried.length && !repro && !mutationRun && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
       if (builtRanges !== undefined) ranges = builtRanges;
@@ -1132,11 +1133,12 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
         const addressed = findingAddressed(f, ranges);
         if (f.severity === 'must' && addressed === false) unaddressed.push(f);
         if (addressed === true) addressedFindings.push(f);
+        if (addressed !== false && !addressedReviewers.includes(f.reviewer)) addressedReviewers.push(f.reviewer);
         ctx.journal.append(n, { ...findingEntry(f.reviewer, f, 'builder'), ...(addressed === undefined ? {} : { addressed }) });
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}), ...(addressedFindings.length ? { addressed: addressedFindings } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}), ...(addressedFindings.length ? { addressed: addressedFindings } : {}), ...(addressedReviewers.length ? { addressedReviewers } : {}) });
   });
   return { issue: n, pass: pass && !carried.length && !repro && !mutationRun, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}), ...(mutationLine !== undefined ? { mutation: mutationLine } : {}) };
 }

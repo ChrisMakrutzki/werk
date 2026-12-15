@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[] }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[]; /** Reviewers with at least one finding of the answered round that the build did not leave unaddressed. */ addressedReviewers?: string[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string; /** Findings of blocking reviewers outside the branch's diff: on the PR only, never blocking. */ outside?: Record<string, ReviewFinding[]> }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -161,6 +161,19 @@ function rerunReviewers(job: Job, config: Config): string[] | null {
   return changes.length ? changes : null;
 }
 
+/** After a build that answered a round: the reviewers that asked for changes, plus blocking reviewers whose findings the build touched. Null when none asked for changes: route afresh. */
+function rerunAfterBuild(job: Job, config: Config, addressed: string[] = []): string[] | null {
+  const changes = rerunReviewers(job, config);
+  if (!changes) return null;
+  return [...changes, ...addressed.filter((name) => !changes.includes(name) && !isAdvisory(config, name))].filter((name, i, all) => all.indexOf(name) === i);
+}
+
+/** After a conflict or rebase return: every blocking reviewer the job has a verdict from; the code reviewer when there is none. */
+function rerunAfterConflict(job: Job, config: Config): string[] {
+  const names = Object.keys(job.review.verdicts).filter((name) => !isAdvisory(config, name));
+  return names.length ? names : ['code'];
+}
+
 export function transition(prev: Job, event: Event, config: Config): Transition {
   if (!ACCEPTS[event.type].includes(prev.stage)) {
     throw new TransitionError(`issue #${prev.issue} is in stage "${prev.stage}"; it does not take a "${event.type}" event`);
@@ -253,7 +266,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         effects.push({ type: 'push' });
         job.stage = 'ready-to-merge';
       } else if (event.pass) {
-        // After resolving a conflict or rebasing onto a moved base, the code reviewer checks the result.
+        // After resolving a conflict or rebasing onto a moved base, every blocking reviewer that reviewed the job checks the result.
         const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind' || job.feedback?.kind === 'rebased';
         job.counters.gate_attempts = 0;
         if (job.feedback?.kind === 'rebased') job.review.rebased = true;
@@ -272,7 +285,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
           if (open.length) job.review.findings = open;
           else delete job.review.findings;
         }
-        job.review.pending = rerunReviewers(job, config) ?? (afterConflict ? ['code'] : null);
+        job.review.pending = afterConflict ? rerunAfterConflict(job, config) : rerunAfterBuild(job, config, event.addressedReviewers);
       } else {
         job.counters.gate_attempts += 1;
         job.feedback = { kind: 'gate', log: event.log };
