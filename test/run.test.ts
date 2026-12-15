@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -854,6 +854,12 @@ describe('werk run, sandboxed profiles', () => {
       const exited = new Promise<{ code: number | null; out: string; err: string }>((res) => child.on('close', (code) => res({ code, out, err })));
       return { child, exited };
     };
+    /** Stands in for a running agent's prompt: sentinel content, a fixed past mtime; returns that mtime. */
+    const pinPrompt = (file: string): number => {
+      writeFileSync(file, "running agent's prompt\n");
+      utimesSync(file, 1_600_000_000, 1_600_000_000);
+      return statSync(file).mtimeMs;
+    };
     const only = (n: number, stg: string, reviewer?: string): Act => {
       const found = actions(n).filter((a) => a.stage === stg && a.reviewer === reviewer);
       assert.equal(found.length, 1, JSON.stringify(found));
@@ -1007,9 +1013,12 @@ describe('werk run, sandboxed profiles', () => {
       assert.equal(a!.agent!.sandbox, 'box');
       assert.ok(!('command' in a!));
       const before = journal().length;
+      const mtime = pinPrompt(a!.prompt_file!);
       const r = sh({ ...a!, command: `werk -C ${shellQuote(root)} agent 7`, cwd: root });
       assert.equal(r.code, 2, r.err);
       assert.match((JSON.parse(r.out) as { error: string }).error, /profile "modeled" uses a model \("m-x"\); set \[run\] model_command/);
+      assert.equal(readFileSync(a!.prompt_file!, 'utf8'), "running agent's prompt\n");
+      assert.equal(statSync(a!.prompt_file!).mtimeMs, mtime);
       assert.equal(journal().length, before);
       assert.deepEqual(calls(), []);
       const warned = modelSandboxChecks(loadConfig(root));
@@ -1077,9 +1086,12 @@ describe('werk run, sandboxed profiles', () => {
       addIssue(7);
       const [a] = actions();
       assert.equal(a!.kind, 'agent');
+      const mtime = pinPrompt(a!.prompt_file!);
       const r = werk('--json', 'agent', '7');
       assert.equal(r.code, 2, r.err);
       assert.match((JSON.parse(r.out) as { error: string }).error, /profile "stub" has no sandbox; a driver runs it itself/);
+      assert.equal(readFileSync(a!.prompt_file!, 'utf8'), "running agent's prompt\n");
+      assert.equal(statSync(a!.prompt_file!).mtimeMs, mtime);
       assert.equal(stubCalls('intake'), 0);
       assert.ok(!journal().some((e) => e.kind === 'started'));
     });
