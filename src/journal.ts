@@ -128,7 +128,7 @@ export function describe(e: JournalEntry): string {
       what = `${who(e.stage, e.reviewer)} needs you in pal (${e.session})`;
       break;
     case 'pal-sandbox':
-      what = e.sandbox !== undefined ? `${e.stage} sandboxed by pal's [sandbox]; profile sandbox "${e.sandbox}" only requires it, [sandboxes.${e.sandbox}] is not applied` : `${e.stage} sandboxed by pal's [sandbox] (the profile has no sandbox)`;
+      what = e.sandbox !== undefined ? `${e.stage} sandboxed by pal's [sandbox]; profile sandbox "${e.sandbox}" only requires it, [sandboxes.${e.sandbox}] runs its gate and checks` : `${e.stage} sandboxed by pal's [sandbox] (the profile has no sandbox)`;
       break;
     case 'abandoned':
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;

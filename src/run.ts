@@ -5,7 +5,7 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, lstatSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { ConfigError } from './config.js';
+import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
@@ -280,11 +280,14 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     }
   }
 
+  /** The sandbox an action's own process runs in: an agent's profile; for a gate or check (it is werk itself, on the host) the one its commands use, which it only needs ready. */
+  const sandboxOf = (a: Action): string | undefined => (a.kind === 'agent' ? a.agent!.sandbox : a.worktree ? buildSandbox(ctx.config) : undefined);
+
   /** Journals the start and spawns the profile's command (its resume form when there is one). */
   function launch(a: Action): Running {
     const command = a.kind === 'exec' ? a.command! : (a.agent!.resume ?? a.agent!.command!);
     const log = logFile(a);
-    const sandbox = a.kind === 'agent' ? a.agent!.sandbox : undefined;
+    const sandbox = sandboxOf(a);
     if (sandbox !== undefined) return launchSandboxed(a, command, sandbox, log);
     journalStarted(a);
     return { key: key(a), action: a, child: spawnLogged(command, a.cwd, log), log, killed: false };
@@ -296,7 +299,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     used.set(name, { issue: a.issue, job: true, envFile: envFilePath(ctx.root, a.issue) });
     let start = starts.get(name);
     if (!start) {
-      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log });
+      start = startJobContainer({ root: ctx.root, config: ctx.config, sandboxName: sandbox, issue: a.issue, worktree: a.worktree!, log, token: agentInJobContainer(ctx.config, ctx.runner) });
       starts.set(name, start);
       const settled = start.then(
         () => void starting.delete(settled),
@@ -312,12 +315,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     const child: Child = { pid: undefined, done: Promise.resolve(null) };
     const r: Running = { key: key(a), action: a, child, log, killed: false };
     const spawnIt = async (): Promise<number | null> => {
-      let argv: string[];
+      let argv: string[] | undefined;
       let oneShot: { name: string; envFile: string } | undefined;
       let hostOpen: boolean;
       if (a.worktree) {
         ({ hostOpen } = await ensureJobContainer(a, sandbox, log));
-        argv = [containerBin(), ...execArgs(containerName(ctx.root, a.issue), envFilePath(ctx.root, a.issue), a.worktree, command)];
+        if (a.kind === 'agent') argv = [containerBin(), ...execArgs(containerName(ctx.root, a.issue), envFilePath(ctx.root, a.issue), a.worktree, command)];
       } else {
         // Registered before the container exists, so an interrupt during the start still removes it.
         const name = oneShotName(ctx.root, a.issue, a.stage);
@@ -384,7 +387,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     const r = launch(a);
     running.set(r.key, r);
     // A sandboxed action says so once its container is ready.
-    if (a.kind === 'exec' || a.agent!.sandbox === undefined) sayStarted(a);
+    if (sandboxOf(a) === undefined) sayStarted(a);
   }
 
   function sayStarted(a: Action): void {
@@ -484,7 +487,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   /**
    * The check before a pal build starts or continues an agent: why the action is refused, else null. A profile with `sandbox`
-   * runs only when pal's own sandbox applies and the host has a git identity; werk's `[sandboxes.<name>]` is not applied.
+   * runs only when pal's own sandbox applies and the host has a git identity; werk's `[sandboxes.<name>]` does not run the builder, only the job's repo commands.
    * When pal's sandbox applies the build runs sandboxed, which is journaled once per job.
    */
   async function palSandboxGate(a: Action): Promise<string | null> {

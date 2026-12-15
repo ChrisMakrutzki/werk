@@ -340,6 +340,30 @@ export function usesSandbox(config: Pick<Config, 'agents'>): boolean {
   return Object.values(config.agents).some((p) => p.sandbox !== undefined);
 }
 
+/**
+ * The sandbox the build stage's profile names. A job is sandboxed exactly when this is set: its gate, reproduction and
+ * mutation commands and check reviewers then run in werk's job container from this sandbox's table, never on the host, also
+ * when the builder itself runs elsewhere (see `builderInContainer`).
+ */
+export function buildSandbox(config: Pick<Config, 'agents' | 'stages'>): string | undefined {
+  return profileFor(config, config.stages.build.agent).sandbox;
+}
+
+/** Whether the builder runs in werk's job container: a sandboxed build profile, except a model build under the pal runner, which pal's own sandbox governs. */
+export function builderInContainer(config: Pick<Config, 'agents' | 'stages'>, runner: string): boolean {
+  const p = profileFor(config, config.stages.build.agent);
+  return p.sandbox !== undefined && !(p.model !== undefined && runner === 'pal');
+}
+
+/**
+ * Whether an agent runs in werk's job container and so needs the Claude token there: the builder, or a reviewer's profile
+ * with a sandbox. A container that only runs repo commands (a pal build, no sandboxed reviewer) gets no token.
+ */
+export function agentInJobContainer(config: Pick<Config, 'agents' | 'stages' | 'reviewers'>, runner: string): boolean {
+  if (builderInContainer(config, runner)) return true;
+  return config.reviewers.some((r) => [r.agent, r.agent_high_risk].some((a) => a !== undefined && config.agents[a]?.sandbox !== undefined));
+}
+
 /** The sandboxes some profile names, each with its profiles, in config order. */
 export function sandboxesInUse(config: Config): Map<string, string[]> {
   const out = new Map<string, string[]>();
@@ -349,7 +373,7 @@ export function sandboxesInUse(config: Config): Map<string, string[]> {
   return out;
 }
 
-export function profileFor(config: Config, name: string): Profile {
+export function profileFor(config: Pick<Config, 'agents'>, name: string): Profile {
   const p = config.agents[name];
   if (!p) throw new ConfigError(`no agent profile named "${name}"`);
   return p;
