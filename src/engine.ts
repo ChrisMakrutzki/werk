@@ -71,7 +71,7 @@ export interface RunnerChoice {
 /** The terminal app pal detects (`pal host`): rex, herdr-app or none; null when this pal is too old to say. */
 function palHost(root: string): string | null {
   try {
-    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
     return (JSON.parse(out) as { result: { host: string } }).result.host;
   } catch {
     return null;
@@ -796,7 +796,8 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     let ranges: Range[] | null = null;
     try {
       ranges = await ctx.forge.diffRanges(job.worktree);
-    } catch {
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
       // Without ranges nothing is split: every finding counts as in the diff.
     }
     if (ranges) {
@@ -1059,7 +1060,8 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
     if (answeringBefore?.head) {
       try {
         builtRanges = await ctx.forge.changedRanges(job.worktree, answeringBefore.head);
-      } catch {
+      } catch (e) {
+        if (e instanceof UnsafeGitConfigError) throw e;
         builtRanges = null;
       }
     }
@@ -1120,7 +1122,8 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
       else if (answering.head) {
         try {
           ranges = await ctx.forge.changedRanges(job.worktree!, answering.head);
-        } catch {
+        } catch (e) {
+          if (e instanceof UnsafeGitConfigError) throw e;
           ranges = null;
         }
       }
