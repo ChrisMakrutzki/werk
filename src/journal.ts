@@ -22,6 +22,7 @@ export type JournalEvent =
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'finding'; reviewer: string; severity: 'must' | 'should'; file: string; line: number; summary: string; to: 'builder' | 'pr'; addressed?: boolean; outside_diff?: true }
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
+  | { kind: 'pal-sandbox'; stage: 'build'; sandbox?: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number }
   | { kind: 'dropped' }
@@ -125,6 +126,9 @@ export function describe(e: JournalEntry): string {
     }
     case 'needs-you':
       what = `${who(e.stage, e.reviewer)} needs you in pal (${e.session})`;
+      break;
+    case 'pal-sandbox':
+      what = e.sandbox !== undefined ? `${e.stage} sandboxed by pal's [sandbox]; profile sandbox "${e.sandbox}" only requires it, [sandboxes.${e.sandbox}] is not applied` : `${e.stage} sandboxed by pal's [sandbox] (the profile has no sandbox)`;
       break;
     case 'abandoned':
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;

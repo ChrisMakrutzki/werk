@@ -3,7 +3,7 @@
 import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
-import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
+import { CHECK_PLACEHOLDERS, type PalSandboxStatus, readPalSandbox, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
@@ -48,13 +48,13 @@ async function attempt(name: string, fn: () => Promise<string>): Promise<Check> 
 }
 
 /** One warning per sandboxed model profile that cannot run sandboxed. `runner` is null when it could not be resolved. */
-export function modelSandboxChecks(config: Config, runner: 'pal' | 'plain' | null): Check[] {
+export function modelSandboxChecks(config: Config, runner: 'pal' | 'plain' | null, palSandbox: PalSandboxStatus | null = null): Check[] {
   const checks: Check[] = [];
   for (const [name, p] of Object.entries(config.agents)) {
     if (p.model === undefined || p.sandbox === undefined) continue;
     const reasons: string[] = [];
     if (config.run.model_command === undefined) reasons.push('no [run] model_command: `werk run` refuses it, and `/werk` leaves sandboxed actions alone');
-    if (runner === 'pal' && config.stages.build.agent === name) reasons.push('a build in a pal space cannot run sandboxed yet, and `werk run` refuses it');
+    if (runner === 'pal' && config.stages.build.agent === name && palSandbox !== null && !palSandbox.applies) reasons.push(`${palSandbox.reason}: \`werk run\` refuses the build`);
     if (reasons.length) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: reasons.join('; ') });
   }
   return checks;
@@ -342,7 +342,7 @@ export async function doctor(root: string): Promise<Check[]> {
   } catch {
     // the runner check above names the failure
   }
-  checks.push(...modelSandboxChecks(config, runnerName));
+  checks.push(...modelSandboxChecks(config, runnerName, runnerName === 'pal' ? readPalSandbox(root) : null));
   try {
     if (resolveRunner(config, root).name === 'pal' && config.agents[config.stages.build.agent]?.model !== undefined) {
       const word = firstWord(config.run.pal_agent);

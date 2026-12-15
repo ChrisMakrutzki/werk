@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
-import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
+import { agentSpec, dependsOn, modelCommand, palSandboxStatus } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -889,11 +889,25 @@ describe('sandboxes', () => {
         assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'plain'), []);
         assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), null), []);
       });
-      it('warns about a build in a pal space, and joins the reasons', () => {
-        const [c] = modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'pal');
+      it("warns when pal's sandbox does not apply, and joins the reasons", () => {
+        const cfg = modelCfg({ model_command: 'a {model}' });
+        const [c] = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: false } } }));
         assert.equal(c!.warn, true);
-        assert.match(c!.detail, /^a build in a pal space cannot run sandboxed yet/);
-        assert.match(modelSandboxChecks(modelCfg(), 'pal')[0]!.detail, /no \[run\] model_command.*; a build in a pal space/);
+        assert.equal(c!.detail, "pal's sandbox is not configured (add [sandbox] to .pal/config.toml): `werk run` refuses the build");
+        const unavailable = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { sandbox: { available: false, configured: true } } }));
+        assert.match(unavailable[0]!.detail, /^pal's sandbox is not available: /);
+        const none = modelSandboxChecks(cfg, 'pal', palSandboxStatus({ ok: true, result: { host: 'rex' } }));
+        assert.match(none[0]!.detail, /^pal reports no sandbox status; update pal: /);
+        assert.match(modelSandboxChecks(modelCfg(), 'pal', { applies: false, reason: 'pal host failed: boom' })[0]!.detail, /no \[run\] model_command.*; pal host failed: boom: /);
+      });
+      it("gives no pal warning when pal's sandbox applies, or for a plain runner", () => {
+        const applies = palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: true } } });
+        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'pal', applies), []);
+        assert.deepEqual(modelSandboxChecks(modelCfg({ model_command: 'a {model}' }), 'plain', { applies: false, reason: 'x' }), []);
+      });
+      it('reads the status of pal host: a failed call says why', () => {
+        assert.deepEqual(palSandboxStatus({ ok: false, result: null, error: 'boom\nmore' }), { applies: false, reason: 'pal host failed: boom' });
+        assert.deepEqual(palSandboxStatus({ ok: true, result: { sandbox: { available: true, configured: true } } }), { applies: true });
       });
       it('gives no row when the profile has no sandbox', () => {
         assert.deepEqual(modelSandboxChecks(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm' } } }), 'pal'), []);
