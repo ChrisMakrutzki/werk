@@ -293,7 +293,7 @@ describe('walk from ready to done', () => {
     assert.deepEqual(ok('next'), []);
   });
 
-  it('a PR that conflicts with the base goes back to build, then the code reviewer checks the resolution', () => {
+  it('a PR that conflicts with the base goes back to build, then every reviewer that reviewed the job checks the resolution', () => {
     const p = join(fixture(), 'prs', '1000.json');
     write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: true });
     const [b] = ok('next');
@@ -324,10 +324,11 @@ describe('walk from ready to done', () => {
     const actions = ok('next');
     assert.deepEqual(
       actions.map((a: any) => a.reviewer),
-      ['code'],
+      ['code', 'ux'],
     );
-    write(actions[0].result_file, { verdict: 'approve', findings: [] });
-    assert.equal(ok('report', '7').stage, 'ready-to-merge');
+    for (const a of actions) write(a.result_file, { verdict: 'approve', findings: [] });
+    ok('report', '7', '--reviewer', 'code');
+    assert.equal(ok('report', '7', '--reviewer', 'ux').stage, 'ready-to-merge');
   });
 
   it('a merged PR removes the worktree and ends the job', () => {
@@ -412,10 +413,11 @@ describe('walk from ready to done', () => {
       'build > gate on build',
       ...gatePass,
       'effect update-pr #1000',
-      'gate > review on gate [code]',
-      'report review valid',
+      'gate > review on gate [code,ux]',
+      'report review/code valid',
       'effect pr-ready #1000',
       'review > ready-to-merge on review',
+      'report review/ux valid',
       'effect remove-worktree',
       'ready-to-merge > done on merged',
     ]);
@@ -2380,6 +2382,83 @@ describe('limits.stop_on_repeated_must', () => {
     assert.equal(reviewRound(61, finding(10)).stage, 'build');
     assert.equal(build(61, 'a.ts:9-11\n'), 'review');
     assert.equal(reviewRound(61, finding(11)).stage, 'build');
+  });
+});
+
+describe('approving reviewers rerun when the build touched their findings', () => {
+  let outer: string;
+  const state = (n: number) => JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8'));
+  const reviewers = (n: number) => (ok('next', '--only', String(n)) as any[]).map((a) => a.reviewer).sort();
+  // Round 1: code asks for changes on a.ts:10, security approves with a should on b.ts:40.
+  const roundOne = (n: number) => {
+    toReview(n, ['security']);
+    const actions = ok('next', '--only', String(n)) as any[];
+    const result = (r: string) =>
+      r === 'code'
+        ? { verdict: 'changes', findings: [{ file: 'a.ts', line: 10, severity: 'must', summary: 'bug' }] }
+        : { verdict: 'approve', findings: [{ file: 'b.ts', line: 40, severity: 'should', summary: 'rename' }] };
+    for (const a of actions) ok('started', String(n), '--reviewer', a.reviewer);
+    for (const a of actions) {
+      write(a.result_file, result(a.reviewer));
+      ok('report', String(n), '--reviewer', a.reviewer);
+    }
+    assert.equal(state(n).stage, 'build');
+  };
+  const build = (n: number, ranges: string) => {
+    const [b] = ok('next', '--only', String(n));
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', String(n));
+    writeFileSync(join(fixture(), 'ranges', `${n}.txt`), ranges);
+    return ok('gate', String(n)).stage;
+  };
+  const transitionReviewers = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'transition' && e.to === 'review').at(-1).reviewers;
+
+  before(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-rerun-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'ranges'), { recursive: true });
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  it('reruns both reviewers when the build touched both findings', () => {
+    roundOne(70);
+    assert.equal(build(70, 'a.ts:9-11\nb.ts:39-41\n'), 'review');
+    assert.deepEqual(reviewers(70), ['code', 'security']);
+    assert.match(String(transitionReviewers(70)), /code[\s\S]*security/);
+    ok('drop', '70');
+  });
+
+  it('reruns only code when the build touched only its lines', () => {
+    roundOne(71);
+    assert.equal(build(71, 'a.ts:9-11\n'), 'review');
+    assert.deepEqual(reviewers(71), ['code']);
+    ok('drop', '71');
+  });
+
+  it('after a conflict, every reviewer with a verdict reviews the resolution', () => {
+    toReview(72, ['security']);
+    const first = ok('next', '--only', '72') as any[];
+    for (const a of first) ok('started', '72', '--reviewer', a.reviewer);
+    for (const a of first) {
+      write(a.result_file, { verdict: 'approve', findings: [] });
+      ok('report', '72', '--reviewer', a.reviewer);
+    }
+    assert.equal(state(72).stage, 'ready-to-merge');
+    const p = join(fixture(), 'prs', `${state(72).pr.number}.json`);
+    write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: true });
+    const [b] = ok('next', '--only', '72');
+    assert.equal(b.return, 'conflict');
+    write(p, { ...JSON.parse(readFileSync(p, 'utf8')), conflicting: false });
+    write(b.result_file, { verdict: 'done', pr_title: 'Checked', pr_body: 'Body.' });
+    ok('report', '72');
+    ok('gate', '72');
+    assert.deepEqual(reviewers(72), ['code', 'security']);
   });
 });
 
