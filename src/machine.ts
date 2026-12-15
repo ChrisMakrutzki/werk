@@ -11,7 +11,7 @@ export type Event =
   | { type: 'spec'; result: SpecResult }
   | { type: 'approved' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[] }
+  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string; /** Findings of blocking reviewers outside the branch's diff: on the PR only, never blocking. */ outside?: Record<string, ReviewFinding[]> }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -27,6 +27,11 @@ export const FINDING_WINDOW = 3;
 /** Two findings are at the same spot when their lines lie within `FINDING_WINDOW` of each other, or when both have no line (line <= 0). */
 function sameSpot(a: { line: number }, b: { line: number }): boolean {
   return a.line <= 0 || b.line <= 0 ? a.line <= 0 && b.line <= 0 : Math.abs(a.line - b.line) <= FINDING_WINDOW;
+}
+
+/** The same finding: reviewer, severity, file, line and summary all equal. */
+function sameFinding(a: ReviewFinding & { reviewer: string }, b: ReviewFinding & { reviewer: string }): boolean {
+  return a.reviewer === b.reviewer && a.severity === b.severity && a.file === b.file && a.line === b.line && a.summary === b.summary;
 }
 
 /** The findings of `reviewer` that match none werk already posted to the PR for this job: same file, line window and first summary line. */
@@ -262,6 +267,11 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         delete job.review.answering;
         if (event.unaddressed?.length) job.review.unaddressed = event.unaddressed;
         else delete job.review.unaddressed;
+        if (event.addressed?.length && job.review.findings) {
+          const open = job.review.findings.filter((f) => !event.addressed!.some((a) => sameFinding(a, f)));
+          if (open.length) job.review.findings = open;
+          else delete job.review.findings;
+        }
         job.review.pending = rerunReviewers(job, config) ?? (afterConflict ? ['code'] : null);
       } else {
         job.counters.gate_attempts += 1;

@@ -1116,6 +1116,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
     // A pass back into review ends the builds that answer the last round: judge its findings now.
     const answering = current.review.answering;
     const unaddressed: (ReviewFinding & { reviewer: string })[] = [];
+    const addressedFindings: (ReviewFinding & { reviewer: string })[] = [];
     if (pass && !carried.length && !repro && !mutationRun && answering && !(unchanged && current.feedback?.kind === 'rebased')) {
       let ranges: Range[] | null = null;
       if (builtRanges !== undefined) ranges = builtRanges;
@@ -1130,11 +1131,12 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
       for (const f of answering.findings) {
         const addressed = findingAddressed(f, ranges);
         if (f.severity === 'must' && addressed === false) unaddressed.push(f);
+        if (addressed === true) addressedFindings.push(f);
         ctx.journal.append(n, { ...findingEntry(f.reviewer, f, 'builder'), ...(addressed === undefined ? {} : { addressed }) });
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}), ...(addressedFindings.length ? { addressed: addressedFindings } : {}) });
   });
   return { issue: n, pass: pass && !carried.length && !repro && !mutationRun, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}), ...(mutationLine !== undefined ? { mutation: mutationLine } : {}) };
 }
