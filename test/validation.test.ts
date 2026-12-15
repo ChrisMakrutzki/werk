@@ -657,6 +657,8 @@ describe('sandboxes', () => {
     refused(withSandbox({ runtime: 'docker' }), /sandboxes\.agent\.runtime/);
     refused(withSandbox({ bogus: 1 }), /sandboxes\.agent/);
     refused(withSandbox({ mounts: [{ path: '/a', bogus: 1 }] }), /sandboxes\.agent\.mounts/);
+    refused(withSandbox({ image: '-v' }), /sandboxes\.agent\.image/);
+    refused(withSandbox({ image: '--help' }), /sandboxes\.agent\.image/);
     refused(withSandbox({ cpus: 0 }), /sandboxes\.agent\.cpus/);
     refused(withSandbox({ cpus: 1.5 }), /sandboxes\.agent\.cpus/);
     refused(withSandbox({ memory: 'lots' }), /memory like "4G" or "2048M"/);
@@ -678,6 +680,9 @@ describe('sandboxes', () => {
     const sb = config(withSandbox()).sandboxes.agent!;
     assert.equal(sandboxImage('agent', sb, '/x/My Repo'), 'werk-my-repo');
     assert.equal(sandboxImage('agent', { ...sb, image: 'mine' }, '/x/My Repo'), 'mine');
+    for (const image of ['werk-myrepo', 'docker.io/library/node:22', 'localhost:5000/img', 'img@sha256:abc123']) {
+      assert.equal(sandboxImage('agent', config(withSandbox({ image })).sandboxes.agent!, '/x/r'), image);
+    }
   });
 
   describe('doctor', () => {
