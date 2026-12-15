@@ -230,7 +230,7 @@ export interface DetailSection {
 }
 
 /** The detail of one job: state, spec, findings, last gate log tail, sessions. */
-export function detailSections(s: Snapshot, row: JobRow, live: Live): DetailSection[] {
+export function detailSections(s: Snapshot, row: JobRow): DetailSection[] {
   const j = row.job;
   const out: string[] = [];
   out.push(`#${j.issue} ${row.title}`);

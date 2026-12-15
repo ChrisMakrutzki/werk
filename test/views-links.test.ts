@@ -15,7 +15,7 @@ afterEach(() => rmSync(p.root, { recursive: true, force: true }));
 const MARKER = 'SECRET-MARKER';
 const detail = () => {
   const row = jobRows(p.snap, p.live, true).find((r) => r.job.issue === 13)!;
-  return detailSections(p.snap, row, p.live).flatMap((s) => [...(s.lines ?? []), ...(s.markdown?.split('\n') ?? [])]);
+  return detailSections(p.snap, row).flatMap((s) => [...(s.lines ?? []), ...(s.markdown?.split('\n') ?? [])]);
 };
 
 describe('views and planted links', () => {
