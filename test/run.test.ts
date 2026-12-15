@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -1591,6 +1591,44 @@ describe('werk run, sandboxed profiles', () => {
     assert.match((JSON.parse(g.out) as { error: string }).error, new RegExp(`container ${name(7)} cannot see .*container delete --force ${name(7)}.*run the gate again`));
     assert.ok(!journal().some((e) => e.kind === 'repro'));
     assert.deepEqual(readdirSync(join(root, '.werk', 'state', '7', 'verify')), [], 'the base checkout is removed');
+  });
+
+  for (const check of ['repro', 'mutation'] as const) it(`a verify dir planted as a symlink under a running container fails the ${check === 'repro' ? 'reproduction check' : 'mutation run'}, writing nothing through it`, () => {
+    resetup(`${sandboxed()}\n[verify]\n${check} = '${check === 'repro' ? REPRO : MUTATION}'\n`);
+    verifyFixture();
+    toGate(7);
+    mkdirSync(join(fixture, 'container', 'containers'), { recursive: true });
+    writeFileSync(join(fixture, 'container', 'containers', name(7)), JSON.stringify({ status: 'running', env: '' }));
+    const outside = mkdtempSync(join(tmpdir(), 'werk-outside-'));
+    try {
+      rmSync(state(7, 'verify'), { recursive: true, force: true });
+      symlinkSync(outside, state(7, 'verify'));
+      const g = werk('--json', 'gate', '7');
+      const out = JSON.parse(g.out) as { repro?: string; mutation?: string };
+      assert.equal(runD().length, 0, 'the running container is reused');
+      if (check === 'repro') {
+        const e = journal().filter((j) => j.kind === 'repro');
+        assert.equal(e.length, 1);
+        assert.ok(e[0]!.kind === 'repro' && !e[0]!.reproduced);
+        const reason = e[0]!.kind === 'repro' ? e[0]!.reason : undefined;
+        assert.match(reason ?? '', /^could not prepare the verify dir: .*is not a directory owned by you/);
+        assert.equal(out.repro, reason);
+        assert.ok(!existsSync(join(fixture, 'repro.calls')), 'the repro command never ran');
+      } else {
+        const e = journal().filter((j) => j.kind === 'mutation');
+        assert.equal(e.length, 1);
+        assert.ok(e[0]!.kind === 'mutation' && e[0]!.mutants === 0 && e[0]!.survived.length === 0);
+        const error = e[0]!.kind === 'mutation' ? e[0]!.error : undefined;
+        assert.match(error ?? '', /^mutation run could not prepare \.werk\/state\/7\/verify: .*is not a directory owned by you/);
+        assert.equal(out.mutation, error);
+        assert.ok(!existsSync(join(fixture, 'mutation.calls')), 'the mutation command never ran');
+      }
+      assert.deepEqual(readdirSync(outside), [], 'nothing is written through the link');
+      assert.ok(lstatSync(state(7, 'verify')).isSymbolicLink(), 'the link is neither followed nor replaced');
+      assert.notEqual(stage(7), 'review');
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it('starts the job container for `werk gate` when there is none, then runs the gate through exec', () => {
