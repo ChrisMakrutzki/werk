@@ -78,7 +78,7 @@ const Sandbox = z
   .object({
     runtime: z.literal('apple').default('apple'),
     /** Unset: `werk-<repo>`, see `sandboxImage`. */
-    image: z.string().min(1).optional(),
+    image: z.string().min(1).regex(/^[^-]/, 'an image reference, not starting with "-"').optional(),
     containerfile: RepoPath.default('.werk/Containerfile'),
     /** Run once per job container. */
     setup: z.string().min(1).optional(),
