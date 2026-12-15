@@ -24,7 +24,9 @@ export type JournalEvent =
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number }
-  | { kind: 'dropped' };
+  | { kind: 'dropped' }
+  /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
+  | { kind: 'git-config'; path: string; keys: string[] };
 
 export type JournalEntry = { at: string; issue: number } & JournalEvent;
 
@@ -132,6 +134,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'dropped':
       what = 'dropped';
+      break;
+    case 'git-config':
+      what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;
       break;
   }
   return `${clock(e.at)}  #${e.issue}  ${what}`;

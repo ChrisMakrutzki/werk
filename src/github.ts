@@ -3,7 +3,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.js';
-import { run, runJson } from './exec.js';
+import { run } from './exec.js';
+import { gitEnv } from './git.js';
 import { type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
 
@@ -24,7 +25,8 @@ interface FieldList {
   fields: { id: string; name: string; type: string; options?: { id: string; name: string }[] }[];
 }
 
-const gh = (args: string[], opts: { cwd?: string; input?: string } = {}) => run('gh', args, opts);
+const gh = (args: string[], opts: { cwd?: string; input?: string } = {}) => run('gh', args, { ...opts, env: gitEnv() });
+const ghJson = async <T>(args: string[], opts: { cwd?: string } = {}) => JSON.parse(await gh(args, opts)) as T;
 
 async function graphql<T>(query: string, vars: Record<string, string | number | null>): Promise<T> {
   const args = ['api', 'graphql', '-f', `query=${query}`];
@@ -42,11 +44,11 @@ export async function resolveBoard(cfg: GitHubSourceConfig, needBacklog = false)
   const problems: string[] = [];
   let projectId: string;
   try {
-    projectId = (await runJson<{ id: string }>('gh', ['project', 'view', String(cfg.number), '--owner', cfg.owner, '--format', 'json'])).id;
+    projectId = (await ghJson<{ id: string }>(['project', 'view', String(cfg.number), '--owner', cfg.owner, '--format', 'json'])).id;
   } catch (e) {
     return { problems: [`project ${cfg.owner}/${cfg.number} not found or not readable: ${(e as Error).message}`] };
   }
-  const { fields } = await runJson<FieldList>('gh', ['project', 'field-list', String(cfg.number), '--owner', cfg.owner, '--format', 'json', '-L', '100']);
+  const { fields } = await ghJson<FieldList>(['project', 'field-list', String(cfg.number), '--owner', cfg.owner, '--format', 'json', '-L', '100']);
   const field = fields.find((f) => f.name === cfg.status_field);
   if (!field) return { problems: [`no field named "${cfg.status_field}" (fields: ${fields.map((f) => f.name).join(', ')})`] };
   if (!field.options) return { problems: [`field "${cfg.status_field}" is not a single-select field`] };
@@ -122,7 +124,7 @@ export class GitHubSource implements Source {
 
   private async repoName() {
     if (!this.repo) {
-      const { nameWithOwner } = await runJson<{ nameWithOwner: string }>('gh', ['repo', 'view', '--json', 'nameWithOwner'], { cwd: this.root });
+      const { nameWithOwner } = await ghJson<{ nameWithOwner: string }>(['repo', 'view', '--json', 'nameWithOwner'], { cwd: this.root });
       const [owner, name] = nameWithOwner.split('/') as [string, string];
       this.repo = { owner, name };
     }
@@ -205,7 +207,7 @@ export class GitHubSource implements Source {
     const id = this.itemIds.get(n);
     if (id) return id;
     const { owner, name } = await this.repoName();
-    const added = await runJson<{ id: string }>('gh', [
+    const added = await ghJson<{ id: string }>([
       'project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner,
       '--url', `https://github.com/${owner}/${name}/issues/${n}`, '--format', 'json',
     ]);
@@ -227,7 +229,7 @@ export class GitHubSource implements Source {
     const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-'], { input: body })).trim();
     const n = Number(/\/issues\/(\d+)\s*$/.exec(url)?.[1]);
     if (!n) throw new Error(`gh issue create printed no issue URL: ${url}`);
-    const added = await runJson<{ id: string }>('gh', ['project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner, '--url', url, '--format', 'json']);
+    const added = await ghJson<{ id: string }>(['project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner, '--url', url, '--format', 'json']);
     this.itemIds.set(n, added.id);
     await gh(['project', 'item-edit', '--id', added.id, '--project-id', ids.projectId, '--field-id', ids.fieldId, '--single-select-option-id', ids.backlog!]);
     return n;

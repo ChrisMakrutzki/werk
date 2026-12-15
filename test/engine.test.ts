@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { advance, findingAddressed, makeCtx, next, type Ctx } from '../src/engine.js';
+import { UnsafeGitConfigError } from '../src/git.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
 
@@ -252,5 +253,25 @@ describe('limits.awaiting_review', () => {
     const ctx = seed({}, { 7: {}, 8: {} });
     await next(ctx);
     assert.ok(ctx.store.get(9));
+  });
+});
+
+describe('a refusal to run git', () => {
+  it('is journaled on the job werk was working on, and stops the pass', async () => {
+    mkdirSync(join(root, 'fixture', 'prs'), { recursive: true });
+    const ctx: Ctx = makeCtx(root, config({}));
+    const wt = join(root, 'fixture', 'worktrees', 'w-#7');
+    mkdirSync(wt, { recursive: true });
+    writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
+    ctx.store.save({ ...newJob(7), stage: 'ready-to-merge', branch: 'fix/x-#7', worktree: wt, pr: { number: 700, url: 'u' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
+    ctx.forge.prState = async () => {
+      throw new UnsafeGitConfigError(wt, ['core.fsmonitor (/repo/.git/config)']);
+    };
+    await assert.rejects(next(ctx), UnsafeGitConfigError);
+    await assert.rejects(next(ctx), UnsafeGitConfigError);
+    const entries = ctx.journal.read().filter((e) => e.kind === 'git-config');
+    assert.equal(entries.length, 2, 'one per refusal');
+    assert.deepEqual({ ...entries[0], at: undefined }, { at: undefined, issue: 7, kind: 'git-config', path: wt, keys: ['core.fsmonitor (/repo/.git/config)'] });
+    assert.equal(ctx.store.get(7)!.stage, 'ready-to-merge');
   });
 });

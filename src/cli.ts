@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
+import { gitEnv } from './git.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
@@ -54,7 +55,7 @@ function projectRoots(dirs: string[], root: string): string[] {
 /** The main worktree when dir is inside a linked git worktree and the main worktree holds .werk/config.toml, else null. Never throws, never prints. */
 function mainWorktree(dir: string): string | null {
   try {
-    const out = execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const out = execFileSync('git', ['-C', dir, 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv() });
     const [gitDir, common] = out.split('\n');
     if (!gitDir || !common || gitDir === common || basename(common) !== '.git') return null;
     const main = dirname(common);

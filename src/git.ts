@@ -3,16 +3,100 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
-import { type ExecError, run, runJson } from './exec.js';
+import { basename, dirname, join, resolve } from 'node:path';
+import { type ExecError, type RunOptions, run } from './exec.js';
 import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 
-const git = (cwd: string, ...args: string[]) => run('git', ['-C', cwd, ...args]);
+// An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
+
+/**
+ * Command-level config for every git, gh, wt and pal process werk starts; git, every git those tools run and a repo nested
+ * in the worktree honour it over the repo's. No hook runs, and the program keys with a fixed name stay off even when the
+ * repo's config changes between werk's check and the run.
+ */
+const OVERRIDES: [string, string][] = [
+  ['core.hooksPath', '/dev/null'],
+  ['core.fsmonitor', 'false'],
+  // `git status` must not enter a repo nested in the worktree, whose own config werk never reads.
+  ['diff.ignoreSubmodules', 'dirty'],
+  ['submodule.recurse', 'false'],
+  ['protocol.ext.allow', 'never'],
+];
+
+export function gitEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const n = Number(env.GIT_CONFIG_COUNT) || 0;
+  const out: NodeJS.ProcessEnv = { ...env, GIT_CONFIG_COUNT: String(n + OVERRIDES.length) };
+  OVERRIDES.forEach(([key, value], i) => {
+    out[`GIT_CONFIG_KEY_${n + i}`] = key;
+    out[`GIT_CONFIG_VALUE_${n + i}`] = value;
+  });
+  return out;
+}
+
+/** Config keys that name a program git runs; git lowercases section and key, a subsection keeps its case. */
+const PROGRAM_KEYS = [
+  /^core\.(fsmonitor|sshcommand|editor|pager|askpass|gitproxy|alternaterefscommand)$/,
+  /^filter\./,
+  /^diff\.external$/,
+  /^diff\..+\.(textconv|command)$/,
+  /^merge\..+\.driver$/,
+  /^credential\./,
+  /^gpg\.(.+\.)?program$/,
+  /^gpg\.ssh\.defaultkeycommand$/,
+  /^sequence\.editor$/,
+  /^pager\./,
+  /^remote\..+\.(uploadpack|receivepack)$/,
+  /^trailer\..+\.(command|cmd)$/,
+  // Allowing a protocol such as ext:: lets a remote URL run a command.
+  /^protocol\.(.+\.)?allow$/,
+];
+
+export class UnsafeGitConfigError extends Error {
+  constructor(
+    readonly dir: string,
+    /** `key (file)` per offending entry. */
+    readonly keys: string[],
+  ) {
+    super(`refusing to run git in ${dir}: repo git config names a program: ${keys.join(', ')}`);
+  }
+}
+
+/** The repo- and worktree-level config entries of `dir` (with the files they include) whose key names a program, as `key (file)`. Global and system config are not checked. */
+export async function unsafeGitConfig(dir: string): Promise<string[]> {
+  const parts = (await run('git', ['-C', dir, 'config', '--list', '--show-scope', '--show-origin', '--includes', '-z'], { env: gitEnv() })).split('\0');
+  const found: string[] = [];
+  for (let i = 0; i + 2 < parts.length; i += 3) {
+    const [scope, origin, entry] = [parts[i]!, parts[i + 1]!, parts[i + 2]!];
+    if (scope !== 'local' && scope !== 'worktree') continue;
+    const key = entry.split('\n', 1)[0]!;
+    if (PROGRAM_KEYS.some((re) => re.test(key))) found.push(`${key} (${resolve(dir, origin.replace(/^file:/, ''))})`);
+  }
+  return found;
+}
+
+/** Throws when the config of one of `dirs` names a program. */
+async function assertSafe(...dirs: string[]): Promise<void> {
+  for (const dir of dirs) {
+    const keys = await unsafeGitConfig(dir);
+    if (keys.length) throw new UnsafeGitConfigError(dir, keys);
+  }
+}
+
+/** Runs a git, gh, wt or pal process for the repo at `dir`: refuses when its config names a program, and never runs its hooks. */
+async function guarded(dir: string, file: string, args: string[], opts: RunOptions = {}): Promise<string> {
+  await assertSafe(dir);
+  return run(file, args, { ...opts, env: gitEnv(opts.env) });
+}
+
+const git = (cwd: string, ...args: string[]) => guarded(cwd, 'git', ['-C', cwd, ...args]);
+const gh = (cwd: string, args: string[], input?: string) => guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}) });
+const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
 
 /** A file's bytes at HEAD: `git show` as a buffer, so binary files survive. */
-function showHead(cwd: string, file: string): Promise<Buffer> {
+async function showHead(cwd: string, file: string): Promise<Buffer> {
+  await assertSafe(cwd);
   return new Promise((resolve, reject) => {
-    execFile('git', ['-C', cwd, 'show', `HEAD:${file}`], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('git', ['-C', cwd, 'show', `HEAD:${file}`], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, env: gitEnv() }, (err, stdout, stderr) => {
       if (err) reject(new Error(`git show HEAD:${file} failed: ${stderr.toString().trim() || err.message}`));
       else resolve(stdout);
     });
@@ -26,7 +110,7 @@ export class GitHubForge implements Forge {
   constructor(private root: string) {}
 
   async defaultBranch(): Promise<string> {
-    this.defaultBranchName ??= (await run('gh', ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'], { cwd: this.root })).trim();
+    this.defaultBranchName ??= (await gh(this.root, ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'])).trim();
     return this.defaultBranchName;
   }
 
@@ -40,11 +124,7 @@ export class GitHubForge implements Forge {
   }
 
   async createDraftPr(worktree: string, branch: string, title: string, body: string) {
-    const out = await run(
-      'gh',
-      ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'],
-      { cwd: worktree, input: body },
-    );
+    const out = await gh(worktree, ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'], body);
     const url = out.trim().split('\n').at(-1)!;
     const m = /\/pull\/(\d+)$/.exec(url);
     if (!m) throw new Error(`could not read the PR number from gh output: ${out}`);
@@ -52,25 +132,26 @@ export class GitHubForge implements Forge {
   }
 
   async updatePr(pr: number, title: string, body: string): Promise<void> {
-    await run('gh', ['pr', 'edit', String(pr), '--title', title, '--body-file', '-'], { cwd: this.root, input: body });
+    await gh(this.root, ['pr', 'edit', String(pr), '--title', title, '--body-file', '-'], body);
   }
 
   async markReady(pr: number): Promise<void> {
     // A PR back from a conflict fix is ready already.
-    const { isDraft } = await runJson<{ isDraft: boolean }>('gh', ['pr', 'view', String(pr), '--json', 'isDraft'], { cwd: this.root });
-    if (isDraft) await run('gh', ['pr', 'ready', String(pr)], { cwd: this.root });
+    const { isDraft } = await ghJson<{ isDraft: boolean }>(this.root, ['pr', 'view', String(pr), '--json', 'isDraft']);
+    if (isDraft) await gh(this.root, ['pr', 'ready', String(pr)]);
   }
 
   async commentPr(pr: number, body: string): Promise<void> {
-    await run('gh', ['pr', 'comment', String(pr), '--body-file', '-'], { cwd: this.root, input: body });
+    await gh(this.root, ['pr', 'comment', String(pr), '--body-file', '-'], body);
   }
 
   async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
     // gh pr checks exits non-zero while checks run or fail, and when the PR has none; the JSON says which.
     let out: string;
     try {
-      out = await run('gh', ['pr', 'checks', String(pr), '--json', 'name,bucket'], { cwd: this.root });
+      out = await gh(this.root, ['pr', 'checks', String(pr), '--json', 'name,bucket']);
     } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
       const err = e as ExecError;
       if (/no checks reported/i.test(err.stderr)) return { state: 'passing', detail: 'no checks configured' };
       out = err.stdout;
@@ -85,14 +166,14 @@ export class GitHubForge implements Forge {
   }
 
   async merge(pr: number): Promise<void> {
-    await run('gh', ['pr', 'merge', String(pr), '--squash', '--delete-branch=false'], { cwd: this.root });
+    await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false']);
     // The local branch belongs to the worktree, which cleanup removes; the remote branch goes here.
-    const { headRefName } = await runJson<{ headRefName: string }>('gh', ['pr', 'view', String(pr), '--json', 'headRefName'], { cwd: this.root });
-    await run('git', ['-C', this.root, 'push', 'origin', '--delete', headRefName]).catch(() => undefined);
+    const { headRefName } = await ghJson<{ headRefName: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefName']);
+    await git(this.root, 'push', 'origin', '--delete', headRefName).catch(() => undefined);
   }
 
   async prState(pr: number): Promise<PrState> {
-    const r = await runJson<{ state: string; mergeable: string }>('gh', ['pr', 'view', String(pr), '--json', 'state,mergeable'], { cwd: this.root });
+    const r = await ghJson<{ state: string; mergeable: string }>(this.root, ['pr', 'view', String(pr), '--json', 'state,mergeable']);
     const state = r.state === 'MERGED' ? 'merged' : r.state === 'CLOSED' ? 'closed' : 'open';
     return { state, conflicting: state === 'open' && r.mergeable === 'CONFLICTING' };
   }
@@ -186,7 +267,8 @@ export class GitHubForge implements Forge {
       const ref = `refs/heads/${branch}`;
       try {
         await git(worktree, 'rev-parse', '--verify', '--quiet', ref);
-      } catch {
+      } catch (e) {
+        if (e instanceof UnsafeGitConfigError) throw e;
         continue;
       }
       const theirs = (await git(worktree, 'rev-list', `${base}..${ref}`)).split('\n').filter(Boolean);
@@ -282,7 +364,9 @@ export class GitHubForge implements Forge {
     try {
       await git(worktree, 'rebase', await this.base());
       return { from };
-    } catch {
+    } catch (e) {
+      // A refusal ran nothing: it is not a conflict for the builder to resolve.
+      if (e instanceof UnsafeGitConfigError) throw e;
       await git(worktree, 'rebase', '--abort').catch(() => undefined);
       return null;
     }
@@ -301,7 +385,8 @@ export class GitHubForge implements Forge {
       const before = await patch(oldBase, from);
       const after = await patch(base, 'HEAD');
       return before !== '' && before === after;
-    } catch {
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
       return false;
     }
   }
@@ -321,14 +406,18 @@ export class WtWorktrees implements Worktrees {
   async create(branch: string) {
     const base = await this.defaultBranch();
     await git(this.root, 'fetch', '--quiet', 'origin', base);
-    const r = await runJson<{ path: string }>('wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json']);
+    const r = JSON.parse(await guarded(this.root, 'wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json'])) as { path: string };
     return { path: r.path };
   }
 
   async remove(path: string, branch: string | undefined, opts: RemoveOptions): Promise<string> {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     const args = ['-C', this.root, 'remove', path, '--foreground', '--yes', '--force', opts.deleteBranch ? '--force-delete' : '--no-delete-branch'];
-    if (!opts.dryRun) await run('wt', args);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
+    if (!opts.dryRun) {
+      await assertSafe(path);
+      await guarded(this.root, 'wt', args);
+    }
     return `wt ${args.join(' ')}${branch ? ` (branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'})` : ''}`;
   }
 }
@@ -340,11 +429,12 @@ interface PalResult<T> {
 }
 
 /** Runs a pal command with --json; pal reports failures in the JSON as well as the exit code. */
-async function pal<T>(args: string[]): Promise<T> {
+async function pal<T>(root: string, args: string[]): Promise<T> {
   let out: string;
   try {
-    out = await run('pal', [...args, '--json']);
+    out = await guarded(root, 'pal', [...args, '--json']);
   } catch (e) {
+    if (e instanceof UnsafeGitConfigError) throw e;
     const stdout = (e as { stdout?: string }).stdout ?? '';
     const msg = stdout ? (JSON.parse(stdout) as PalResult<unknown>).error : undefined;
     throw new Error(`pal ${args.join(' ')}: ${msg ?? (e as Error).message}`);
@@ -362,7 +452,7 @@ export class PalWorktrees implements Worktrees {
   async create(branch: string) {
     // --base origin/<default>: pal fetches it first, so the branch starts from the remote's tip.
     const base = await this.defaultBranch();
-    const r = await pal<{ path: string; space_id: string }>(['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus']);
+    const r = await pal<{ path: string; space_id: string }>(this.root, ['-C', this.root, 'space', 'new', branch, '--base', `origin/${base}`, '--no-focus']);
     return { path: r.path, space: r.space_id };
   }
 
@@ -370,7 +460,11 @@ export class PalWorktrees implements Worktrees {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     // After a merge the job's leftovers may be uncommitted (--force) and the branch goes; on drop both stay.
     const args = ['-C', this.root, 'space', 'remove', path, ...(opts.deleteBranch ? ['--force', '--delete-branch'] : ['--keep-branch'])];
-    if (!opts.dryRun) await pal(args);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
+    if (!opts.dryRun) {
+      await assertSafe(path);
+      await pal(this.root, args);
+    }
     return `pal ${args.join(' ')} (closes the space${branch ? `; branch ${branch} ${opts.deleteBranch ? 'deleted' : 'kept'}` : ''})`;
   }
 }
@@ -394,7 +488,9 @@ export class GitWorktrees implements Worktrees {
     if (!existsSync(path)) return pruneGone(this.root, path, branch, opts);
     const steps = [`git -C ${this.root} worktree remove --force ${path}`];
     if (branch && opts.deleteBranch) steps.push(`git -C ${this.root} branch -D ${branch}`);
+    // Removing runs `git status` in the worktree, whose own config.worktree the main checkout's config does not show.
     if (!opts.dryRun) {
+      await assertSafe(path);
       await git(this.root, 'worktree', 'remove', '--force', path);
       if (branch && opts.deleteBranch) await git(this.root, 'branch', '-D', branch);
     }

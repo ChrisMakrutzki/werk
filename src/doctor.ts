@@ -5,6 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { type Config, ConfigError, loadConfig } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
+import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
 import { reviewerFlags } from './routing.js';
@@ -137,7 +138,7 @@ async function ignoredCheck(root: string): Promise<Check> {
   const notIgnored: string[] = [];
   for (const p of ['.werk/state/', '.werk/config.local.toml']) {
     try {
-      await run('git', ['-C', root, 'check-ignore', '-q', p]);
+      await run('git', ['-C', root, 'check-ignore', '-q', p], { env: gitEnv() });
     } catch {
       notIgnored.push(p);
     }
@@ -148,19 +149,26 @@ async function ignoredCheck(root: string): Promise<Check> {
 /** Checks that need no config: git, gh and its auth, the repo. */
 async function environmentChecks(root: string): Promise<{ checks: Check[]; ghReady: boolean }> {
   const checks: Check[] = [await ignoredCheck(root)];
-  checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'])).trim()));
+  checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim()));
+  checks.push(
+    await attempt('git config', async () => {
+      const keys = await unsafeGitConfig(root);
+      if (keys.length) throw new Error(`repo git config names a program, so werk refuses to run git: ${keys.join(', ')}; move these to your global config or remove them`);
+      return 'repo git config names no program';
+    }),
+  );
   if (!which('gh')) {
     checks.push({ name: 'gh', ok: false, detail: 'gh is not on PATH' });
     return { checks, ghReady: false };
   }
   const auth = await attempt('gh auth', async () => {
-    const head = await run('gh', ['api', '-i', 'user']);
+    const head = await run('gh', ['api', '-i', 'user'], { env: gitEnv() });
     const scopes = /^x-oauth-scopes:\s*(.*)$/im.exec(head)?.[1]?.split(',').map((s) => s.trim()) ?? [];
     if (!scopes.includes('project')) throw new Error(`token lacks the project scope (has: ${scopes.join(', ') || 'none'}); run: gh auth refresh -s project`);
     return `scopes: ${scopes.join(', ')}`;
   });
   checks.push(auth);
-  checks.push(await attempt('repo', async () => (await run('gh', ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root })).trim()));
+  checks.push(await attempt('repo', async () => (await run('gh', ['repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root, env: gitEnv() })).trim()));
   return { checks, ghReady: auth.ok };
 }
 
