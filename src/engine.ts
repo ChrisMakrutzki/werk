@@ -18,7 +18,7 @@ import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
-import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
+import { type Feedback, isActive, type Issue, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
 /** A problem with the request or the agent's result: exit 2, state unchanged. */
 export class UsageError extends Error {}
@@ -324,10 +324,8 @@ function tail(text: string, lines: number): string {
   return all.length > lines ? `[… ${all.length - lines} earlier lines cut]\n${all.slice(-lines).join('\n')}` : text;
 }
 
-async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
-  const f = job.feedback;
-  if (!f) return '';
-  const commits = data('commits', (await ctx.forge.log(job.worktree!)) || '(none)');
+/** The text of one non-answer feedback; `commits` is the already-rendered commits block, so an answer carrying a prior shows it once. */
+async function feedbackText(ctx: Ctx, job: Job, f: Exclude<Feedback, { kind: 'answer' }>, commits: string): Promise<string> {
   if (f.kind === 'gate') {
     const log = join(ctx.store.jobDir(job.issue), 'gate.log');
     return `This is a return: your earlier work failed the check. Fix it. The end of the check's output (full log: ${log}):\n\n${data('gate-log', tail(f.log, 200))}\n\nCommits so far on the branch:\n\n${commits}`;
@@ -356,9 +354,6 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'mutation.log')}):\n\n${data('mutation-log', tail(f.log, 200))}` : '';
     return `This is a return: the check passed, but these mutants of lines the branch changed survived the tests. werk runs \`${ctx.config.verify.mutation}\` on the changed lines; each mutant below is a small change to your code that no test noticed:\n\n${data('mutants', shown.join('\n'))}\n\nAdd or tighten tests so each one fails: a test that passes with the mutant does not pin the behaviour. Do not change the code under test just to kill a mutant, unless the mutant shows the code is wrong.${log}\n\nCommits so far on the branch:\n\n${commits}`;
   }
-  if (f.kind === 'answer') {
-    return `This is a return: you stopped with a question, and a person answered it. Continue from where you stopped.\n\nYour question:\n\n${data('question', f.question)}\n\nThe answer: ${f.answer}\n\nCommits so far on the branch:\n\n${commits}`;
-  }
   // A rebased job is in the gate, never in build: a gate failure replaces `rebased` with `gate`.
   if (f.kind === 'rebased') return '';
   const list = f.findings.map((x) => `- [${x.severity}] ${x.file ? `${x.file}:${x.line} ` : ''}(${x.reviewer}): ${x.summary}`).join('\n');
@@ -366,6 +361,16 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
     return `This is a return: the reviewers approved, and this project fixes their \`should\` findings before merging (\`review.should = "fix"\`). Fix each finding below; leave one only when fixing it would make the change wrong, and say why in the PR body.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
   }
   return `This is a return: reviewers asked for changes. Fix every \`must\` finding; fix \`should\` findings where cheap.\n\n${data('findings', list)}\n\nCommits so far on the branch:\n\n${commits}`;
+}
+
+async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
+  const f = job.feedback;
+  if (!f) return '';
+  const commits = data('commits', (await ctx.forge.log(job.worktree!)) || '(none)');
+  if (f.kind !== 'answer') return feedbackText(ctx, job, f, commits);
+  const head = `This is a return: you stopped with a question, and a person answered it. Continue from where you stopped.\n\nYour question:\n\n${data('question', f.question)}\n\nThe answer: ${f.answer}`;
+  if (!f.prior) return `${head}\n\nCommits so far on the branch:\n\n${commits}`;
+  return `${head}\n\nWhat you were working from when you stopped:\n\n${await feedbackText(ctx, job, f.prior, commits)}`;
 }
 
 function readSpec(ctx: Ctx, job: Job): string {
@@ -597,7 +602,7 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   }
 
   // The job waiting longest goes first, and none while another is in the gate after a behind return.
-  const gating = store.all().some((j) => j.stage === 'gate' && (j.feedback?.kind === 'rebased' || j.feedback?.kind === 'behind'));
+  const gating = store.all().some((j) => j.stage === 'gate' && (returnKind(j.feedback) === 'rebased' || returnKind(j.feedback) === 'behind'));
   const first = gating ? undefined : behind.sort((a, b) => (a.updated ?? '').localeCompare(b.updated ?? '') || a.issue - b.issue)[0];
   at.issue = first?.issue;
   if (first) {
@@ -874,7 +879,8 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
         throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
       }
-      const back = job.feedback?.kind === 'conflict' ? 'from a conflict' : job.feedback?.kind === 'behind' ? 'because the base moved' : null;
+      const returned = returnKind(job.feedback);
+      const back = returned === 'conflict' ? 'from a conflict' : returned === 'behind' ? 'because the base moved' : null;
       if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? ''))) {
         const base = await ctx.forge.diffBase();
         const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
