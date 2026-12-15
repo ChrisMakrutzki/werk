@@ -46,8 +46,9 @@ export function fixtureProject(): { snap: Snapshot; live: Live; root: string } {
   const live = emptyLive();
   live.checks.set(106, { state: 'pending', detail: 'checks still pending: ci' });
   // The live log werk run writes for #13's builder; the dashboard shows its last tool call.
-  writeFileSync(join(root, '.werk', 'state', '13', 'build.log'), '11:48:02  init  session s13 model opus\n11:48:09  tool  Read src/slug.ts\n11:48:30  say  Adding the toggle.\n11:49:15  tool  Bash npm test\n');
-  live.lastTool.set(agentKey({ issue: 13, stage: 'build' }), lastTool(readFileSync(join(root, '.werk', 'state', '13', 'build.log'), 'utf8'))!);
+  mkdirSync(join(root, '.werk', 'state', 'live', '13'), { recursive: true });
+  writeFileSync(join(root, '.werk', 'state', 'live', '13', 'build.log'), '11:48:02  init  session s13 model opus\n11:48:09  tool  Read src/slug.ts\n11:48:30  say  Adding the toggle.\n11:49:15  tool  Bash npm test\n');
+  live.lastTool.set(agentKey({ issue: 13, stage: 'build' }), lastTool(readFileSync(join(root, '.werk', 'state', 'live', '13', 'build.log'), 'utf8'))!);
   const c = config({ merge: { auto: 'low-risk' } });
   return { snap: { ...snapshot(root, c, jobs, entries, NOW), project: 'sandbox' }, live, root };
 }
