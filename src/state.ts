@@ -1,7 +1,7 @@
 // Local job state: .werk/state/<issue>.json is the truth for a running job;
 // .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Job } from './types.js';
 
@@ -116,30 +116,76 @@ export class StateStore {
     return join(this.dir, 'live', String(issue), `${key}.pid`);
   }
 
-  /** Records that this process runs the action `key` of the job. */
-  writeLiveMarker(issue: number, key: string): void {
+  /**
+   * Claims the action `key` for this process: the marker is written to a temp file and linked into place, so it is created
+   * exclusively and no reader sees it empty. Returns undefined once claimed, or the pid of another live `werk agent` that holds it.
+   */
+  claimLiveMarker(issue: number, key: string): number | undefined {
     const file = this.liveMarker(issue, key);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${process.pid}\n`);
+    const tmp = `${file}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${process.pid}\n`);
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          linkSync(tmp, file);
+          return undefined;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        }
+        const pid = readMarkerPid(file);
+        if (pid === process.pid) return undefined;
+        if (pid !== 'gone' && pidAlive(pid)) return pid;
+        if (attempt > 0) {
+          // Lost the race for a stale marker: whoever won holds it now.
+          const other = readMarkerPid(file);
+          if (other !== 'gone' && other !== process.pid && pidAlive(other)) return other;
+          if (other === process.pid) return undefined;
+          throw new Error(`cannot claim ${file}`);
+        }
+        rmSync(file, { force: true });
+      }
+    } finally {
+      rmSync(tmp, { force: true });
+    }
   }
 
+  /** Removes the marker of the action `key` only when it names this process. */
   removeLiveMarker(issue: number, key: string): void {
-    rmSync(this.liveMarker(issue, key), { force: true });
+    const file = this.liveMarker(issue, key);
+    if (readMarkerPid(file) === process.pid) rmSync(file, { force: true });
   }
 
   /** The keys of a job's actions a live `werk agent` runs. A marker whose process is gone is cleared. */
   liveAgents(issue: number): string[] {
     const dir = join(this.dir, 'live', String(issue));
-    if (!existsSync(dir)) return [];
+    let files: string[];
+    try {
+      files = readdirSync(dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw e;
+    }
     const keys: string[] = [];
-    for (const f of readdirSync(dir)) {
+    for (const f of files) {
       if (!f.endsWith('.pid')) continue;
       const file = join(dir, f);
-      const pid = Number(readFileSync(file, 'utf8').trim());
+      const pid = readMarkerPid(file);
+      if (pid === 'gone') continue;
       if (pidAlive(pid)) keys.push(f.slice(0, -'.pid'.length));
       else rmSync(file, { force: true });
     }
     return keys;
+  }
+}
+
+/** The pid a marker holds (NaN when unparseable), or 'gone' when the marker does not exist. */
+function readMarkerPid(file: string): number | 'gone' {
+  try {
+    return Number(readFileSync(file, 'utf8').trim());
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 'gone';
+    throw e;
   }
 }
 
@@ -206,10 +252,5 @@ export function lockIsStale(lock: string): boolean {
     return false;
   }
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'ESRCH';
-  }
+  return !pidAlive(pid);
 }
