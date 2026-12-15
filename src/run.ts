@@ -819,7 +819,7 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
       let usage: Usage | undefined;
       if (again || !existsSync(a.result_file!)) {
         if (again) {
-          // The container may have been readied by a sibling since: ready it again, so the env file names this process's proxy.
+          // A sibling cannot touch this process's env file; ready the container again only to cover one a sibling's stop removed in the meantime.
           rt.starts.delete(container);
           const r = rt.rerun(a, again.paragraph, again.session);
           if (!r) return { code: 2, error: engine.modelCommandMissing(a.agent!.profile, a.agent!.model!) };

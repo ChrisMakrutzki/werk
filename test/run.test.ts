@@ -3,9 +3,9 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:net';
+import { connect, createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, repoSlug } from '../src/config.js';
@@ -85,6 +85,11 @@ const promptText = fs.existsSync(prompt) ? fs.readFileSync(prompt, 'utf8') : '';
 fs.appendFileSync(process.env.STUB_LOG + '.claude', JSON.stringify({ name, sid, mode: resume ? 'resume' : 'new', model, brief, answered: promptText.includes('The answer: use X'), question: promptText.includes('<question>') }) + '\\n');
 send({ type: 'system', subtype: 'init', session_id: sid, model });
 fs.writeFileSync(path.join(F, 'claude.pid'), String(process.pid));
+// A \`claude-wait-<name>\` marker holds this agent (up to 30 s) until the test removes it.
+if (marker('claude-wait-' + name)) {
+  fs.writeFileSync(path.join(F, 'claude-waiting-' + name), '');
+  for (let i = 0; i < 600 && marker('claude-wait-' + name); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
 const hang = () => setInterval(() => {}, 1000);
 const finish = () => {
   if (name === 'intake') fs.writeFileSync(result, '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}');
@@ -308,6 +313,16 @@ const liveLog = (n: number, key: string) => readFileSync(join(root, '.werk', 'st
 let cacheRoot: string;
 /** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
 const cache = (n: number, f: string) => join(cacheRoot, 'werk', repoSlug(root), String(n), f);
+/** The per-process job env files (`container.<pid>.env`) in a job's cache folder. */
+const jobEnvFiles = (n: number): string[] => {
+  try {
+    return readdirSync(dirname(cache(n, 'x'))).filter((f) => /^container\.\d+\.env$/.test(f));
+  } catch {
+    return [];
+  }
+};
+/** Whether a path is a per-process job env file of issue `n`. */
+const isJobEnv = (n: number, f: string): boolean => dirname(f) === dirname(cache(n, 'x')) && /^container\.\d+\.env$/.test(basename(f));
 beforeEach(() => {
   cacheRoot = mkdtempSync(join(tmpdir(), 'werk-cache-'));
   setup();
@@ -710,9 +725,10 @@ describe('werk run, sandboxed profiles', () => {
     assert.deepEqual(networks(), [name(7)]);
     for (const c of [...shots, up!]) assert.equal(c[c.indexOf('--network') + 1], name(7));
 
-    const envFile = cache(7, 'container.env');
     const ex = execs();
     const setupCalls = ex.filter((c) => c.at(-1)!.startsWith('echo setup'));
+    const envFile = setupCalls[0]![2]!;
+    assert.ok(isJobEnv(7, envFile), envFile);
     assert.deepEqual(setupCalls, [['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c', 'echo setup >> "$FIXTURE/setup.log"']]);
     assert.equal(readFileSync(join(fixture, 'setup.log'), 'utf8'), 'setup\n');
     const agents = ex.filter((c) => c.at(-1)!.startsWith('stub-agent ') && c[5] === name(7));
@@ -723,8 +739,8 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(journal().some((e) => e.kind === 'started' && e.stage === 'build'));
     assert.equal(ex.length, 6, 'intake, spec, setup, build, the gate command, review');
 
-    // The probe runs once per container, with no env file, before anything else runs in it.
-    assert.deepEqual(probes().map((c) => c[1]), [name(7, '-intake'), name(7, '-spec'), name(7)]);
+    // The probe runs once per container and werk process (the gate runs in a process of its own), with no env file, before anything else runs in it.
+    assert.deepEqual(probes().map((c) => c[1]), [name(7, '-intake'), name(7, '-spec'), name(7), name(7)]);
     for (const c of probes()) assert.ok(!c.includes('--env-file') && c.includes('1.1.1.1:443') && c.includes('[2606:4700:4700::1111]:443'), c.join(' '));
     const all = calls();
     const at = (pred: (c: string[]) => boolean) => all.findIndex(pred);
@@ -1152,6 +1168,46 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(!existsSync(join(root, '.werk', 'state', '7.start.lock')), 'the lock is released');
     });
 
+    it('gives each agent process of a job its own env file and proxy, which outlive a sibling that exits', async () => {
+      setup(claudeSandboxed() + UX);
+      toReview();
+      rmSync(join(fixture, 'container', 'containers', name(7)));
+      rmSync(join(root, 'container.log'));
+      rmSync(join(root, 'container.log.envs'), { force: true });
+      mark('claude-wait-review.code');
+      const ux = spawnAgent(only(7, 'review', 'ux'));
+      const code = spawnAgent(only(7, 'review', 'code'));
+      try {
+        await sleepUntil(() => existsSync(join(fixture, 'claude-waiting-review.code')));
+        assert.ok(existsSync(join(fixture, 'claude-waiting-review.code')), 'the code reviewer runs and waits');
+        const a = await ux.exited;
+        assert.equal(a.code, 0, a.err);
+        const agentExecs = execs().filter((c) => c.at(-1)!.includes('stub-claude'));
+        assert.equal(agentExecs.length, 2);
+        const files = agentExecs.map((c) => c[2]!);
+        assert.notEqual(files[0], files[1]);
+        for (const f of files) assert.ok(isJobEnv(7, f), f);
+        const portOf = (f: string) => /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:(\d+)$/m.exec(envs().find((e) => e.file === f)!.content)![1]!;
+        const [p1, p2] = files.map(portOf);
+        assert.notEqual(p1, p2);
+        const codeFile = agentExecs.find((c) => c.at(-1)!.includes('review.code'))![2]!;
+        const uxFile = agentExecs.find((c) => c.at(-1)!.includes('review.ux'))![2]!;
+        assert.ok(!existsSync(uxFile), 'the first process removed its file');
+        assert.ok(existsSync(codeFile), 'the second keeps its own');
+        await new Promise<void>((res, rej) => {
+          const socket = connect({ host: '127.0.0.1', port: Number(portOf(codeFile)) });
+          socket.once('connect', () => (socket.destroy(), res()));
+          socket.once('error', rej);
+        });
+      } finally {
+        rmSync(join(fixture, 'claude-wait-review.code'), { force: true });
+      }
+      const b = await code.exited;
+      assert.equal(b.code, 0, b.err);
+      assert.deepEqual(jobEnvFiles(7), []);
+      assert.equal(runD().length, 1, JSON.stringify(runD()));
+    });
+
     it('leaves a running agent\'s prompt alone in next, also once the process is gone while the journal says it runs', async () => {
       setup(claudeSandboxed());
       toBuild();
@@ -1277,12 +1333,14 @@ describe('werk run, sandboxed profiles', () => {
       first.child.kill('SIGINT');
       assert.equal((await first.exited).code, 130);
       assert.equal(deleted().includes(name(7)), false, 'left to the sibling');
+      assert.deepEqual(jobEnvFiles(7), [], 'the interrupted process removed its own env file');
       rmSync(markerFile(7, 'review.code'));
       const second = spawnAgent(only(7, 'build'));
       await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
       second.child.kill('SIGTERM');
       assert.equal((await second.exited).code, 143);
       assert.ok(deleted().includes(name(7)), 'removed when nobody else needs it');
+      assert.deepEqual(jobEnvFiles(7), [], 'no env file of the job container is left');
     });
   });
 
@@ -1295,14 +1353,14 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(stubCalls('build'), 2);
     assert.equal(stubCalls('review.code'), 2);
     assert.equal(runD().length, 1);
-    assert.equal(probes(name(7)).length, 1, 'one probe per container per run');
+    assert.equal(probes(name(7)).length, 3, 'one probe per container per werk process: the run and a gate process for each build');
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('stub-agent ') && c[5] === name(7)).length, 4);
     assert.equal(verb('volume', 'create').length, 1);
     assert.equal(verb('network', 'create').length, 1);
   });
 
-  it('reuses a container that still runs in a later werk run, with a new probe and a rewritten env file, without setup', () => {
+  it('reuses a container that still runs in a later werk run, with a new probe and an env file of its own, without setup', () => {
     addIssue(7);
     mark('changes-once');
     let runs = 0;
@@ -1313,12 +1371,12 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(verb('inspect', name(7)).length >= 3, true, 'each later start looks the container up');
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1);
     const jobRuns = probes(name(7)).length;
-    assert.ok(jobRuns >= 2 && jobRuns <= runs, `${jobRuns} probes in ${runs} runs`);
+    assert.ok(jobRuns >= 2 && jobRuns <= 2 * runs, `${jobRuns} probes in ${runs} runs`);
     assert.equal(verb('network', 'create').length, 1, 'the network is reused');
-    const writes = envs().filter((e) => e.file === cache(7, 'container.env'));
-    assert.ok(writes.length >= jobRuns, 'every exec of the job container carries the env file');
+    const writes = envs().filter((e) => isJobEnv(7, e.file));
+    assert.ok(execs().filter((c) => c.includes(name(7))).every((c) => c.includes('--env-file')) && writes.length >= 2, 'every exec of the job container carries an env file');
     const ports = new Set(writes.map((e) => /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:(\d+)$/m.exec(e.content)![1]));
-    assert.ok(ports.size >= 2, `the env file is rewritten with each run's proxy port: ${[...ports]}`);
+    assert.ok(ports.size >= 2, `each process's env file names its own proxy port: ${[...ports]}`);
   });
 
   it('hands the container only the allowed environment, in 0600 files that are gone with the container', () => {
@@ -1358,7 +1416,7 @@ describe('werk run, sandboxed profiles', () => {
     for (const c of all.filter((c) => c[0] === 'run')) assert.ok(!c.includes('--env-file'), c.join(' '));
     for (const c of probes()) assert.ok(!c.includes('--env-file'), c.join(' '));
     for (const c of execs()) assert.ok(c.includes('--env-file'), c.join(' '));
-    assert.ok(existsSync(cache(7, 'container.env')), 'the job container keeps its env file');
+    assert.deepEqual(jobEnvFiles(7), [], 'the job container keeps no env file once its processes end');
     assert.ok(!existsSync(cache(7, 'container.intake.env')) && !existsSync(cache(7, 'container.spec.env')), 'a one-shot removes its own');
     assert.ok(existsSync(state(7, 'claude')));
     assert.ok(envs().length > 0);
@@ -1378,13 +1436,13 @@ describe('werk run, sandboxed profiles', () => {
     const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
     await sleepUntil(() => existsSync(join(fixture, 'build.pid')));
     assert.ok(existsSync(join(fixture, 'build.pid')), 'the build runs in the container');
-    assert.ok(existsSync(cache(7, 'container.env')));
+    assert.equal(jobEnvFiles(7).length, 1);
     child.kill('SIGTERM');
     assert.equal(await exited, 143);
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
-    assert.ok(!existsSync(cache(7, 'container.env')));
+    assert.deepEqual(jobEnvFiles(7), []);
     noStateEnvs(7);
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
@@ -1413,7 +1471,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.deepEqual(networks(), []);
-    assert.ok(!existsSync(cache(7, 'container.env')));
+    assert.deepEqual(jobEnvFiles(7), []);
     const order = calls().map((c) => c.join(' '));
     const last = (pre: string) => order.map((l, i) => (l.startsWith(pre) ? i : -1)).filter((i) => i >= 0).at(-1)!;
     assert.ok(last(`delete --force ${name(7)}`) < last('volume delete') && last('volume delete') < last('network delete'), 'container, volume, network');
@@ -1438,7 +1496,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.equal(stage(7), undefined);
     assert.ok(!existsSync(state(7, 'container.env')), 'the legacy env file is gone');
-    assert.ok(!existsSync(cache(7, 'container.env')) && !existsSync(dirname(cache(7, 'container.env'))), 'the env file and its empty folder are gone');
+    assert.ok(!existsSync(dirname(cache(7, 'x'))), 'the env files and their empty folder are gone');
   });
 
   for (const dir of ['claude', 'verify']) it(`refuses a build whose ${dir} dir is a symlink, mounting nothing`, () => {
@@ -1501,7 +1559,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
-    assert.ok(!existsSync(cache(7, 'container.env')));
+    assert.deepEqual(jobEnvFiles(7), []);
     assert.equal(verb('volume', 'delete').length, 1);
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 0, 'setup never ran');
   });
@@ -1622,7 +1680,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
-    assert.ok(!existsSync(cache(7, 'container.env')));
+    assert.deepEqual(jobEnvFiles(7), []);
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
   });
@@ -1663,7 +1721,9 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('gate.calls'), '7:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
+    const [gate] = execs().filter((c) => c.at(-1) === GATE);
+    assert.ok(isJobEnv(7, gate![2]!), gate!.join(' '));
+    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', gate![2]!, '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
     tokenBlankedAfterEnvFile(GATE);
     assert.equal(runD().length, 1, 'werk run starts the container once for the gate action and the agents');
   });
@@ -1676,7 +1736,9 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('check.calls'), '7:size:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
+    const [check] = execs().filter((c) => c.at(-1) === CHECK);
+    assert.ok(isJobEnv(7, check![2]!), check!.join(' '));
+    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', check![2]!, '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
     tokenBlankedAfterEnvFile(CHECK);
   });
 
@@ -1782,43 +1844,39 @@ describe('werk run, sandboxed profiles', () => {
       toGate(7);
       assert.equal(werk('gate', '7').code, 0);
       assert.equal(runD().length, 1);
-      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(cache(7, 'container.env'), 'utf8'))![1]!);
-      return { host: url.hostname, port: Number(url.port) };
+      assert.deepEqual(jobEnvFiles(7), [], 'the gate process removed its own file');
+      mkdirSync(dirname(cache(7, 'x')), { recursive: true });
     };
-    const listen = (host: string, port: number): Promise<Server> =>
-      new Promise((res, rej) => {
-        const s = createServer();
-        s.once('error', rej);
-        s.listen(port, host, () => res(s));
-      });
 
-    it('behind a live proxy is used as is: no second start, the env file is left alone', async () => {
-      const { host, port } = withCheck();
-      // The werk gate process has exited, so its proxy is gone; a listener on the port stands in for a live `werk run`.
-      const s = await listen(host, port);
-      try {
-        mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
-        writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
-        const c = werk('check', '7', '--reviewer', 'size');
-        assert.equal(c.code, 0, c.err);
-        assert.equal(runD().length, 1);
-        assert.equal(readFileSync(cache(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
-        assert.equal(content('check.calls'), 'size\n');
-      } finally {
-        s.close();
-      }
+    it('gets a proxy and env file of its own for a werk check: no second start, another process\'s file untouched, its own gone after', () => {
+      withCheck();
+      const other = cache(7, `container.${process.pid}.env`);
+      writeFileSync(other, 'HTTP_PROXY=http://127.0.0.1:1\nMARK=1\n');
+      const probesBefore = probes(name(7)).length;
+      const c = werk('check', '7', '--reviewer', 'size');
+      assert.equal(c.code, 0, c.err);
+      assert.equal(runD().length, 1);
+      assert.equal(probes(name(7)).length, probesBefore + 1, 'the check probes the container itself');
+      const own = execs().filter((x) => x.at(-1)!.includes('WERK_REVIEWER'))[0]!;
+      assert.ok(isJobEnv(7, own[2]!) && own[2] !== other, own.join(' '));
+      assert.equal(readFileSync(other, 'utf8'), 'HTTP_PROXY=http://127.0.0.1:1\nMARK=1\n');
+      assert.deepEqual(jobEnvFiles(7), [basename(other)], 'the check removed its own file');
+      assert.equal(content('check.calls'), 'size\n');
     });
 
-    it('whose proxy died gets a proxy and env file of its own, with no second container', () => {
-      const { host, port } = withCheck();
-      mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
-      writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+    it('whose env file belongs to a dead process gets a proxy and env file of its own, and the next start removes the stale file', () => {
+      withCheck();
+      const dead = spawnSync('true');
+      const stale = cache(7, `container.${dead.pid}.env`);
+      writeFileSync(stale, 'HTTP_PROXY=http://127.0.0.1:1\nMARK=1\n');
       const c = werk('check', '7', '--reviewer', 'size');
       assert.equal(c.code, 0, c.err);
       assert.equal(runD().length, 1, 'the container is not created again');
-      const env = readFileSync(cache(7, 'container.env'), 'utf8');
-      assert.ok(!env.includes('MARK=1'), 'the env file is rewritten');
+      const own = execs().filter((x) => x.at(-1)!.includes('WERK_REVIEWER'))[0]!;
+      const env = envs().filter((e) => e.file === own[2]).at(-1)!.content;
+      assert.ok(!env.includes('MARK=1'));
       assert.match(env, /^HTTP_PROXY=http:\/\/[^:]+:\d+$/m);
+      assert.ok(!existsSync(stale), 'a file of a process that no longer runs is removed');
       assert.equal(content('check.calls'), 'size\n');
     });
   });

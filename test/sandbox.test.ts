@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
 import { StateStore } from '../src/state.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyAlive, readyJobContainer, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, unsafeMarkerPath, verifyDir, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, readyJobContainer, removeJobSandbox, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, unsafeMarkerPath, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -367,37 +367,27 @@ describe('startJobContainer mount race', () => {
       assert.ok(existsSync(t.marker));
     });
 
-    it('readyJobContainer does not use a marked running container behind a live proxy', async () => {
+    it('readyJobContainer refuses a marked running container', async () => {
       const t = setup();
       await assert.rejects(t.start(), SandboxRefusal);
-      const server = createServer();
-      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-      try {
-        const file = envFilePath(t.repo, 7, undefined, t.env);
-        mkdirSync(dirname(file), { recursive: true });
-        writeFileSync(file, `HTTP_PROXY=http://127.0.0.1:${(server.address() as AddressInfo).port}\n`);
-        await assert.rejects(readyJobContainer({ root: t.repo, config: withSandboxes({ box: {} }), sandboxName: 'box', issue: 7, worktree: t.repo, log: join(root, 'run.log') }, t.env), SandboxRefusal);
-      } finally {
-        server.close();
-      }
+      await assert.rejects(readyJobContainer({ root: t.repo, config: withSandboxes({ box: {} }), sandboxName: 'box', issue: 7, worktree: t.repo, log: join(root, 'run.log') }, t.env), SandboxRefusal);
     });
   });
 });
 
-describe('proxyAlive', () => {
-  it('is true for a regular env file, false for a link to it or a missing one', async () => {
-    const server = createServer();
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-    try {
-      const file = join(root, 'container.env');
-      writeFileSync(file, `HTTP_PROXY=http://127.0.0.1:${(server.address() as AddressInfo).port}\n`);
-      symlinkSync(file, join(root, 'link.env'));
-      assert.equal(await proxyAlive(file), true);
-      assert.equal(await proxyAlive(join(root, 'link.env')), false);
-      assert.equal(await proxyAlive(join(root, 'missing.env')), false);
-    } finally {
-      server.close();
-    }
+describe('removeJobSandbox', () => {
+  it('removes the per-process and legacy env files and the folder, but not a one-shot file', async () => {
+    const env = { XDG_CACHE_HOME: join(root, 'cache'), PATH: '' };
+    const folder = dirname(envFilePath(root, 7, undefined, env));
+    mkdirSync(folder, { recursive: true });
+    for (const f of ['container.123.env', 'container.env']) writeFileSync(join(folder, f), 'x');
+    await removeJobSandbox(root, 7, env);
+    assert.ok(!existsSync(folder));
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'container.123.env'), 'x');
+    writeFileSync(join(folder, 'container.spec.env'), 'x');
+    await removeJobSandbox(root, 7, env);
+    assert.deepEqual(readdirSync(folder), ['container.spec.env']);
   });
 });
 
@@ -410,10 +400,11 @@ describe('container names', () => {
     assert.equal(networkName('/p/My Repo', 7), containerName('/p/My Repo', 7));
     const box = withSandboxes({ box: {} }).sandboxes.box!;
     assert.equal(sandboxImage('box', box, '/p/My Repo'), `werk-${repoSlug('/p/My Repo')}`);
-    assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: '/c' }), '/c/werk/werk/7/container.env');
+    assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: '/c' }, 4242), '/c/werk/werk/7/container.4242.env');
+    assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: '/c' }), `/c/werk/werk/7/container.${process.pid}.env`);
     assert.equal(envFilePath('/p/werk', 7, 'spec', { XDG_CACHE_HOME: '/c' }), '/c/werk/werk/7/container.spec.env');
     assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: 'rel' }), envFilePath('/p/werk', 7, undefined, {}));
-    if (process.platform === 'darwin') assert.equal(envFilePath('/p/werk', 7, undefined, {}), join(homedir(), 'Library', 'Caches', 'werk', 'werk', '7', 'container.env'));
+    if (process.platform === 'darwin') assert.equal(envFilePath('/p/werk', 7, undefined, {}), join(homedir(), 'Library', 'Caches', 'werk', 'werk', '7', `container.${process.pid}.env`));
     assert.equal(claudeConfigDir('/p/werk', 7), '/p/werk/.werk/state/7/claude');
   });
 });
