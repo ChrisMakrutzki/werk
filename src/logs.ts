@@ -1,4 +1,4 @@
-// `werk logs`: the readable live log `werk run` writes for a model agent (`.werk/state/<n>/<key>.log`), once or followed.
+// `werk logs`: the readable live log `werk run` writes for a model agent (`.werk/state/live/<n>/<key>.log`), once or followed.
 
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
@@ -58,7 +58,7 @@ export async function logs(ctx: Ctx, issue: number, opts: { stage?: string; foll
     if (!last || last.kind !== 'started') throw new UsageError(`no agent has run for #${issue}`);
     target = { stage: last.stage as 'intake' | 'spec' | 'build' | 'review', ...(last.reviewer ? { reviewer: last.reviewer } : {}) };
   }
-  const path = join(ctx.store.jobDir(issue), `${logKey(target.stage, target.reviewer)}.log`);
+  const path = ctx.store.liveLogFile(issue, logKey(target.stage, target.reviewer));
   const running = (): boolean => runningAgents(ctx.journal.read()).some((a) => a.issue === issue && a.stage === target.stage && a.reviewer === target.reviewer);
 
   let offset = 0;

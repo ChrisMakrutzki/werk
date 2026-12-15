@@ -98,7 +98,7 @@ export function startLive(root: string, redraw: () => void): LiveProject {
   const refreshTools = () => {
     const next = new Map<string, string>();
     for (const a of runningAgents(project.snap.entries)) {
-      const tool = lastTool(tailOf(join(store.jobDir(a.issue), `${logKey(a.stage, a.reviewer)}.log`)));
+      const tool = lastTool(tailOf(store.liveLogFile(a.issue, logKey(a.stage, a.reviewer))));
       if (tool !== undefined) next.set(agentKey(a), tool);
     }
     const same = next.size === project.live.lastTool.size && [...next].every(([k, v]) => project.live.lastTool.get(k) === v);

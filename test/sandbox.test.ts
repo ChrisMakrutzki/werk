@@ -5,11 +5,12 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
+import { StateStore } from '../src/state.js';
 import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyAlive, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
@@ -358,6 +359,20 @@ describe('container argv', () => {
       'werk-w', 'sleep', 'infinity',
     ]);
     assert.ok(!args.includes('--env-file'));
+  });
+});
+
+describe('live log folder', () => {
+  it('is writable in no container', () => {
+    const sandbox = { mounts: [{ path: '/opt/cache', readonly: true }, { path: '/opt/out', readonly: false }] };
+    const live = dirname(new StateStore('/r').liveLogFile(7, 'build'));
+    const job = { name: 'werk-w-7', volume: 'v', network: 'n', image: 'i', sandbox, worktree: '/wt/w-7', commonDir: '/r/.git', configDir: '/r/.werk/state/7/claude', verifyDir: '/r/.werk/state/7/verify' };
+    const shot = { name: 'o', network: 'n', image: 'i', sandbox, root: '/r', stateDir: '/r/.werk/state/7' };
+    for (const args of [jobRunArgs(job), oneShotArgs(shot)]) {
+      const rw = args.filter((a) => a.startsWith('type=bind,') && !a.endsWith(',readonly')).map((a) => /source=([^,]+)/.exec(a)![1]!);
+      assert.ok(rw.length > 0);
+      for (const src of rw) assert.ok(live !== src && !live.startsWith(`${src}/`), `${src} must not cover ${live}`);
+    }
   });
 });
 

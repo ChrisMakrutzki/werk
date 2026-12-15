@@ -42,7 +42,7 @@ export function agentKey(a: { issue: number; stage: string; reviewer?: string })
   return `${a.issue}|${a.stage}|${a.reviewer ?? ''}`;
 }
 
-/** The name of an agent's live log in the job's state dir: `<stage>.log`, `review.<reviewer>.log`. */
+/** The name of an agent's live log in the live log folder `.werk/state/live/<n>/`: `<stage>.log`, `review.<reviewer>.log`. */
 export function logKey(stage: string, reviewer?: string): string {
   return reviewer ? `review.${reviewer}` : stage;
 }
