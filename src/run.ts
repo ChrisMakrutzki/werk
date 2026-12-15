@@ -156,8 +156,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const givenUp = new Set<string>();
   /** Actions rejected once this run, with the paragraph their prompt carries for the rerun. */
   const rejected = new Map<string, string>();
-  /** The session a rejected run recorded, which its one rerun continues. */
-  const rerunSession = new Map<string, string>();
   /** The stops in progress: an agent killed for stalling or looping, until the job is in needs-human. */
   const stops = new Set<Promise<void>>();
   /** The in-flight or finished start of each job container, so concurrent launches share one. */

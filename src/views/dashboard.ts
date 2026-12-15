@@ -578,7 +578,7 @@ export function drawJobDetail(frame: Frame, model: DashModel, issue: number | nu
     'detail',
     row ? `#${row.issue}` : '',
     row !== undefined && open,
-    row ? (columns) => detailView(frame, detailSections(model.snap, row, model.live), columns) : [],
+    row ? (columns) => detailView(frame, detailSections(model.snap, row), columns) : [],
     onClose,
     keys,
   );
