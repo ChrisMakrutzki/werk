@@ -1,7 +1,7 @@
 // Local job state: .werk/state/<issue>.json is the truth for a running job;
 // .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
 
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Job } from './types.js';
 
@@ -28,12 +28,23 @@ export class StateStore {
   /**
    * Where a stage's prompt and result files live: inside the job's worktree once it has one, so an agent working
    * there reaches them without access to anything outside it; else the job's state folder.
+   *
+   * A container with the worktree mounted, or a process left running in one, can swap the folder for a link to a host
+   * folder. The folder is verified after it is created (`mkdirSync` succeeds through a link to a directory): a real
+   * directory whose real path is the worktree's own `.werk-job`. Callers call this again right before each host write,
+   * read-then-remove or removal there, with no `await` in between.
+   *
+   * Accepted residual race: Node has no `openat`/dirfd API, so a swap between this check and the syscall that follows
+   * (microseconds, the same synchronous tick) is still possible. The final path component stays protected by the
+   * `NoFollow` helpers.
    */
   exchangeDir(issue: number, worktree?: string): string {
     const d = worktree ? join(worktree, EXCHANGE_DIR) : this.jobDir(issue);
-    // A container with the worktree mounted can swap this folder for a link to a host folder.
-    if (worktree && lstatSync(d, { throwIfNoEntry: false })?.isDirectory() === false) throw new Error(`${d} is not a directory`);
-    mkdirSync(d, { recursive: true });
+    if (!worktree) return d;
+    const pre = lstatSync(d, { throwIfNoEntry: false });
+    if (pre && !pre.isDirectory()) throw new Error(`${d} is not a directory`);
+    if (!pre) mkdirSync(d, { recursive: true });
+    if (!lstatSync(d).isDirectory() || realpathSync(d) !== join(realpathSync(worktree), EXCHANGE_DIR)) throw new Error(`${d} is not a directory`);
     return d;
   }
 

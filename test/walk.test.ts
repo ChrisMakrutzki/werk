@@ -2682,6 +2682,34 @@ describe('symlinks planted by a container', () => {
     assert.equal(ok('report', '90').stage, 'gate');
   });
 
+  it('a dangling result file link is refused as a link, not reported missing', () => {
+    addIssue(92, 'ready');
+    const [intake] = ok('next', '--only', '92');
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug: 'dangling', risk: 'low', flags: [] });
+    ok('report', '92');
+    const [spec] = ok('next', '--only', '92');
+    write(spec.result_file, { spec_markdown: '# Spec\n\nThe spec.' });
+    assert.equal(ok('report', '92').stage, 'build');
+    const [a] = ok('next', '--only', '92');
+    rmSync(a.result_file, { force: true });
+    symlinkSync(join(victimDir, 'missing'), a.result_file);
+    const r = werk('report', '92');
+    assert.equal(r.code, 2);
+    assert.match(r.out.error, /is not a regular file/);
+    assert.doesNotMatch(r.out.error, /does not exist/);
+    rmSync(a.result_file);
+  });
+
+  it('a dangling spec.md link is an error naming the path, not "(no spec)"', () => {
+    plant(state(92, 'spec.md'));
+    rmSync(victim);
+    const r = werk('next', '--only', '92');
+    assert.notEqual(r.code, 0);
+    assert.match(r.out.error ?? r.stderr, /spec\.md is not a regular file/);
+    assert.doesNotMatch(JSON.stringify(r.out), /\(no spec\)/);
+    rmSync(state(92, 'spec.md'));
+  });
+
   it('gate.log link is replaced, the target untouched', () => {
     plant(state(90, 'gate.log'));
     assert.equal(ok('gate', '90').stage, 'review');

@@ -112,6 +112,20 @@ describe('appendNoFollow', () => {
     assert.throws(() => appendNoFollow(link, 'x\n'));
     assert.equal(readFileSync(target, 'utf8'), 'precious\n');
   });
+
+  it('refuses a FIFO with no reader at once instead of blocking', () => {
+    const fifo = join(dir, 'fifo');
+    assert.equal(spawnSync('mkfifo', [fifo]).status, 0);
+    // In a child with a timeout, so a regression fails the test rather than hanging the suite.
+    const script = `const { appendNoFollow, openAppendNoFollow } = require(${JSON.stringify(join(process.cwd(), 'dist/src/exec.js'))});
+      for (const f of [() => openAppendNoFollow(process.argv[1]), () => appendNoFollow(process.argv[1], 'x\\n')]) {
+        try { f(); console.log('opened'); } catch (e) { console.log(e.code ?? e.message); }
+      }`;
+    const r = spawnSync(process.execPath, ['-e', script, fifo], { encoding: 'utf8', timeout: 5000 });
+    assert.equal(r.error, undefined, 'the open must not block');
+    assert.equal(r.stdout, 'ENXIO\nENXIO\n');
+    assert.ok(lstatSync(fifo).isFIFO());
+  });
 });
 
 describe('StateStore.exchangeDir', () => {
@@ -125,6 +139,23 @@ describe('StateStore.exchangeDir', () => {
     assert.throws(() => store.exchangeDir(7, worktree), new Error(`${join(worktree, '.werk-job')} is not a directory`));
     assert.throws(() => store.promptFile(7, 'build', undefined, worktree), /is not a directory/);
     assert.deepEqual(readdirSync(hostDir), []);
+  });
+
+  it('refuses a .werk-job swapped for a link after a successful call, and clearResults touches nothing', () => {
+    const worktree = join(dir, 'wt');
+    mkdirSync(worktree);
+    const store = new StateStore(dir);
+    store.exchangeDir(7, worktree);
+    const hostDir = join(outside, 'host');
+    mkdirSync(hostDir);
+    writeFileSync(join(hostDir, 'build.result.json'), '{}');
+    rmSync(join(worktree, '.werk-job'), { recursive: true });
+    symlinkSync(hostDir, join(worktree, '.werk-job'));
+    assert.throws(() => store.exchangeDir(7, worktree), /is not a directory/);
+    assert.throws(() => store.promptFile(7, 'build', undefined, worktree), /is not a directory/);
+    assert.throws(() => store.resultFile(7, 'build', undefined, worktree), /is not a directory/);
+    assert.throws(() => store.clearResults(7, 'build', worktree), /is not a directory/);
+    assert.deepEqual(readdirSync(hostDir), ['build.result.json']);
   });
 
   it('creates and reuses a real .werk-job', () => {
