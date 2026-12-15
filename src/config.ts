@@ -56,9 +56,6 @@ const Profile = z
     if (p.resume !== undefined && p.command === undefined) {
       ctx.addIssue({ code: 'custom', path: ['resume'], message: '"resume" needs "command"' });
     }
-    if (p.sandbox !== undefined && p.command === undefined) {
-      ctx.addIssue({ code: 'custom', path: ['sandbox'], message: '"sandbox" needs "command": a model profile runs as the driver\'s subagent and cannot be sandboxed' });
-    }
   });
 export type Profile = z.infer<typeof Profile>;
 

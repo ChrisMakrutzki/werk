@@ -772,6 +772,62 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(verb('delete').length, 0, 'the job container outlives the run');
   });
 
+  describe('a model profile', () => {
+    const MODEL_RUN = '[run]\nmodel_command = "stub-agent {result_file} {prompt_file} {model}"';
+    const modelSandboxed = (run = MODEL_RUN) =>
+      sandboxed()
+        .replaceAll('agent = "stub"', 'agent = "modeled"')
+        .replace('[agents.modeled]\nmodel = "m-x"', '[agents.modeled]\nmodel = "m-x"\nsandbox = "box"')
+        .replace('\n[run]\n', '\n') + `\n${run}\n`;
+    const stubLines = () => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter(Boolean).length : 0);
+
+    it('with model_command runs in the container, never on the host', () => {
+      setup(modelSandboxed());
+      addIssue(7);
+      const r = werk('run');
+      assert.equal(r.code, 0, r.err);
+      assert.equal(stage(7), 'ready-to-merge');
+      const shots = runRm();
+      assert.deepEqual(shots.map((c) => c[c.indexOf('--name') + 1]), [name(7, '-intake'), name(7, '-spec')]);
+      for (const c of shots) {
+        assert.deepEqual(c.slice(-3, -1), ['sh', '-c']);
+        assert.match(c.at(-1)!, /^stub-agent .* m-x$/);
+      }
+      const wt = worktree(7);
+      const agents = execs().filter((c) => c.at(-1)!.startsWith('stub-agent '));
+      assert.equal(agents.length, 2, 'build and review');
+      for (const c of agents) assert.deepEqual([c[0], c[3], c[4], c[5], c[6], c[7]], ['exec', '-w', wt, name(7), 'sh', '-c']);
+      assert.equal(stubLines(), shots.length + agents.length, 'every stub call is a container call');
+      assert.match(r.err, /#7 build: started \(model m-x\)/);
+    });
+
+    it('without model_command is a usage error: nothing started, no container call', () => {
+      setup(modelSandboxed(''));
+      addIssue(7);
+      const r = werk('run');
+      assert.equal(r.code, 2, r.err);
+      assert.match(r.err, /profile "modeled" uses a model \("m-x"\); set \[run\] model_command/);
+      assert.equal(journal().filter((e) => e.kind === 'started').length, 0);
+      assert.equal(stubLines(), 0);
+      assert.deepEqual(calls(), []);
+    });
+
+    it('under the pal runner refuses a sandboxed build profile before anything starts', () => {
+      setup(
+        palConfig().replace('[agents.builder]\nmodel = "m-build"', '[agents.builder]\nmodel = "m-build"\nsandbox = "box"') + '\n[sandboxes.box]\n',
+      );
+      addIssue(7);
+      let r = werk('run');
+      for (let i = 0; i < 6 && r.code === 0 && stage(7) !== 'build'; i++) r = werk('run', '--once');
+      if (r.code === 0) r = werk('run');
+      assert.equal(r.code, 2, r.err);
+      assert.match(r.err, /profile "builder" has sandbox "box"; a build in a pal space cannot run sandboxed yet/);
+      assert.equal(palCmd('start').length, 0);
+      assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 0);
+      assert.equal(stubCalls('build'), 0);
+    });
+  });
+
   it('reuses the container when a review sends the job back to build', () => {
     addIssue(7);
     mark('changes-once');
