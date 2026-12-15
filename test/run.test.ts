@@ -29,7 +29,9 @@ case "$name" in
       echo '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}' > "$result"
     fi ;;
   spec)
-    if [ -e "$FIXTURE/link-claude" ]; then rm -rf "$(dirname "$result")/claude"; ln -s "$(cat "$FIXTURE/link-claude")" "$(dirname "$result")/claude"; fi
+    for d in claude verify; do
+      if [ -e "$FIXTURE/link-$d" ]; then rm -rf "$(dirname "$result")/$d"; ln -s "$(cat "$FIXTURE/link-$d")" "$(dirname "$result")/$d"; fi
+    done
     echo '{"spec_markdown":"# Spec"}' > "$result" ;;
   build)
     # A marker file holding an issue number applies only to that issue's build.
@@ -1314,14 +1316,14 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(!existsSync(cache(7, 'container.env')) && !existsSync(dirname(cache(7, 'container.env'))), 'the env file and its empty folder are gone');
   });
 
-  it('refuses a build whose claude dir is a symlink, mounting nothing', () => {
+  for (const dir of ['claude', 'verify']) it(`refuses a build whose ${dir} dir is a symlink, mounting nothing`, () => {
     const outside = mkdtempSync(join(tmpdir(), 'werk-outside-'));
     try {
       addIssue(7);
-      writeFileSync(join(fixture, 'link-claude'), outside);
+      writeFileSync(join(fixture, `link-${dir}`), outside);
       const r = werk('run');
       assert.equal(r.code, 1, r.err);
-      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, 'claude')} is not a directory owned by you`), r.err);
+      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, dir)} is not a directory owned by you`), r.err);
       assert.equal(runD().length, 0);
       assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);

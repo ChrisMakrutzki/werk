@@ -575,7 +575,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   };
 
   await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
-  mkdirSync(verifyDir(o.root, o.issue), { recursive: true });
+  mkdirSync(dirname(verifyDir(o.root, o.issue)), { recursive: true });
   const state = await containerState(bin, name, env);
   let net: JobNetwork;
   try {
@@ -608,6 +608,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     try {
       if (commonDir !== undefined) for (const d of ['hooks', 'info']) ensureOwnDir(join(commonDir, d));
       ensureOwnDir(claudeConfigDir(o.root, o.issue));
+      ensureOwnDir(verifyDir(o.root, o.issue));
       const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue), verifyDir: verifyDir(o.root, o.issue) });
       await run(bin, argv, { env });
     } catch (e) {
