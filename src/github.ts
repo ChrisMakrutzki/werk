@@ -82,7 +82,7 @@ export function writeBoardCache(root: string, ids: BoardIds): void {
 }
 
 const ISSUE_QUERY = `query($owner:String!,$name:String!,$n:Int!,$field:String!){repository(owner:$owner,name:$name){issue(number:$n){
-  title body url state author{login} labels(first:50){nodes{name}}
+  title body url state stateReason author{login} labels(first:50){nodes{name}}
   comments(last:100){nodes{author{login} body}}
   projectItems(first:20){nodes{id project{id} fieldValueByName(name:$field){... on ProjectV2ItemFieldSingleSelectValue{name}}}}
 }}}`;
@@ -97,6 +97,7 @@ interface IssueNode {
   body: string;
   url: string;
   state: string;
+  stateReason: string | null;
   author: { login: string } | null;
   labels: { nodes: { name: string }[] };
   comments: { nodes: { author: { login: string } | null; body: string }[] };
@@ -190,6 +191,7 @@ export class GitHubSource implements Source {
     if (!i) throw new Error(`issue #${n} not found in ${owner}/${name}`);
     const item = i.projectItems.nodes.find((x) => x.project.id === projectId);
     if (item) this.itemIds.set(n, item.id);
+    const closedAs = i.state === 'OPEN' ? undefined : ({ COMPLETED: 'completed', NOT_PLANNED: 'not_planned', DUPLICATE: 'duplicate' } as const)[i.stateReason as 'COMPLETED'];
     return {
       number: n,
       title: i.title,
