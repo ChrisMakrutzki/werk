@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
+import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js';
 import { gitEnv } from './git.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
@@ -20,6 +21,8 @@ Usage: werk [-C <dir>] [--json] <command> [args]
 
 Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
+  sandbox build [<name>]                   build werk's base image and each [sandboxes.<name>] image (or just <name>) with Apple container;
+                                           the build context is the Containerfile's folder; the BuildKit VM is stopped after
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
   report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
@@ -195,6 +198,18 @@ async function main(argv: string[]): Promise<number> {
       if (json) console.log(JSON.stringify(checks, null, 2));
       else for (const c of checks) console.log(`${c.warn ? '!' : c.ok ? '✓' : '✗'} ${c.name}: ${c.detail}`);
       return checks.every((c) => c.ok) ? 0 : 1;
+    }
+    if (cmd === 'sandbox') {
+      if (positionals[1] !== 'build' || positionals.length > 3) throw new UsageError('usage: werk sandbox build [<name>]');
+      const plan = planSandboxBuild(loadConfig(root), root, SHIPPED_SANDBOX, process.getuid!(), process.getgid!(), positionals[2]);
+      if ('error' in plan) {
+        if (plan.kind === 'usage') throw new UsageError(plan.error);
+        throw new Error(plan.error);
+      }
+      const { built } = await runSandboxBuild(plan);
+      if (json) console.log(JSON.stringify({ base: 'werk-base', built }, null, 2));
+      else for (const b of built) console.log(`built ${b.image} (sandbox ${b.sandbox})`);
+      return 0;
     }
     if (cmd === 'dashboard') {
       // Only the views load the terminal UI library.

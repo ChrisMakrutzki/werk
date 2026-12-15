@@ -1,0 +1,26 @@
+# werk's base image for sandboxed agents: node 22, git, ripgrep, Claude Code, and a non-root user "agent"
+# that takes the host's UID and GID (build args) so files written into a mount belong to the host user.
+# Built by `werk sandbox build` with the sandbox folder as context.
+FROM node:22
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ripgrep ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Global, as root, so `claude` is on PATH for every user.
+RUN npm install -g @anthropic-ai/claude-code
+
+ARG UID
+ARG GID
+
+# The host's GID may already exist (macOS: 20 is "dialout" in Debian): reuse it, create a group only when none has it.
+# A user that already has the UID (node, on a Linux host with UID 1000) goes first so useradd does not fail.
+RUN if ! getent group "$GID" >/dev/null; then groupadd -g "$GID" agent; fi \
+ && if getent passwd "$UID" >/dev/null; then userdel -r "$(getent passwd "$UID" | cut -d: -f1)"; fi \
+ && useradd -m -u "$UID" -g "$GID" -s /bin/bash agent
+
+COPY managed-settings.json /etc/claude-code/managed-settings.json
+RUN chown root:root /etc/claude-code/managed-settings.json && chmod 644 /etc/claude-code/managed-settings.json
+
+USER agent
+WORKDIR /home/agent

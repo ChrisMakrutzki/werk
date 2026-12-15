@@ -699,6 +699,8 @@ describe('sandboxes', () => {
       writeFileSync(join(dir, 'b'), '2');
       git('add', '.');
       git('commit', '-q', '-m', 'x');
+      mkdirSync(join(dir, '.werk'));
+      writeFileSync(join(dir, '.werk', 'Containerfile'), 'FROM werk-base\n');
       // `container` fails for a subcommand named in the FAIL file
       tool(dir, 'container', `case "$(cat "${dir}/FAIL" 2>/dev/null)" in "$1 $2"*) echo "$*" >> "${dir}/CALLS"; exit 1;; esac; echo "$*" >> "${dir}/CALLS"; exit 0`);
       const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', ...over });
@@ -729,6 +731,22 @@ describe('sandboxes', () => {
         assert.ok(!checks.some((c) => c.detail.includes('sekrit-token')));
       });
     });
+    it('fails a sandbox whose Containerfile is missing, naming the path and /werk-setup', async () => {
+      await withDir(async ({ dir, env }) => {
+        rmSync(join(dir, '.werk', 'Containerfile'));
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env()), 'sandbox agent');
+        assert.equal(c.ok, false);
+        assert.ok(c.detail.includes(join(dir, '.werk', 'Containerfile')), c.detail);
+        assert.match(c.detail, /\/werk-setup writes a starter/);
+      });
+    });
+    it('checks the Containerfile the sandbox names', async () => {
+      await withDir(async ({ dir, env }) => {
+        const c = find(await sandboxChecks(config(withSandbox({ containerfile: 'ci/Containerfile' })), dir, env()), 'sandbox agent');
+        assert.equal(c.ok, false);
+        assert.match(c.detail, /ci\/Containerfile is missing/);
+      });
+    });
     it('fails without the container CLI, and does not run it for the sandbox', async () => {
       await withDir(async ({ dir }) => {
         const checks = await sandboxChecks(config(withSandbox()), dir, { PATH: '/nonexistent', CLAUDE_CODE_OAUTH_TOKEN: 'x' });
@@ -752,7 +770,7 @@ describe('sandboxes', () => {
         writeFileSync(join(dir, 'FAIL'), 'image inspect');
         const c = find(await sandboxChecks(config(withSandbox()), dir, env()), 'sandbox agent');
         assert.equal(c.ok, false);
-        assert.match(c.detail, /image "werk-[^"]+" not found; build it from \.werk\/Containerfile/);
+        assert.match(c.detail, /image "werk-[^"]+" not found; build it with: werk sandbox build agent/);
       });
     });
     it('fails on a missing mount path', async () => {
