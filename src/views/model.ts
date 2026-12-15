@@ -1,10 +1,11 @@
 // What the views show, computed from werk's state, journal and config. Pure and read-only: no tui here,
 // nothing written, so tests build it from fixtures and the CLI stays independent of the terminal UI.
 
-import { existsSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Config } from '../config.js';
 import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
+import { readFileNoFollow } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
 import { stats, type Stats } from '../stats.js';
@@ -228,8 +229,15 @@ export function logLines(entries: JournalEntry[], n = 500): string[] {
 }
 
 function readTail(file: string, lines: number): string[] | null {
-  if (!existsSync(file)) return null;
-  const all = readFileSync(file, 'utf8').replace(/\n$/, '').split('\n');
+  if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+  // A link, FIFO or other non-regular file (a container can write these) shows its error, never the target's content.
+  let text: string;
+  try {
+    text = readFileNoFollow(file);
+  } catch (e) {
+    return [(e as Error).message];
+  }
+  const all = text.replace(/\n$/, '').split('\n');
   return lines > 0 ? all.slice(-lines) : all;
 }
 

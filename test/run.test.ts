@@ -29,8 +29,10 @@ case "$name" in
     fi ;;
   spec) echo '{"spec_markdown":"# Spec"}' > "$result" ;;
   build)
-    if [ -e "$FIXTURE/swap-prompt" ]; then rm -f "$prompt"; ln -s "$FIXTURE/victim" "$prompt"; fi
-    if [ -e "$FIXTURE/always-invalid" ] || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
+    # A marker file holding an issue number applies only to that issue's build.
+    scoped() { [ ! -s "$FIXTURE/$1" ] || echo "$result" | grep -q "#$(cat "$FIXTURE/$1")/"; }
+    if [ -e "$FIXTURE/swap-prompt" ] && scoped swap-prompt; then rm -f "$prompt"; ln -s "$FIXTURE/victim" "$prompt"; fi
+    if { [ -e "$FIXTURE/always-invalid" ] && scoped always-invalid; } || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
       echo '{"verdict":"done"}' > "$result"
     else
       echo '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}' > "$result"
@@ -369,15 +371,25 @@ describe('werk run', () => {
     assert.equal(stubCalls('build'), 2);
   });
 
-  it('does not append the rejection to a prompt file the agent swapped for a symlink', () => {
+  it('gives up an action whose prompt file the agent swapped for a symlink, and the run ends normally', () => {
     addIssue(7);
+    addIssue(8);
     writeFileSync(join(fixture, 'victim'), 'precious\n');
-    mark('always-invalid');
-    mark('swap-prompt');
+    writeFileSync(join(fixture, 'always-invalid'), '7');
+    writeFileSync(join(fixture, 'swap-prompt'), '7');
     const r = werk('run');
-    assert.notEqual(r.code, 0);
+    assert.equal(r.code, 1, r.err);
+    assert.doesNotMatch(r.err, /at .*\.js:\d+|Uncaught|TypeError/);
     assert.equal(readFileSync(join(fixture, 'victim'), 'utf8'), 'precious\n');
-    assert.match(r.err, /build\.prompt\.md is not a regular file/);
+    assert.match(r.err, /#7 build: .*build\.prompt\.md is not a regular file/);
+    assert.doesNotMatch(r.err, /#7 build: result rejected, starting again/);
+    // Not relaunched: the stub ran once for #7, and #8 ran and was reported.
+    assert.equal(stubCalls('build'), 2);
+    assert.match(r.err, /#8 build: reported, now /);
+    assert.equal(stage(7), 'build');
+    assert.notEqual(stage(8), 'build');
+    // The summary still printed.
+    assert.match(r.out, /^#7 build/m);
   });
 
   it('leaves an action rejected twice for a person', () => {

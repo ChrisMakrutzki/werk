@@ -57,7 +57,9 @@ export function which(name: string, path = process.env.PATH ?? ''): string | nul
 export function openAppendNoFollow(path: string): number {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    // O_NONBLOCK so that opening a FIFO with no reader fails at once (ENXIO) instead of blocking the host forever; a FIFO
+    // with a reader opens and is refused below. It has no effect on a regular file, also as a child's stdio fd.
+    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === 'ELOOP') throw new Error(`${path} is not a regular file`);
     throw e;
@@ -83,7 +85,8 @@ export function appendNoFollow(path: string, text: string): void {
 
 /**
  * Opens a file for a whole-file overwrite without following a symlink: the entry at the path is removed (a link itself, never
- * its target), then the file is created exclusively. A directory at the path is an error.
+ * its target), then the file is created exclusively. A directory at the path is an error. `'wx'` is `O_CREAT|O_EXCL`: it
+ * never opens an existing entry, so neither a planted FIFO (EEXIST, no hang) nor a link is followed or opened.
  */
 export function openOverwriteNoFollow(path: string): number {
   rmSync(path, { force: true });
