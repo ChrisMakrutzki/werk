@@ -29,7 +29,6 @@ Gather each answer from the project first and ask the user to confirm or correct
 7. **Spec approval.** Whether a person approves each spec before building (`spec.approval = "human"`), or building starts right away.
 8. **Driver.** werk has two drivers (README, "Drivers"): `/werk` in an agent session, where someone is at hand, and `werk run`, werk's own loop for unattended runs (cron, a server, CI). Say that in a sentence each, then ask whether the project will (also) run unattended with `werk run`. If not, `[run]` stays as the example has it, with `model_command` and `model_resume` commented out. If so:
    - When any stage or reviewer uses a `model` profile, propose `[run] model_command` from `config.example.toml` (and `model_resume` only if the user wants resumed sessions), matching the agent CLI the user has. Say that running shell commands unattended needs `bypassPermissions` or similar, so it belongs in a sandbox or CI. When every profile is a `command` profile, `model_command` is not needed; say so.
-   - When the runner will resolve to pal (`runner = "pal"`, or `auto` with pal present) and `build` uses a `model` profile, `pal_agent` applies. Its default is fine unless the user wants another agent command; keep the example's comment on the permission mode.
    - Ask whether `[run]` is for the whole team (`.werk/config.toml`) or the machine that runs it (`.werk/config.local.toml`), as for Agents.
    - Mention how they will schedule it (cron or a service, README "Drivers"). Do not install a crontab or unit yourself.
 

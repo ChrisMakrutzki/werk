@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
+import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
 let dir: string;
 let work: string;
@@ -541,33 +541,6 @@ describe('repo hooks and repo config', () => {
       assert.ok(described.includes('--no-hooks'));
     } finally {
       process.env.PATH = savedPath;
-    }
-  });
-
-  it("passes the host's git identity to pal space new, and leaves out what is unset", async () => {
-    const root = scenario('pal', () => {});
-    const bin = join(dir, 'pal-bin');
-    const log = join(dir, 'pal-env.log');
-    mkdirSync(bin);
-    writeFileSync(join(bin, 'pal'), `#!/bin/sh\nnode -e 'const k=["GIT_AUTHOR_NAME","GIT_AUTHOR_EMAIL","GIT_COMMITTER_NAME","GIT_COMMITTER_EMAIL"]; const o={}; for (const n of k) if (process.env[n]!==undefined) o[n]=process.env[n]; console.log(JSON.stringify(o))' >> '${log}'\necho '{"ok":true,"result":{"path":"${join(dir, 'pal-created')}","space_id":"s1"}}'\n`);
-    chmodSync(join(bin, 'pal'), 0o755);
-    const logged = () => readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, string>);
-    const savedPath = process.env.PATH;
-    const savedGlobal = process.env.GIT_CONFIG_GLOBAL;
-    process.env.PATH = `${bin}:${savedPath}`;
-    process.env.GIT_CONFIG_GLOBAL = '/dev/null';
-    try {
-      const worktrees = new PalWorktrees(root, async () => 'main');
-      git(root, 'config', 'user.name', 'Ada Lovelace');
-      assert.deepEqual(await worktrees.create('job-branch'), { path: join(dir, 'pal-created'), space: 's1' });
-      assert.deepEqual(logged()[0], { GIT_AUTHOR_NAME: 'Ada Lovelace', GIT_COMMITTER_NAME: 'Ada Lovelace' }, 'no email is set, so none is passed');
-      git(root, 'config', 'user.email', 'ada@example.com');
-      await worktrees.create('job-branch-2');
-      assert.deepEqual(logged()[1], { GIT_AUTHOR_NAME: 'Ada Lovelace', GIT_COMMITTER_NAME: 'Ada Lovelace', GIT_AUTHOR_EMAIL: 'ada@example.com', GIT_COMMITTER_EMAIL: 'ada@example.com' });
-    } finally {
-      process.env.PATH = savedPath;
-      if (savedGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-      else process.env.GIT_CONFIG_GLOBAL = savedGlobal;
     }
   });
 

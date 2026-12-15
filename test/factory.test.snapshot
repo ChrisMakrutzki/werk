@@ -1,6 +1,6 @@
 exports[`factory layout > draws the advisory config at 120 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────────────────────────────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────────────────────────────────────────────╮",
   "│                                                                                                                      │",
   "│ ╭─ board ───────────╮   ╭─ intake ──────────╮   ╭─ spec ────────────╮   ╭─ spec review ─────╮                        │",
   "│ │ fixture fixture   │──▶│ fast · haiku      │──▶│ strong · opus     │──▶│ a person approves │                        │",
@@ -34,7 +34,7 @@ exports[`factory layout > draws the advisory config at 120 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────────────────────╯                          │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                                                               │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
@@ -43,7 +43,7 @@ exports[`factory layout > draws the advisory config at 120 columns 1`] = `
 
 exports[`factory layout > draws the advisory config at 80 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────╮",
   "│                                                                              │",
   "│ ╭─ board ────────╮   ╭─ intake ───────╮   ╭─ spec ─────────╮                 │",
   "│ │ fixture fixtu… │──▶│ haiku          │──▶│ opus           │                 │",
@@ -90,7 +90,7 @@ exports[`factory layout > draws the advisory config at 80 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────╯  │",
   "╰──────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                       │",
   "╰──────────────────────────────────────────────────────────────────────────────╯"
@@ -99,7 +99,7 @@ exports[`factory layout > draws the advisory config at 80 columns 1`] = `
 
 exports[`factory layout > draws the custom config at 120 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────────────────────────────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────────────────────────────────────────────╮",
   "│                                                                                                                      │",
   "│ ╭─ board ───────────╮   ╭─ intake ──────────╮   ╭─ spec ────────────╮   ╭─ spec review ─────╮                        │",
   "│ │ fixture fixture   │──▶│ fast · haiku      │──▶│ strong · opus     │──▶│ a person approves │                        │",
@@ -132,7 +132,7 @@ exports[`factory layout > draws the custom config at 120 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────────────────────╯                          │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                                                               │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
@@ -141,7 +141,7 @@ exports[`factory layout > draws the custom config at 120 columns 1`] = `
 
 exports[`factory layout > draws the custom config at 80 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────╮",
   "│                                                                              │",
   "│ ╭─ board ────────╮   ╭─ intake ───────╮   ╭─ spec ─────────╮                 │",
   "│ │ fixture fixtu… │──▶│ haiku          │──▶│ opus           │                 │",
@@ -187,98 +187,7 @@ exports[`factory layout > draws the custom config at 80 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────╯  │",
   "╰──────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
-  "╭─ log ────────────────────────────────────────────────────────────────────────╮",
-  "│ no journal entries yet                                                       │",
-  "╰──────────────────────────────────────────────────────────────────────────────╯"
-]
-`;
-
-exports[`factory layout > draws the pal config at 120 columns 1`] = `
-[
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────────────────────────────────────────────╮",
-  "│                                                                                                                      │",
-  "│ ╭─ board ───────────╮   ╭─ intake ──────────╮   ╭─ spec ────────────╮                                                │",
-  "│ │ ChrisMakrutzki/#4 │──▶│ strong · opus     │──▶│ strong · opus     │                                                │",
-  "│ │ \\"Ready\\" → claimed │   ╰───────────────────╯   ╰───────────────────╯                                                │",
-  "│ ╰───────────────────╯                                     │                                                          │",
-  "│                                                           │                                                          │",
-  "│   ┌───────────────────────────────────────────────────────┘                                                          │",
-  "│   ▼                                                                                                                  │",
-  "│ ╭─ build ───────────╮   ╭─ gate ────────────╮     ╭─ review code ─────╮     ╭─ merge ───────────╮   ╭─ done ─────╮   │",
-  "│ │ strong · opus     │──▶│ test -z \\"$(gofmt… │───┬▶│ fast · haiku      │─┬──▶│ werk merges       │──▶│ done 0     │   │",
-  "│ ╰───────────────────╯   │ no runs yet       │   │ │ high risk: balan… │ │   │ once checks pass  │   │ rejected 0 │   │",
-  "│                         ╰───────────────────╯   │ │ always            │ │   ╰───────────────────╯   ╰────────────╯   │",
-  "│                                                 │ ╰───────────────────╯ │                                            │",
-  "│                                                 │ ╭─ review ux ───────╮ │                                            │",
-  "│                                                 ├▶│ balanced · sonnet │─┤                                            │",
-  "│                                                 │ │ flags ui          │ │                                            │",
-  "│                                                 │ ╰───────────────────╯ │                                            │",
-  "│                                                 │ ╭─ review ui-desi… ─╮ │                                            │",
-  "│                                                 ├▶│ fast · haiku      │─┤                                            │",
-  "│                                                 │ │ flags ui          │ │                                            │",
-  "│                                                 │ ╰───────────────────╯ │                                            │",
-  "│                                                 │ ╭─ review security ─╮ │                                            │",
-  "│                                                 └▶│ strong · opus     │─┘                                            │",
-  "│                                                   │ flags security    │                                              │",
-  "│                                                   ╰───────────────────╯                                              │",
-  "│                                                                                                                      │",
-  "│ side lane, a person acts:                                                                                            │",
-  "│ ╭─ waiting on you ────────────────────────────────────────────────────────────────────────╮                          │",
-  "│ │ a question to answer, or a fix then werk resume                                         │                          │",
-  "│ ╰─────────────────────────────────────────────────────────────────────────────────────────╯                          │",
-  "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
-  " ■ strong opus   ■ fast haiku   ■ balanced sonnet",
-  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
-  "╭─ log ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
-  "│ no journal entries yet                                                                                               │",
-  "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
-]
-`;
-
-exports[`factory layout > draws the pal config at 80 columns 1`] = `
-[
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────╮",
-  "│                                                                              │",
-  "│ ╭─ board ────────╮   ╭─ intake ───────╮   ╭─ spec ─────────╮                 │",
-  "│ │ ChrisMakrutzk… │──▶│ opus           │──▶│ opus           │                 │",
-  "│ │ \\"Ready\\" → cla… │   ╰────────────────╯   ╰────────────────╯                 │",
-  "│ ╰────────────────╯                                 │                         │",
-  "│                                                    │                         │",
-  "│   ┌────────────────────────────────────────────────┘                         │",
-  "│   ▼                                                                          │",
-  "│ ╭─ build ────────╮   ╭─ gate ─────────╮     ╭─ code ─────────╮               │",
-  "│ │ opus           │──▶│ test -z \\"$(go… │───┬▶│ haiku          │─┐             │",
-  "│ ╰────────────────╯   │ no runs yet    │   │ │ high: sonnet   │ │             │",
-  "│                      ╰────────────────╯   │ │ always         │ │             │",
-  "│                                           │ ╰────────────────╯ │             │",
-  "│                                           │ ╭─ ux ───────────╮ │             │",
-  "│                                           ├▶│ sonnet         │─┤             │",
-  "│                                           │ │ flags ui       │ │             │",
-  "│                                           │ ╰────────────────╯ │             │",
-  "│                                           │ ╭─ ui-design ────╮ │             │",
-  "│                                           ├▶│ haiku          │─┤             │",
-  "│                                           │ │ flags ui       │ │             │",
-  "│                                           │ ╰────────────────╯ │             │",
-  "│                                           │ ╭─ security ─────╮ │             │",
-  "│                                           └▶│ opus           │─┤             │",
-  "│                                             │ flags security │ │             │",
-  "│                                             ╰────────────────╯ │             │",
-  "│                                                                │             │",
-  "│   ┌────────────────────────────────────────────────────────────┘             │",
-  "│   ▼                                                                          │",
-  "│ ╭─ merge ────────╮   ╭─ done ─────╮                                          │",
-  "│ │ werk merges    │──▶│ done 0     │                                          │",
-  "│ │ once checks p… │   │ rejected 0 │                                          │",
-  "│ ╰────────────────╯   ╰────────────╯                                          │",
-  "│                                                                              │",
-  "│ side lane, a person acts:                                                    │",
-  "│ ╭─ waiting on you ────────────────────────────────────────────────────────╮  │",
-  "│ │ a question to answer, or a fix then werk resume                         │  │",
-  "│ ╰─────────────────────────────────────────────────────────────────────────╯  │",
-  "╰──────────────────────────────────────────────────────────────────────────────╯",
-  " ■ strong opus   ■ fast haiku   ■ balanced sonnet",
-  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/2]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                       │",
   "╰──────────────────────────────────────────────────────────────────────────────╯"
@@ -287,7 +196,7 @@ exports[`factory layout > draws the pal config at 80 columns 1`] = `
 
 exports[`factory layout > draws the sandbox config at 120 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────────────────────────────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 3 ─────────────────────────────────────────────────────╮",
   "│                                                                                                                      │",
   "│ ╭─ board ───────────╮   ╭─ intake ──────────╮   ╭─ spec ────────────╮                                                │",
   "│ │ ChrisMakrutzki/#5 │──▶│ strong · sonnet   │──▶│ strong · sonnet   │                                                │",
@@ -312,7 +221,7 @@ exports[`factory layout > draws the sandbox config at 120 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────────────────────╯                          │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
   " ■ strong sonnet   ■ fast haiku   ■ balanced sonnet   ■ stub stub-review.sh",
-  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                                                               │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯"
@@ -321,7 +230,7 @@ exports[`factory layout > draws the sandbox config at 120 columns 1`] = `
 
 exports[`factory layout > draws the sandbox config at 80 columns 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 3 ────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 3 ─────────────╮",
   "│                                                                              │",
   "│ ╭─ board ────────╮   ╭─ intake ───────╮   ╭─ spec ─────────╮                 │",
   "│ │ ChrisMakrutzk… │──▶│ sonnet         │──▶│ sonnet         │                 │",
@@ -353,7 +262,7 @@ exports[`factory layout > draws the sandbox config at 80 columns 1`] = `
   "│ ╰─────────────────────────────────────────────────────────────────────────╯  │",
   "╰──────────────────────────────────────────────────────────────────────────────╯",
   " ■ strong sonnet   ■ fast haiku   ■ balanced sonnet   ■ stub stub-review.sh",
-  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]  needs you [0]",
+  " builders [0/3]  reviewers [0]  gate [0]  waiting on checks [0]",
   "╭─ log ────────────────────────────────────────────────────────────────────────╮",
   "│ no journal entries yet                                                       │",
   "╰──────────────────────────────────────────────────────────────────────────────╯"
@@ -362,7 +271,7 @@ exports[`factory layout > draws the sandbox config at 80 columns 1`] = `
 
 exports[`factory layout > narrows at 80 columns: models without profiles, shorter markers 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────╮",
   "│                                                                              │",
   "│ ╭─ board ────────╮   ╭─ intake ───────╮   ╭─ spec ─────────╮                 │",
   "│ │ fixture fixtu… │──▶│ haiku          │──▶│ opus           │                 │",
@@ -380,7 +289,7 @@ exports[`factory layout > narrows at 80 columns: models without profiles, shorte
   "│   ▼                                                                          │",
   "│ ╭─ build ────────╮   ╭─ gate ─────────╮     ╭─ code ─────────╮               │",
   "│ │ codex          │──▶│ npm test       │───┬▶│ haiku          │─┐             │",
-  "│ │ #13 needs you  │   │ no runs yet    │   │ │ high: opus     │ │             │",
+  "│ │ #13 12m        │   │ no runs yet    │   │ │ high: opus     │ │             │",
   "│ ╰────────────────╯   │ #14 ◌ queued   │   │ │ always         │ │             │",
   "│                      ╰────────────────╯   │ │ #15 ✓ reported │ │             │",
   "│                                           │ ╰────────────────╯ │             │",
@@ -414,7 +323,7 @@ exports[`factory layout > narrows at 80 columns: models without profiles, shorte
   "│ ╰─────────────────────────────────────────────────────────────────────────╯  │",
   "╰──────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [1/2]  reviewers [1]  gate [0]  waiting on checks [1]   needs you [1]",
+  " builders [1/2]  reviewers [1]  gate [0]  waiting on checks [1]",
   "╭─ log ────────────────────────────────────────────────────────────────────────╮",
   "│ 11:10:00  #20  ready → rejected [claim]                                      │",
   "│ 11:48:00  #13  started build: profile strong, model opus, session block:abc  │",
@@ -427,7 +336,7 @@ exports[`factory layout > narrows at 80 columns: models without profiles, shorte
 
 exports[`factory layout > overlays the live state: jobs in their boxes, running agents, lit reviewers, counts, log 1`] = `
 [
-  "╭─ driver /werk · runner auto → pal in rex · concurrency 2 ────────────────────────────────────────────────────────────╮",
+  "╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 2 ─────────────────────────────────────────────────────╮",
   "│                                                                                                                      │",
   "│ ╭─ board ───────────╮   ╭─ intake ──────────╮   ╭─ spec ────────────╮   ╭─ spec review ─────╮                        │",
   "│ │ fixture fixture   │──▶│ fast · haiku      │──▶│ strong · opus     │──▶│ a person approves │                        │",
@@ -438,7 +347,7 @@ exports[`factory layout > overlays the live state: jobs in their boxes, running 
   "│   ▼                                                                                                                  │",
   "│ ╭─ build ───────────╮   ╭─ gate ────────────╮     ╭─ review code ─────╮     ╭─ merge ───────────╮   ╭─ done ─────╮   │",
   "│ │ codex · codex     │──▶│ npm test          │───┬▶│ fast · haiku      │─┬──▶│ werk: low risk    │──▶│ done 1     │   │",
-  "│ │ #13 ◆ needs you   │   │ no runs yet       │   │ │ high risk: strong │ │   │ else a person     │   │ rejected 1 │   │",
+  "│ │ #13 ● 12m ███▎░░  │   │ no runs yet       │   │ │ high risk: strong │ │   │ else a person     │   │ rejected 1 │   │",
   "│ ╰───────────────────╯   │ #14 ◌ queued      │   │ │ always            │ │   │ #16 1h10m         │   ╰────────────╯   │",
   "│                         ╰───────────────────╯   │ │ #15 ✓ reported    │ │   ╰───────────────────╯                    │",
   "│                                                 │ ╰───────────────────╯ │                                            │",
@@ -464,7 +373,7 @@ exports[`factory layout > overlays the live state: jobs in their boxes, running 
   "│ ╰─────────────────────────────────────────────────────────────────────────────────────────╯                          │",
   "╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯",
   " ■ fast haiku   ■ strong opus   ■ codex codex",
-  " builders [1/2]  reviewers [1]  gate [0]  waiting on checks [1]   needs you [1]",
+  " builders [1/2]  reviewers [1]  gate [0]  waiting on checks [1]",
   "╭─ log ────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮",
   "│ 11:10:00  #20  ready → rejected [claim]                                                                              │",
   "│ 11:48:00  #13  started build: profile strong, model opus, session block:abc                                          │",

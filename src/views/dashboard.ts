@@ -1,5 +1,5 @@
 // werk dashboard: jobs, board, running agents and the journal, live. Read-only: its keys move focus, show
-// detail, open a PR in the browser or jump to a pal space; none changes a job.
+// detail or open a PR in the browser; none changes a job.
 
 import { spawn } from 'node:child_process';
 import {
@@ -29,7 +29,6 @@ import {
   text,
 } from 'tui';
 import type { Config } from '../config.js';
-import { gitEnv } from '../git.js';
 import { duration } from '../stats.js';
 import { drawTiles, TILE_ROWS } from './tiles.js';
 import { formatTokens } from '../usage.js';
@@ -39,6 +38,7 @@ import {
   type Actor,
   age,
   activity,
+  agentKey,
   boardCounts,
   type DetailSection,
   detailSections,
@@ -51,7 +51,6 @@ import {
   logLines,
   mergesPerDay,
   MOUSE,
-  palStatus,
   type RunningAgent,
   runningAgents,
   type Snapshot,
@@ -69,11 +68,10 @@ export interface DashModel {
   live: Live;
 }
 
-/** What the keys do outside the view: injected, so tests see them without a browser or pal. */
+/** What the keys do outside the view: injected, so tests see them without a browser. */
 export interface DashActions {
   quit(): void;
   openUrl(url: string): void;
-  goSpace(target: string): void;
 }
 
 export interface DashUi {
@@ -129,14 +127,13 @@ export { ACTOR_STYLE, type MultiUi, tabLabel };
 
 const ACTOR_WORD: Record<Actor, string> = { agent: 'agent', werk: 'werk', person: 'you', none: '' };
 
-type Action = 'pane' | 'detail' | 'pr' | 'space' | 'gatelog' | 'filter' | 'stats' | 'finished' | 'help' | 'quit';
+type Action = 'pane' | 'detail' | 'pr' | 'gatelog' | 'filter' | 'stats' | 'finished' | 'help' | 'quit';
 
 /** Every key the dashboard binds, once: the footer, the help and the key handling all read it. */
 const BINDINGS: { keys: string; action: Action; description: string; long: string; footer: 1 | 2 }[] = [
   { keys: 'tab', action: 'pane', description: 'pane', long: 'move between jobs, agents and log (Shift+Tab back)', footer: 1 },
   { keys: 'enter', action: 'detail', description: 'detail', long: 'detail of the job', footer: 1 },
   { keys: 'o', action: 'pr', description: 'PR', long: "open the job's PR in the browser", footer: 1 },
-  { keys: 'g', action: 'space', description: 'space', long: "jump to the job's pal space", footer: 2 },
   { keys: 'l', action: 'gatelog', description: 'log', long: "the job's full gate log", footer: 2 },
   { keys: '/', action: 'filter', description: 'filter', long: 'filter jobs and log; Enter keeps it, Esc clears it', footer: 1 },
   { keys: 's', action: 'stats', description: 'stats', long: 'time per stage, activity and merges', footer: 1 },
@@ -162,17 +159,9 @@ const HELP = [
   'The dashboard changes nothing; resume, drop and approvals stay CLI commands.',
 ];
 
-function agentKey(a: RunningAgent): string {
-  return `${a.issue}|${a.stage}|${a.reviewer ?? ''}`;
-}
-
 function agentName(a: RunningAgent, config: Config): string {
   if (!a.reviewer) return a.stage;
   return config.reviewers.find((r) => r.name === a.reviewer)?.mode === 'advisory' ? `review ${a.reviewer} (advisory)` : `review ${a.reviewer}`;
-}
-
-function statusWord(status: string): string {
-  return status === 'needs you' ? '◆ needs you' : status === 'working' ? '● working' : status;
 }
 
 function agentWho(a: RunningAgent): string {
@@ -305,7 +294,6 @@ const SPARK = 12;
 function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], agents: RunningAgent[]): void {
   let x = text(frame, rect.x, rect.y, ' werk ', { ...frame.theme.primary, inverse: true });
   x = text(frame, x + 1, rect.y, model.snap.project, { bold: true });
-  const needsYou = agents.filter((a) => a.status && palStatus(a.status) === 'needs you').length;
   const narrow = rect.columns < 100;
   const counts: [number, string][] = [
     [rows.filter((r) => r.actor !== 'none').length, 'jobs'],
@@ -318,8 +306,6 @@ function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], 
     x = text(frame, x + 1, rect.y, String(n), n ? { bold: true } : frame.theme.muted, rect);
     x = text(frame, x, rect.y, ` ${word} `, frame.theme.muted, rect);
   }
-  const needs = ` ${needsYou} needs you `;
-  x = text(frame, x + 1, rect.y, needs, needsYou ? { ...ACTOR_STYLE.person, inverse: true } : frame.theme.muted, rect);
   const legend: [Actor, string][] = [['agent', '● agent'], ['werk', '● werk'], ['person', '● you']];
   const width = legend.reduce((n, [, s]) => n + s.length + 2, 0);
   let lx = rect.x + rect.columns - width;
@@ -452,10 +438,9 @@ function drawJobs(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, rows: 
 
 function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agents: RunningAgent[]): void {
   const body = paneBody(rect);
-  const withStatus = agents.some((a) => a.status);
-  // Narrow: the model alone, without its profile, and pal's status as its mark only.
+  // Narrow: the model alone, without its profile, and no last tool.
   const wide = rect.columns >= 60;
-  const blocked = (a: RunningAgent) => a.status !== undefined && palStatus(a.status) === 'needs you';
+  const withTool = wide && agents.some((a) => a.lastTool);
   // How long each has run against the stage's usual time, when the journal knows one.
   const usual = agents.map((a) => usualTime(model.snap.entries, a.stage));
   const meters = wide && usual.some((u) => u !== null);
@@ -469,10 +454,11 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
       columns: [
         { label: '#', width: 4 },
         { label: 'Agent', width: Math.max(15, ...agents.map((a) => agentName(a, model.snap.config).length)) },
-        { label: wide ? 'Profile' : 'Model' },
+        // Whole when a last tool shares the row: that column takes what is left.
+        { label: wide ? 'Profile' : 'Model', ...(withTool ? { width: Math.max('Profile'.length, ...agents.map((x) => agentWho(x).length)) } : {}) },
         { label: 'Running', width: 7, align: 'right' },
-        // Only pal says how an agent is doing.
-        ...(withStatus ? [wide ? { label: 'Status', width: 11 } : { label: '', width: 1 }] : []),
+        // The last tool call of its live log, when an agent has one.
+        ...(withTool ? [{ label: 'Last tool' }] : []),
         ...(meters ? [{ label: USUAL, width: USUAL.length }] : []),
       ],
       rows: agents.map((a) => ({
@@ -481,8 +467,8 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
           `#${a.issue}`,
           agentName(a, model.snap.config),
           wide ? agentWho(a) : (a.model ?? a.command ?? ''),
-          ui.tick === undefined || blocked(a) ? age(a.started, model.snap.now) : `${spin(ui.tick)} ${age(a.started, model.snap.now)}`,
-          ...(withStatus ? [a.status ? (wide ? statusWord(palStatus(a.status)) : statusWord(palStatus(a.status)).slice(0, 1)) : ''] : []),
+          ui.tick === undefined ? age(a.started, model.snap.now) : `${spin(ui.tick)} ${age(a.started, model.snap.now)}`,
+          ...(withTool ? [a.lastTool ?? ''] : []),
           ...(meters ? [''] : []),
         ],
       })),
@@ -494,8 +480,7 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
     (root) => {
       Table.Content(root, body);
       focused = root.focusWithin;
-      const needs = new Set(agents.filter((a) => a.status && palStatus(a.status) === 'needs you').map(agentKey));
-      mark = tintRows(frame, body, root.state.offset, agents.map(agentKey), root.api.current(), root.focusWithin, (v) => (needs.has(v) ? ACTOR_STYLE.person : ACTOR_STYLE.agent));
+      mark = tintRows(frame, body, root.state.offset, agents.map(agentKey), root.api.current(), root.focusWithin, () => ACTOR_STYLE.agent);
       if (meters) drawRunMeters(frame, body, root.state.offset, agents, usual, model.snap.now);
     },
   );
@@ -783,7 +768,7 @@ function drawFilter(frame: Frame, rect: Rect, ui: DashUi): void {
   text(frame, rect.x + rect.columns - hint.length - 1, rect.y, hint, frame.theme.muted);
 }
 
-/** o, g and l, on the current job: also inside the detail dialog. */
+/** o and l, on the current job: also inside the detail dialog. */
 function commandKey(action: Action | null, model: DashModel, ui: DashUi, actions: DashActions): boolean {
   const issue = currentIssue(model, ui);
   const job = issue === null ? undefined : model.snap.jobs.find((j) => j.issue === issue);
@@ -792,12 +777,6 @@ function commandKey(action: Action | null, model: DashModel, ui: DashUi, actions
       if (job?.pr) actions.openUrl(job.pr.url);
       else ui.message = issue === null ? 'no job selected' : `#${issue} has no PR yet`;
       return true;
-    case 'space': {
-      const target = (issue !== null && model.live.pal.get(issue)?.id) || job?.space;
-      if (target) actions.goSpace(target);
-      else ui.message = issue === null ? 'no job selected' : `#${issue} has no pal space`;
-      return true;
-    }
     case 'gatelog':
       if (issue !== null) ui.gateLog = issue;
       return true;
@@ -879,28 +858,23 @@ export async function runDashboard(roots: string[]): Promise<number> {
     if (turning) for (const x of tabs) x.ui.tick = (x.ui.tick ?? 0) + 1;
     app?.redraw();
   }, SPIN_MS);
-  const stopAll = () => {
+  const stopView = () => {
     clearInterval(spinner);
     projects.forEach((p) => p.stop());
   };
   const tabs: ProjectTab[] = projects.map((project, i) => {
     const ui: DashUi = { ...newUi(), tick: 0 };
-    const root = roots[i]!;
     return {
       model: project,
       ui,
       actions: {
         quit: () => {
-          stopAll();
+          stopView();
           app!.stop();
         },
         openUrl: (url) => {
           opener(url);
           ui.message = `opened ${url}`;
-        },
-        goSpace: (target) => {
-          spawn('pal', ['-C', root, 'go', target], { detached: true, stdio: 'ignore', env: gitEnv() }).unref();
-          ui.message = `pal go ${target}`;
         },
       },
     };
@@ -910,9 +884,9 @@ export async function runDashboard(roots: string[]): Promise<number> {
     mouse: MOUSE,
     view: (frame) => drawProjects(frame, tabs, multi),
     keys: (key) => projectsKeys(key, tabs, multi),
-    onSignal: stopAll,
+    onSignal: stopView,
   });
   const code = await app.done();
-  stopAll();
+  stopView();
   return code;
 }

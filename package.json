@@ -27,6 +27,7 @@
   },
   "scripts": {
     "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
     "test": "tsc -p . && node --test 'dist/test/*.test.js'",
     "prepare": "tsc -p ."
   },

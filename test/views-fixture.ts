@@ -1,11 +1,12 @@
 // A project with a job in every stage, for the view tests.
 
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { JournalEntry } from '../src/journal.js';
+import { lastTool } from '../src/stream.js';
 import { newJob, type Job, type Stage } from '../src/types.js';
-import { emptyLive, type Live, snapshot, type Snapshot } from '../src/views/model.js';
+import { agentKey, emptyLive, type Live, snapshot, type Snapshot } from '../src/views/model.js';
 import { config } from './helpers.js';
 
 export const NOW = Date.parse('2026-12-11T12:00:00Z');
@@ -44,7 +45,9 @@ export function fixtureProject(): { snap: Snapshot; live: Live; root: string } {
   entries.sort((a, b) => a.at.localeCompare(b.at));
   const live = emptyLive();
   live.checks.set(106, { state: 'pending', detail: 'checks still pending: ci' });
-  live.pal.set(13, { id: 'block:abc', status: 'blocked' });
+  // The live log werk run writes for #13's builder; the dashboard shows its last tool call.
+  writeFileSync(join(root, '.werk', 'state', '13', 'build.log'), '11:48:02  init  session s13 model opus\n11:48:09  tool  Read src/slug.ts\n11:48:30  say  Adding the toggle.\n11:49:15  tool  Bash npm test\n');
+  live.lastTool.set(agentKey({ issue: 13, stage: 'build' }), lastTool(readFileSync(join(root, '.werk', 'state', '13', 'build.log'), 'utf8'))!);
   const c = config({ merge: { auto: 'low-risk' } });
   return { snap: { ...snapshot(root, c, jobs, entries, NOW), project: 'sandbox' }, live, root };
 }

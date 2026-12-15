@@ -19,7 +19,9 @@ export type Event =
   | { type: 'closed' }
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
-  | { type: 'resume' };
+  /** `werk run` stopped a stalled or looping agent. */
+  | { type: 'stopped'; reason: string }
+  | { type: 'resume'; /** The person's answer to the question the builder stopped with. */ answer?: string };
 
 /** A finding counts as addressed when a build hunk lies within this many lines of it. */
 export const FINDING_WINDOW = 3;
@@ -107,6 +109,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   closed: ['ready-to-merge'],
   'auto-merge': ['ready-to-merge'],
   'checks-failed': ['ready-to-merge'],
+  stopped: ['intake', 'spec', 'build', 'review'],
   resume: ['needs-human'],
 };
 
@@ -420,14 +423,18 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
       delete job.worktree;
-      delete job.space;
       job.stage = 'done';
+      break;
+
+    case 'stopped':
+      needsHuman(job, job.stage, event.reason);
       break;
 
     case 'resume': {
       const to = job.left!;
       delete job.left;
       job.counters = { gate_attempts: 0, review_rounds: 0 };
+      if (to === 'build' && event.answer !== undefined) job.feedback = { kind: 'answer', question: prev.reason ?? '', answer: event.answer };
       if (to === 'build') enterBuild(job, effects);
       else job.stage = to;
       break;

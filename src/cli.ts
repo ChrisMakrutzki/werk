@@ -10,6 +10,7 @@ import { gitEnv } from './git.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
+import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { run } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
@@ -27,18 +28,21 @@ Commands:
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
   report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
-  started <issue> [--reviewer <name>] [--session <handle>] [--claude-dir <dir>]
+  started <issue> [--reviewer <name>] [--session <handle>]
                                            the driver started an agent action; journals it, changes nothing
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
   status [--all] [--since <duration|time>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
                                            --since: only jobs with a journal entry at or after that time
-  resume <issue>                           take a job out of needs-human
+  resume <issue> [--answer <text>]         take a job out of needs-human; --answer: the person's answer to the question a builder stopped with (a job that left build)
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   log [<issue>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
                                            --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
                                            --stats: time per stage, gate runs and review rounds per job, merges per day, merged jobs by rounds and gate runs and whether they needed a later fix
+  logs [-f|--follow] <issue> [--stage <key>]
+                                           the readable live log werk run wrote for a model agent; key: intake, spec, build or review.<reviewer>
+                                           (default: the issue's latest agent); -f: follow it until the agent ends
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
                                            with folders, a tab for each that has .werk/config.toml
   factory [<dir>...] [--print [--width <cols>]]
@@ -167,7 +171,9 @@ async function main(argv: string[]): Promise<number> {
         only: { type: 'string' },
         once: { type: 'boolean' },
         session: { type: 'string' },
-        'claude-dir': { type: 'string' },
+        follow: { type: 'boolean', short: 'f' },
+        stage: { type: 'string' },
+        answer: { type: 'string' },
         reviewer: { type: 'string' },
         failed: { type: 'boolean' },
         tokens: { type: 'string' },
@@ -254,8 +260,12 @@ async function main(argv: string[]): Promise<number> {
         return r.pass ? 0 : 1;
       }
       case 'started':
-        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, claudeDir: values['claude-dir'] });
+        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
         break;
+      case 'logs': {
+        if (json) throw new UsageError('logs does not support --json');
+        return await logs(ctx, issueArg(positionals, cmd), { stage: values.stage, follow: values.follow ?? false });
+      }
       case 'log': {
         const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);
         const from = values.since === undefined ? 0 : cutoffArg(values.since);
@@ -280,7 +290,7 @@ async function main(argv: string[]): Promise<number> {
         out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since));
         break;
       case 'resume':
-        out = await engine.resume(ctx, issueArg(positionals, cmd));
+        out = await engine.resume(ctx, issueArg(positionals, cmd), values.answer);
         break;
       case 'drop':
         out = await engine.drop(ctx, issueArg(positionals, cmd), values['dry-run'] ?? false);

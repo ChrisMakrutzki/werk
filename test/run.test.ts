@@ -54,82 +54,57 @@ case "$name" in
 esac
 `;
 
-const FAKE_PAL = `const fs = require('fs');
+const STUB_CLAUDE = `const fs = require('fs');
 const path = require('path');
+// stub-claude [--session-id <id> | --resume <id>] --model <m> --result <file> --prompt <file> <brief>: prints stream-json like
+// \`claude -p --output-format stream-json --verbose\` and writes the result file; marker files in $FIXTURE pick its behaviour.
 const F = process.env.FIXTURE;
-const dir = path.join(F, 'pal', 'agents');
-fs.mkdirSync(dir, { recursive: true });
-let args = process.argv.slice(2);
-fs.appendFileSync(process.env.PAL_LOG, JSON.stringify(args) + '\\n');
-let cwd = null;
-if (args[0] === '-C') { cwd = args[1]; args = args.slice(2); }
-const out = (o, code = 0) => { console.log(JSON.stringify(o)); process.exit(code); };
-const ok = (result) => out({ ok: true, result });
+const argv = process.argv.slice(2);
+const flag = (n) => { const i = argv.indexOf(n); return i < 0 ? undefined : argv[i + 1]; };
+const resume = flag('--resume');
+const sid = resume ?? flag('--session-id');
+const model = flag('--model');
+const result = flag('--result');
+const prompt = flag('--prompt');
+const brief = argv[argv.length - 1];
+const name = path.basename(result).replace('.result.json', '');
 const marker = (n) => fs.existsSync(path.join(F, n));
 const consume = (n) => { if (!marker(n)) return false; fs.rmSync(path.join(F, n)); return true; };
-const file = (id) => path.join(dir, id + '.json');
-const load = (id) => (fs.existsSync(file(id)) ? JSON.parse(fs.readFileSync(file(id), 'utf8')) : null);
-const save = (a) => fs.writeFileSync(file(a.id), JSON.stringify(a));
-const flag = (n) => { const i = args.indexOf(n); return i < 0 ? undefined : args[i + 1]; };
-function writeResult(a) {
-  if (consume('pal-no-result-first')) return;
-  const bad = marker('pal-always-invalid') || consume('pal-invalid-first');
-  fs.writeFileSync(path.join(a.dir, '.werk-job', 'build.result.json'), JSON.stringify(bad ? { verdict: 'done' } : { verdict: 'done', pr_title: 'Add thing', pr_body: 'It adds the thing.' }));
-}
-const [group, cmd] = args;
-if (group === 'host') {
-  const sandbox = marker('pal-no-sandbox-status') ? undefined : { available: !marker('pal-sandbox-unavailable'), configured: marker('pal-sandbox-configured') };
-  ok({ host: 'rex', session: null, ...(sandbox ? { sandbox } : {}) });
-}
-if (group !== 'agent') out({ ok: false, error: 'unknown ' + group }, 1);
-if (cmd === 'list') {
-  const agents = fs.readdirSync(dir).map((f) => load(f.replace('.json', '')));
-  const want = flag('--label');
-  const mine = agents.filter((a) => a.dir === flag('--dir') && (!want || a.label.endsWith(want)));
-  for (const a of mine) {
-    if (a.needs_you) { a.polls = (a.polls || 0) + 1; const report = { ...a }; if (a.polls > 2) a.needs_you = false; save(a); Object.assign(a, report); }
-  }
-  while (marker('pal-block-list')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-  ok(mine.map(({ id, label, dir, status, needs_you, claude_dir }) => ({ id, label, dir, status, needs_you: !!needs_you, ...(claude_dir !== undefined ? { claude_dir } : {}) })));
-}
-if (cmd === 'start') {
-  const git = {};
-  for (const k of ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL']) if (process.env[k] !== undefined) git[k] = process.env[k];
-  fs.appendFileSync(process.env.PAL_LOG + '.env', JSON.stringify(git) + '\\n');
-  const id = 'ag' + (fs.readdirSync(dir).length + 1);
-  const a = { id, label: 'space / ' + flag('--label'), dir: cwd, status: 'idle', needs_you: false };
-  if (marker('pal-claude-dir')) a.claude_dir = path.join(F, 'pal-claude', id);
-  if (marker('pal-claude-dir-relative')) a.claude_dir = 'pal-claude/' + id;
-  save(a);
-  writeResult(a);
-  ok({ id, ...(a.claude_dir !== undefined ? { claude_dir: a.claude_dir } : {}) });
-}
-const id = args[2];
-const a = load(id);
-if (!a) out({ ok: false, error: 'no agent ' + id }, 1);
-if (cmd === 'send') { writeResult(a); ok({ id }); }
-if (cmd === 'read') ok({ id, text: 'a prompt' });
-if (cmd === 'wait') {
-  if (consume('pal-timeout-first')) out({ ok: false, error: 'still working after 3600s', result: { id, status: 'working' } }, 1);
-  if (consume('pal-needs-you')) { a.needs_you = true; a.polls = 0; save(a); ok({ id, status: 'blocked', needs_you: true }); }
-  const wait = () => {
-    if (marker('pal-block')) return setTimeout(wait, 50);
-    if (a.result_on_wait) writeResult(a);
-    const transcript = (dir, name, tokens) => {
-      const project = path.join(dir, 'projects', a.dir.replace(/[^a-zA-Z0-9]/g, '-'));
-      fs.mkdirSync(project, { recursive: true });
-      const line = { type: 'assistant', timestamp: new Date().toISOString(), message: { id: name + '-' + id + '-' + Date.now(), usage: { input_tokens: tokens, output_tokens: 40 } } };
-      fs.writeFileSync(path.join(project, name + '.jsonl'), JSON.stringify(line) + '\\n');
-    };
-    if (a.claude_dir && path.isAbsolute(a.claude_dir)) transcript(a.claude_dir, 's1', 300);
-    if (marker('pal-decoys')) for (const d of [process.env.CLAUDE_CONFIG_DIR, path.join(path.dirname(F), '.werk', 'state', '7', 'claude')]) transcript(d, 'x', 9000);
-    ok({ id, status: 'idle', needs_you: false });
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const tool = (command) => send({ type: 'assistant', session_id: sid, message: { content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command } }] } });
+const promptText = fs.existsSync(prompt) ? fs.readFileSync(prompt, 'utf8') : '';
+fs.appendFileSync(process.env.STUB_LOG + '.claude', JSON.stringify({ name, sid, mode: resume ? 'resume' : 'new', model, brief, answered: promptText.includes('The answer: use X'), question: promptText.includes('<question>') }) + '\\n');
+send({ type: 'system', subtype: 'init', session_id: sid, model });
+fs.writeFileSync(path.join(F, 'claude.pid'), String(process.pid));
+const hang = () => setInterval(() => {}, 1000);
+const finish = () => {
+  if (name === 'intake') fs.writeFileSync(result, '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}');
+  else if (name === 'spec') fs.writeFileSync(result, '{"spec_markdown":"# Spec"}');
+  else if (name === 'build') {
+    if (consume('claude-blocked')) fs.writeFileSync(result, '{"verdict":"blocked","message":"Postgres or SQLite?"}');
+    else if (marker('invalid-first') && !promptText.includes('werk rejected your result')) fs.writeFileSync(result, '{"verdict":"done"}');
+    else fs.writeFileSync(result, '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}');
+  } else fs.writeFileSync(result, '{"verdict":"approve","findings":[]}');
+  send({ type: 'result', subtype: 'success', session_id: sid, duration_ms: 1500, num_turns: 3, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } });
+};
+if (name === 'build' && marker('claude-stall')) hang();
+else if (name === 'build' && marker('claude-loop')) {
+  for (let i = 0; i < 6; i++) tool('echo loop');
+  hang();
+} else if (name === 'build' && marker('claude-slow')) {
+  let i = 0;
+  const step = () => {
+    if (i < 3) { tool('echo step ' + ++i); setTimeout(step, 400); } else finish();
   };
-  wait();
-} else if (cmd !== 'send' && cmd !== 'read') out({ ok: false, error: 'unknown ' + cmd }, 1);
+  step();
+} else {
+  send({ type: 'assistant', session_id: sid, message: { content: [{ type: 'text', text: 'Working on ' + name + '.\\nSecond line.' }] } });
+  tool(marker('claude-esc') ? 'echo \\u001b[31mred\\u001b[0m' : 'echo hi');
+  send({ type: 'user', session_id: sid, message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'boom\\nmore' }] } });
+  finish();
+}
 `;
 
-/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers, volumes and networks under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` (with the proxy variable of its env file). Its networks inspect as gateway 127.0.0.1 in 127.0.0.0/8; the probe (`exec <name> node -e`) answers from $FAKE_PROBE: blocked (default), open, garbage or host-open; FAKE_NET=fail makes `network create` fail; FAKE_RUN_SWAP=<path> makes a job container's `run` replace that path with a symlink to $FAKE_RUN_OUTSIDE. */
 const FAKE_CONTAINER = `const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
@@ -226,14 +201,6 @@ else if (cmd === 'volume') {
 } else if (cmd === 'list') console.log(JSON.stringify(fs.readdirSync(path.join(D, 'containers')).map((id) => ({ status: 'running', configuration: { id } }))));
 `;
 
-const palConfig = () =>
-  config()
-    .replace('concurrency = 2', 'concurrency = 2\nrunner = "pal"')
-    .replace('[agents.stub]', '[agents.builder]\nmodel = "m-build"\n[agents.stub]')
-    .replace('[stages.build]\nagent = "stub"', '[stages.build]\nagent = "builder"')
-    .replace('command = "test ! -e fail"', `command = 'if [ -e "$FIXTURE/gate-once" ]; then rm "$FIXTURE/gate-once"; exit 1; fi'`) +
-  '\n[run]\npal_agent = "fake-claude --permission-mode auto"\n';
-
 const config = (profile = 'stub', run = '') => `
 concurrency = 2
 [agents.stub]
@@ -265,33 +232,31 @@ ${run}
 let root: string;
 let fixture: string;
 let stubLog: string;
-let palLog: string;
 const procs: ReturnType<typeof spawn>[] = [];
 
 function setup(cfg = config()) {
   root = mkdtempSync(join(tmpdir(), 'werk-run-'));
   fixture = join(root, 'fixture');
   stubLog = join(root, 'stub.log');
-  palLog = join(root, 'pal.log');
   mkdirSync(join(root, '.werk'));
   writeFileSync(join(root, '.werk', 'config.toml'), cfg);
   mkdirSync(join(fixture, 'issues'), { recursive: true });
   mkdirSync(join(root, 'bin'));
   writeFileSync(join(root, 'bin', 'werk'), `#!/bin/sh\nexec "${process.execPath}" "${CLI}" "$@"\n`);
   writeFileSync(join(root, 'bin', 'stub-agent'), STUB);
-  writeFileSync(join(root, 'bin', 'pal.js'), FAKE_PAL);
+  writeFileSync(join(root, 'bin', 'stub-claude.js'), STUB_CLAUDE);
+  writeFileSync(join(root, 'bin', 'stub-claude'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'stub-claude.js')}" "$@"\n`);
+  chmodSync(join(root, 'bin', 'stub-claude'), 0o755);
   writeFileSync(join(root, 'bin', 'container.js'), FAKE_CONTAINER);
   writeFileSync(join(root, 'bin', 'container'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'container.js')}" "$@"\n`);
   chmodSync(join(root, 'bin', 'container'), 0o755);
-  writeFileSync(join(root, 'bin', 'pal'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'pal.js')}" "$@"\n`);
-  chmodSync(join(root, 'bin', 'pal'), 0o755);
   chmodSync(join(root, 'bin', 'werk'), 0o755);
   chmodSync(join(root, 'bin', 'stub-agent'), 0o755);
 }
 
 /** Extra variables for the next werk processes; reset after each test. */
 let extraEnv: Record<string, string> = {};
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, WERK_PAL_POLL_MS: '50', ...extraEnv });
+const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, ...extraEnv });
 
 function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -312,15 +277,17 @@ const stubCalls = (name: string) => (existsSync(stubLog) ? readFileSync(stubLog,
 const worktree = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; worktree: string }[]).find((j) => j.issue === n)!.worktree;
 const stage = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; stage: string }[]).find((j) => j.issue === n)?.stage;
 
-const palCalls = (): string[][] => (existsSync(palLog) ? readFileSync(palLog, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as string[]) : []);
-const palCmd = (verb: string) => palCalls().filter((c) => (c[0] === '-C' ? c[3] : c[1]) === verb);
 const mark = (name: string) => writeFileSync(join(fixture, name), '');
-const palSetup = () => {
-  rmSync(root, { recursive: true, force: true });
-  setup(palConfig());
-};
 const sessions = (n: number): string | undefined =>
   (JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8')) as { sessions?: Record<string, string> }).sessions?.build;
+
+const CMD = (flag: string) => `stub-claude ${flag} {session} --model {model} --result {result_file} --prompt {prompt_file} {brief}`;
+/** `[run]` for model profiles through stub-claude: a fresh run takes `{session}`, a resume continues it. */
+const claudeRun = (extra = '') => `[run]\nmodel_command = "${CMD('--session-id')}"\nmodel_resume = "${CMD('--resume')}"\n${extra}`;
+type Call = { name: string; sid: string; mode: 'new' | 'resume'; model: string; brief: string; answered: boolean; question: boolean };
+const claudeCalls = (name?: string): Call[] =>
+  (existsSync(`${stubLog}.claude`) ? readFileSync(`${stubLog}.claude`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Call) : []).filter((c) => name === undefined || c.name === name);
+const liveLog = (n: number, key: string) => readFileSync(join(root, '.werk', 'state', String(n), `${key}.log`), 'utf8');
 
 let cacheRoot: string;
 /** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
@@ -591,206 +558,6 @@ describe('werk run', () => {
   });
 });
 
-describe('werk run, builders in pal spaces', () => {
-  beforeEach(palSetup);
-
-  it('starts the build in the job\'s space and reports with the pal id', () => {
-    addIssue(7);
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    const wt = worktree(7);
-    const list = palCmd('list')[0]!;
-    assert.deepEqual(list, ['agent', 'list', '--dir', wt, '--label', 'werk #7 build', '--json']);
-    const [start] = palCmd('start');
-    assert.deepEqual(start!.slice(0, 5), ['-C', wt, 'agent', 'start', 'fake-claude --permission-mode auto']);
-    assert.deepEqual(start!.slice(5, 7), ['--model', 'm-build']);
-    assert.match(start![8]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\.$/);
-    assert.deepEqual(start!.slice(9), ['--label', 'werk #7 build', '--json']);
-    assert.deepEqual(palCmd('wait')[0], ['agent', 'wait', 'ag1', '--after-start', '--timeout', '3600', '--json']);
-    const j = journal();
-    assert.ok(j.some((e) => e.kind === 'started' && e.stage === 'build' && e.session === 'ag1'));
-    assert.ok(j.some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag1'));
-    assert.equal(sessions(7), 'ag1');
-    assert.equal(stubCalls('build'), 0);
-    assert.match(r.err, /#7 build: started in pal \(ag1\)/);
-  });
-
-  it('continues the same agent for the next build', () => {
-    addIssue(7);
-    mark('gate-once');
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    assert.equal(palCmd('start').length, 1);
-    const sends = palCmd('send');
-    assert.equal(sends.length, 1);
-    assert.deepEqual(sends[0]!.slice(0, 3), ['agent', 'send', 'ag1']);
-    assert.match(sends[0]![3]!, /^Read `.*build\.prompt\.md` and follow it\. Work in `.*`\. The prompt file changed since your last turn: your work failed the check; werk removed your previous result file, so write it again when you are done\. Read it again and work from it, not from your earlier answer\.$/);
-    assert.doesNotMatch(palCmd('start')[0]![8]!, /changed since your last turn/);
-    assert.match(r.err, /#7 build: continued in pal \(ag1\)/);
-    assert.equal(sessions(7), 'ag1');
-  });
-
-  it('awaits a builder it finds working, without --after-start', () => {
-    addIssue(7);
-    for (let i = 0; i < 5 && stage(7) !== 'build'; i++) assert.equal(werk('run', '--once').code, 0);
-    assert.equal(stage(7), 'build');
-    mkdirSync(join(fixture, 'pal', 'agents'), { recursive: true });
-    writeFileSync(join(fixture, 'pal', 'agents', 'ag9.json'), JSON.stringify({ id: 'ag9', label: 'space / werk #7 build', dir: worktree(7), status: 'working', needs_you: false, result_on_wait: true }));
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(palCmd('start').length, 0);
-    assert.equal(palCmd('send').length, 0);
-    assert.deepEqual(palCmd('wait')[0], ['agent', 'wait', 'ag9', '--timeout', '3600', '--json']);
-    assert.match(r.err, /#7 build: awaiting builder in pal \(ag9\)/);
-    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag9'));
-    assert.equal(stage(7), 'ready-to-merge');
-  });
-
-  it('journals needs-you once, polls until answered, then awaits again', () => {
-    addIssue(7);
-    mark('pal-needs-you');
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    const needs = journal().filter((e) => e.kind === 'needs-you');
-    assert.equal(needs.length, 1);
-    assert.ok(needs[0]!.kind === 'needs-you' && needs[0]!.session === 'ag1' && needs[0]!.stage === 'build');
-    assert.match(r.err, /#7 build: needs you in pal \(ag1\); pal agent read ag1 shows the prompt/);
-    assert.ok(palCmd('list').length >= 4, 'polled until answered');
-    const waits = palCmd('wait');
-    assert.equal(waits.length, 2);
-    assert.ok(!waits[1]!.includes('--after-start'));
-  });
-
-  it('sends one nudge when the turn ends without a result file', () => {
-    addIssue(7);
-    mark('pal-no-result-first');
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    const sends = palCmd('send');
-    assert.equal(sends.length, 1);
-    assert.deepEqual(sends[0], ['agent', 'send', 'ag1', 'Write the result file as the prompt says, then stop.', '--json']);
-    assert.match(r.err, /#7 build: nudged \(no result file\)/);
-  });
-
-  it('sends a rejection to the same agent, once', () => {
-    addIssue(7);
-    mark('pal-invalid-first');
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    assert.equal(palCmd('start').length, 1);
-    const sends = palCmd('send');
-    assert.equal(sends.length, 1);
-    assert.match(sends[0]![3]!, /^werk rejected your result: invalid build result for #7: .*\. Fix the result file, then stop\.$/);
-    assert.ok(!readFileSync(join(worktree(7), '.werk-job', 'build.prompt.md'), 'utf8').includes('werk rejected'));
-    assert.match(r.err, /#7 build: result rejected, sent to the builder/);
-  });
-
-  it('leaves a builder whose results stay invalid for a person', () => {
-    addIssue(7);
-    mark('pal-always-invalid');
-    const r = werk('run');
-    assert.equal(r.code, 1, r.err);
-    assert.equal(stage(7), 'build');
-    assert.equal(palCmd('send').length, 1);
-    assert.equal(journal().filter((e) => e.kind === 'abandoned').length, 1);
-    assert.match(r.err, /#7 build: result rejected twice, left for a person/);
-  });
-
-  it('waits again after pal\'s own timeout', () => {
-    addIssue(7);
-    mark('pal-timeout-first');
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(stage(7), 'ready-to-merge');
-    const waits = palCmd('wait');
-    assert.equal(waits.length, 2);
-    assert.ok(waits[0]!.includes('--after-start') && !waits[1]!.includes('--after-start'));
-  });
-
-  it('gives a build up when the wait fails otherwise', () => {
-    addIssue(7);
-    mark('pal-gone');
-    writeFileSync(join(root, 'bin', 'pal'), `#!/bin/sh\ncase "$*" in *"agent wait"*) echo '{"ok":false,"error":"no such agent"}'; exit 1;; esac\nexec "${process.execPath}" "${join(root, 'bin', 'pal.js')}" "$@"\n`);
-    const r = werk('run');
-    assert.equal(r.code, 1, r.err);
-    assert.match(r.err, /#7 build: pal agent wait ag1 failed: no such agent/);
-    assert.equal(stage(7), 'build');
-  });
-
-  it('on SIGTERM leaves the agent in its space, and the next run finds it', async () => {
-    addIssue(7);
-    mark('pal-block');
-    const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
-    procs.push(child);
-    const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
-    for (let i = 0; i < 300 && palCmd('wait').length === 0; i++) await new Promise((r) => setTimeout(r, 100));
-    assert.equal(palCmd('wait').length, 1, 'waiting on the builder');
-    child.kill('SIGTERM');
-    assert.equal(await exited, 143);
-    assert.equal(stage(7), 'build');
-    assert.ok(palCalls().every((c) => !['stop', 'close', 'kill'].includes((c[0] === '-C' ? c[3]! : c[1]!))), 'the agent is never stopped');
-    rmSync(join(fixture, 'pal-block'));
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.equal(palCmd('start').length, 1);
-    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid && e.session === 'ag1'));
-    assert.equal(stage(7), 'ready-to-merge');
-  });
-
-  it('on SIGTERM while looking up the builder for an existing result, stops the pal call and reports nothing', async () => {
-    addIssue(7);
-    for (let i = 0; i < 5 && stage(7) !== 'build'; i++) assert.equal(werk('run', '--once').code, 0);
-    assert.equal(stage(7), 'build');
-    const wt = worktree(7);
-    mkdirSync(join(fixture, 'pal', 'agents'), { recursive: true });
-    writeFileSync(join(fixture, 'pal', 'agents', 'ag9.json'), JSON.stringify({ id: 'ag9', label: 'space / werk #7 build', dir: wt, status: 'idle', needs_you: false }));
-    mkdirSync(join(wt, '.werk-job'), { recursive: true });
-    writeFileSync(join(wt, '.werk-job', 'build.result.json'), JSON.stringify({ verdict: 'done', pr_title: 'Add thing', pr_body: 'It adds the thing.' }));
-    mark('pal-block-list');
-    const listsBefore = palCmd('list').length;
-    const child = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
-    procs.push(child);
-    const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
-    for (let i = 0; i < 100 && palCmd('list').length === listsBefore; i++) await new Promise((r) => setTimeout(r, 100));
-    assert.ok(palCmd('list').length > listsBefore, 'looking up the builder');
-    child.kill('SIGTERM');
-    const code = await Promise.race([exited, new Promise<string>((r) => setTimeout(() => r('hung'), 10_000))]);
-    assert.equal(code, 143);
-    assert.equal(stage(7), 'build');
-    assert.ok(!journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid));
-    rmSync(join(fixture, 'pal-block-list'));
-    const r = werk('run');
-    assert.equal(r.code, 0, r.err);
-    assert.ok(journal().some((e) => e.kind === 'report' && e.stage === 'build' && e.valid));
-    assert.equal(stage(7), 'ready-to-merge');
-  });
-
-  it('runs no pal call without the pal runner', () => {
-    rmSync(root, { recursive: true, force: true });
-    setup(palConfig().replace('runner = "pal"\n', ''));
-    addIssue(7);
-    const r = werk('run');
-    assert.equal(r.code, 2);
-    assert.match(r.err, /profile "builder" uses a model \("m-build"\)/);
-    assert.deepEqual(palCalls(), []);
-  });
-
-  it('describes a needs-you entry', () => {
-    assert.match(describeEntry({ at: '2026-01-01T10:00:00Z', issue: 7, kind: 'needs-you', stage: 'build', session: 'ag1' }), /#7  build needs you in pal \(ag1\)$/);
-  });
-
-  it("describes a pal-sandbox entry as governed by pal's [sandbox]", () => {
-    const at = '2026-01-01T10:00:00Z';
-    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build', sandbox: 'box' }), /#7  build sandboxed by pal's \[sandbox\]; profile sandbox "box" only requires it, \[sandboxes\.box\] runs its gate and checks$/);
-    assert.match(describeEntry({ at, issue: 7, kind: 'pal-sandbox', stage: 'build' }), /#7  build sandboxed by pal's \[sandbox\] \(the profile has no sandbox\)$/);
-  });
-});
-
 describe('continuation brief', () => {
   const a = { prompt_file: '/w/p.md', cwd: '/w' };
   const tail = ' Read it again and work from it, not from your earlier answer.';
@@ -808,6 +575,7 @@ describe('continuation brief', () => {
       carried: 'your branch carries another unfinished job\'s commits and needs a rebase onto the base branch without them' + rm,
       repro: 'the check passed, but no test you added or changed fails without your change' + rm,
       mutation: 'the check passed, but mutants of lines you changed survived the tests' + rm,
+      answer: 'you stopped with a question and a person answered it',
       rebased: 'werk rebased the branch onto the moved base branch since your last review; no builder changed it. werk removed your previous result file, so check that the change still holds on top of the new base and write the result file again, even if your verdict is unchanged',
       round: 'the builder changed the branch since your last review; werk removed your previous result file, so review the current diff and write the result file again, even if your verdict is unchanged',
     } as const;
@@ -992,176 +760,37 @@ describe('werk run, sandboxed profiles', () => {
       assert.deepEqual(calls(), []);
     });
 
-    describe('under the pal runner', () => {
-      /** A fresh pal project whose builder has (or not) `sandbox = "box"`, the host git identity, and the fixture markers. */
-      const palSandboxed = (sandbox: boolean, ...marks: string[]) => {
-        setup(palConfig().replace('[agents.builder]\nmodel = "m-build"', `[agents.builder]\nmodel = "m-build"${sandbox ? '\nsandbox = "box"' : ''}`) + '\n[sandboxes.box]\n');
-        writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
-        extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
-        for (const m of marks) mark(m);
-      };
-      const palSandboxEntries = () => journal().filter((e) => e.kind === 'pal-sandbox');
-      const palEnvs = (): Record<string, string>[] => (existsSync(`${palLog}.env`) ? readFileSync(`${palLog}.env`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>) : []);
-      const refused = (...marks: string[]) => {
-        palSandboxed(true, ...marks);
-        addIssue(7);
-        return werk('run');
-      };
-      const assertNothingStarted = () => {
-        assert.equal(palCmd('start').length, 0);
-        assert.equal(palCmd('send').length, 0);
-        assert.equal(palCmd('wait').length, 0);
-        assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 0);
-        assert.equal(stubCalls('build'), 0);
-        assert.equal(execs().length, 0);
-        assert.equal(runD().length, 0, 'no job container for the build');
-      };
+    it('runs a model build through container exec with its stream parsed and its usage recorded', () => {
+      setup(modelSandboxed(claudeRun()));
+      addIssue(7);
+      const r = werk('run');
+      assert.equal(r.code, 0, r.err);
+      assert.equal(stage(7), 'ready-to-merge');
+      const agents = execs().filter((c) => c.at(-1)!.startsWith('stub-claude '));
+      assert.equal(agents.length, claudeCalls().length, 'every stub-claude call is a container call');
+      const build = agents.find((c) => c[5] === name(7) && c.at(-1)!.includes('build.result.json'))!;
+      assert.deepEqual([build[0], build[3], build[4], build[5], build[6], build[7]], ['exec', '-w', worktree(7), name(7), 'sh', '-c']);
+      assert.match(build.at(-1)!, /^stub-claude --session-id [0-9a-f-]{36} --model m-x --result \S+ --prompt \S+ 'Read `.*` and follow it\. Work in `.*`\.'$/);
+      const sid = claudeCalls('build')[0]!.sid;
+      assert.deepEqual(journal().filter((e) => e.kind === 'started' && e.stage === 'build').map((e) => (e as { session?: string }).session), [sid]);
+      assert.match(readFileSync(state(7, 'build.log'), 'utf8'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*tool {2}Bash echo hi\n[\s\S]*done {2}success in 1\.5s, 3 turns, 120 tokens\n$/);
+      const report = journal().find((e) => e.kind === 'report' && e.stage === 'build' && e.valid)!;
+      assert.ok(report.kind === 'report' && report.usage?.source === 'stream' && report.usage.tokens === 120);
+    });
 
-      it('refuses a sandboxed build when pal\'s sandbox is not configured', () => {
-        const r = refused();
-        assert.equal(r.code, 1, r.err);
-        assert.match(r.err, /#7 build: sandbox box: pal's sandbox is not configured \(add \[sandbox\] to \.pal\/config\.toml\)/);
-        assertNothingStarted();
-        assert.equal(stage(7), 'build');
-        assert.equal(palSandboxEntries().length, 0);
-      });
-
-      it('refuses it when pal\'s sandbox is not available', () => {
-        const r = refused('pal-sandbox-configured', 'pal-sandbox-unavailable');
-        assert.equal(r.code, 1, r.err);
-        assert.match(r.err, /#7 build: sandbox box: pal's sandbox is not available/);
-        assertNothingStarted();
-      });
-
-      it('refuses it when pal reports no sandbox status', () => {
-        const r = refused('pal-sandbox-configured', 'pal-no-sandbox-status');
-        assert.equal(r.code, 1, r.err);
-        assert.match(r.err, /#7 build: sandbox box: pal reports no sandbox status; update pal/);
-        assertNothingStarted();
-      });
-
-      it('starts it in pal when pal\'s sandbox applies, with the git identity, and journals that once per job', () => {
-        palSandboxed(true, 'pal-sandbox-configured', 'gate-once');
-        addIssue(7);
-        const r = werk('run');
-        assert.equal(r.code, 0, r.err);
-        assert.equal(stage(7), 'ready-to-merge');
-        assert.equal(palCmd('start').length, 1);
-        assert.equal(palCmd('send').length, 1, 'the second build continues the agent');
-        assert.deepEqual(palEnvs(), [{ GIT_AUTHOR_NAME: 'Ada Lovelace', GIT_COMMITTER_NAME: 'Ada Lovelace', GIT_AUTHOR_EMAIL: 'ada@example.com', GIT_COMMITTER_EMAIL: 'ada@example.com' }]);
-        assert.equal(stubCalls('build'), 0);
-        assert.equal(runD().length, 1, 'werk\'s job container runs the repo commands, not the build');
-        assert.equal(execs().length, 2, 'both gate runs go through exec');
-        assert.ok(execs().every((c) => c.at(-1)!.includes('gate-once') && c[c.indexOf('-w') + 1] === worktree(7)));
-        assert.deepEqual(palSandboxEntries().map((e) => ({ issue: e.issue, sandbox: (e as { sandbox?: string }).sandbox })), [{ issue: 7, sandbox: 'box' }]);
-        assert.equal(journal().filter((e) => e.kind === 'started' && e.stage === 'build').length, 2);
-      });
-
-      it('runs the gate through werk\'s container, never on the host, and puts no token in it', () => {
-        palSandboxed(true, 'pal-sandbox-configured');
-        extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
-        addIssue(7);
-        const r = werk('run');
-        assert.equal(r.code, 0, r.err);
-        assert.equal(stage(7), 'ready-to-merge');
-        assert.equal(runD().length, 1);
-        assert.equal(execs().length, 1, 'the gate');
-        assert.equal(execs()[0]![execs()[0]!.indexOf('-w') + 1], worktree(7));
-        const env = readFileSync(cache(7, 'container.env'), 'utf8');
-        assert.ok(!env.includes('CLAUDE_CODE_OAUTH_TOKEN'));
-        assert.match(env, /^GIT_AUTHOR_NAME=Ada Lovelace$/m);
-        assert.match(env, /^HTTP_PROXY=/m);
-      });
-
-      it('starts the container without a token even when the host has one', () => {
-        palSandboxed(true, 'pal-sandbox-configured');
-        addIssue(7);
-        assert.equal(werk('run').code, 0);
-        assert.ok(!readFileSync(cache(7, 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
-        assert.ok(!envs().some((e) => e.content.includes(TOKEN)));
-      });
-
-      describe('token usage', () => {
-        const builds = () => journal().filter((e) => e.kind === 'started' && e.stage === 'build') as { claude_dir?: string; session?: string }[];
-        const reports = () => journal().filter((e) => e.kind === 'report' && e.stage === 'build' && e.valid) as { usage?: { tokens: number; source: string } }[];
-        it('reads the dir pal reports, not the user\'s Claude dir', () => {
-          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir', 'pal-decoys');
-          addIssue(7);
-          const r = werk('run');
-          assert.equal(r.code, 0, r.err);
-          const [b] = builds();
-          assert.equal(b!.claude_dir, join(fixture, 'pal-claude', b!.session!));
-          assert.deepEqual(reports().map((e) => [e.usage?.source, e.usage?.tokens]), [['transcript', 340]]);
-        });
-
-        it('journals no usage for a sandboxed build with no claude_dir', () => {
-          palSandboxed(true, 'pal-sandbox-configured', 'pal-decoys');
-          addIssue(7);
-          const r = werk('run');
-          assert.equal(r.code, 0, r.err);
-          assert.equal(builds()[0]!.claude_dir, undefined);
-          assert.deepEqual(reports().map((e) => e.usage), [undefined]);
-        });
-
-        it('ignores a relative claude_dir', () => {
-          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir-relative', 'pal-decoys');
-          addIssue(7);
-          assert.equal(werk('run').code, 0);
-          assert.equal(builds()[0]!.claude_dir, undefined);
-          assert.deepEqual(reports().map((e) => e.usage), [undefined]);
-        });
-
-        it('records claude_dir on the continued build too', () => {
-          palSandboxed(true, 'pal-sandbox-configured', 'pal-claude-dir', 'gate-once');
-          addIssue(7);
-          assert.equal(werk('run').code, 0);
-          assert.equal(palCmd('start').length, 1);
-          assert.equal(palCmd('send').length, 1);
-          const b = builds();
-          assert.equal(b.length, 2);
-          assert.deepEqual(b.map((e) => e.claude_dir), [join(fixture, 'pal-claude', b[0]!.session!), join(fixture, 'pal-claude', b[0]!.session!)]);
-        });
-      });
-
-      it('journals once across werk run restarts', () => {
-        palSandboxed(true, 'pal-sandbox-configured', 'gate-once');
-        addIssue(7);
-        for (let i = 0; i < 8 && stage(7) !== 'ready-to-merge'; i++) assert.equal(werk('run', '--once').code, 0);
-        assert.equal(stage(7), 'ready-to-merge');
-        assert.equal(palSandboxEntries().length, 1);
-      });
-
-      it('runs a build without a sandbox profile sandboxed when pal\'s sandbox is configured', () => {
-        palSandboxed(false, 'pal-sandbox-configured');
-        addIssue(7);
-        const r = werk('run');
-        assert.equal(r.code, 0, r.err);
-        assert.equal(palCmd('start').length, 1);
-        const entries = palSandboxEntries();
-        assert.equal(entries.length, 1);
-        assert.equal((entries[0] as { sandbox?: string }).sandbox, undefined);
-        assert.equal(palEnvs()[0]!.GIT_AUTHOR_EMAIL, 'ada@example.com');
-      });
-
-      it('starts a build without a sandbox profile as before when pal\'s sandbox is not configured', () => {
-        palSandboxed(false);
-        addIssue(7);
-        const r = werk('run');
-        assert.equal(r.code, 0, r.err);
-        assert.equal(palCmd('start').length, 1);
-        assert.equal(palSandboxEntries().length, 0);
-      });
-
-      it('refuses a sandboxed build when the host has no git user.email', () => {
-        palSandboxed(true, 'pal-sandbox-configured');
-        writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n');
-        addIssue(7);
-        const r = werk('run');
-        assert.equal(r.code, 1, r.err);
-        assert.match(r.err, /#7 build: sandbox box: git user\.email is not set; a commit in the container would fail/);
-        assertNothingStarted();
-        assert.equal(palSandboxEntries().length, 0);
-      });
+    it('a stall stop removes the job container, and the job waits for a person', () => {
+      setup(modelSandboxed(claudeRun('stall_minutes = 0.01\n')));
+      addIssue(7);
+      mark('claude-stall');
+      const r = werk('run');
+      assert.equal(r.code, 0, r.err);
+      assert.equal(stage(7), 'needs-human');
+      const [stop] = journal().filter((e) => e.kind === 'stopped');
+      assert.ok(stop && stop.kind === 'stopped' && stop.why === 'stall' && stop.stage === 'build');
+      assert.ok(deleted().includes(name(7)), `the job container is removed: ${JSON.stringify(deleted())}`);
+      assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+      assert.match(readFileSync(state(7, 'build.log'), 'utf8'), /werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
+      assert.match(r.err, /#7 build: stopped \(stall\)/);
     });
   });
 
@@ -1748,6 +1377,233 @@ describe('werk run, sandboxed profiles', () => {
     addIssue(7);
     assert.equal(werk('run').code, 0);
     assert.equal(calls().length, 0);
+  });
+});
+
+describe('werk run, model agents with a stream', () => {
+  /** Every stage but intake and spec runs a model through stub-claude (the reviewer too, with `reviewer`); the gate fails once while `gate-once` exists. */
+  const claudeConfig = (extra = '', reviewer = false) => {
+    let c = config('stub', claudeRun(extra))
+      .replace('[stages.build]\nagent = "stub"', '[stages.build]\nagent = "modeled"')
+      .replace('command = "test ! -e fail"', `command = 'if [ -e "$FIXTURE/gate-once" ]; then rm "$FIXTURE/gate-once"; exit 1; fi'`);
+    if (reviewer) c = c.replace('[[reviewers]]\nname = "code"\nagent = "stub"', '[[reviewers]]\nname = "code"\nagent = "modeled"');
+    return c;
+  };
+  const fresh = (cfg: string) => {
+    rmSync(root, { recursive: true, force: true });
+    setup(cfg);
+    addIssue(7);
+  };
+  const startedOf = (stage: string, reviewer?: string) => journal().filter((e) => e.kind === 'started' && e.stage === stage && e.reviewer === reviewer) as Extract<JournalEntry, { kind: 'started' }>[];
+  const stopped = () => journal().filter((e) => e.kind === 'stopped') as Extract<JournalEntry, { kind: 'stopped' }>[];
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const gone = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  it('writes a readable log, records the session id and the stream usage', () => {
+    fresh(claudeConfig());
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const build = startedOf('build');
+    assert.equal(build.length, 1);
+    const sid = build[0]!.session!;
+    assert.match(sid, UUID);
+    assert.deepEqual(claudeCalls('build').map((c) => [c.sid, c.mode, c.model]), [[sid, 'new', 'm-x']]);
+    const log = liveLog(7, 'build').trimEnd().split('\n');
+    assert.deepEqual(log.map((l) => l.slice(10).split('  ')[0]), ['init', 'say', 'tool', 'error', 'done']);
+    assert.match(log[0]!, /^\d\d:\d\d:\d\d {2}init {2}session [0-9a-f-]{36} model m-x$/);
+    assert.match(log[1]!, /^\d\d:\d\d:\d\d {2}say {2}Working on build\. Second line\.$/);
+    assert.match(log[2]!, /^\d\d:\d\d:\d\d {2}tool {2}Bash echo hi$/);
+    assert.match(log[3]!, /^\d\d:\d\d:\d\d {2}error {2}boom$/);
+    assert.match(log[4]!, /^\d\d:\d\d:\d\d {2}done {2}success in 1\.5s, 3 turns, 120 tokens$/);
+    assert.match(liveLog(7, 'build'), new RegExp(`session ${sid} model m-x`));
+    // Every stdout line is kept unchanged in the run log, and the readable log sits in the host-only job dir.
+    assert.match(readFileSync(join(root, '.werk', 'state', '7', 'build.run.log'), 'utf8'), /^\{"type":"system","subtype":"init","session_id":"[0-9a-f-]{36}","model":"m-x"\}$/m);
+    assert.ok(!existsSync(join(worktree(7), '.werk-job', 'build.log')));
+    const report = journal().find((e) => e.kind === 'report' && e.stage === 'build' && e.valid)!;
+    assert.ok(report.kind === 'report' && report.session === sid && report.usage?.source === 'stream' && report.usage.tokens === 120 && report.usage.cost_usd === 0.01);
+    assert.equal(sessions(7), sid);
+    assert.match(r.err, /#7 build: started \(model m-x\)/);
+  });
+
+  it('strips terminal escape sequences from what an agent says before it writes the readable log', () => {
+    fresh(claudeConfig());
+    mark('claude-esc');
+    assert.equal(werk('run').code, 0);
+    const log = liveLog(7, 'build');
+    assert.ok(!log.includes('\u001b'), 'no ESC in the readable log');
+    assert.match(log, /tool {2}Bash echo \[31mred\[0m$/m);
+    assert.doesNotMatch(log, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+  });
+
+  it('continues the same session when the gate sends the build back', () => {
+    fresh(claudeConfig());
+    mark('gate-once');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const builds = claudeCalls('build');
+    assert.deepEqual(builds.map((c) => c.mode), ['new', 'resume']);
+    assert.equal(builds[1]!.sid, builds[0]!.sid);
+    assert.deepEqual(startedOf('build').map((e) => e.session), [builds[0]!.sid, builds[0]!.sid]);
+    assert.match(builds[1]!.brief, /The prompt file changed since your last turn: your work failed the check/);
+    assert.match(liveLog(7, 'build'), /init {2}session/);
+  });
+
+  it('reruns an invalid result once through model_resume, with the rejection in the brief', () => {
+    fresh(claudeConfig());
+    mark('invalid-first');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const builds = claudeCalls('build');
+    assert.deepEqual(builds.map((c) => c.mode), ['new', 'resume']);
+    assert.equal(builds[1]!.sid, builds[0]!.sid);
+    assert.match(builds[1]!.brief, /werk rejected your result: invalid build result for #7: [\s\S]*Fix the result file, then stop\.$/);
+    assert.deepEqual(startedOf('build').map((e) => e.session), [builds[0]!.sid, builds[0]!.sid]);
+    assert.match(r.err, /#7 build: result rejected, starting again/);
+  });
+
+  it('a blocked build waits for a person; resume --answer and a second run continue the same session', () => {
+    fresh(claudeConfig());
+    mark('claude-blocked');
+    let r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'needs-human');
+    const first = claudeCalls('build')[0]!;
+    assert.equal(sessions(7), first.sid);
+    assert.match(werk('status').out, /Postgres or SQLite\?/);
+    assert.equal(werk('resume', '7', '--answer', '').code, 2, 'an empty answer');
+    assert.equal(stage(7), 'needs-human');
+    const resumed = werk('resume', '7', '--answer', 'use X');
+    assert.equal(resumed.code, 0, resumed.err);
+    assert.equal(stage(7), 'build');
+    r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const builds = claudeCalls('build');
+    assert.deepEqual(builds.map((c) => c.mode), ['new', 'resume']);
+    assert.equal(builds[1]!.sid, first.sid);
+    assert.match(builds[1]!.brief, /The prompt file changed since your last turn: you stopped with a question and a person answered it\./);
+    assert.match(builds[1]!.brief, /\n\nA person answered your question: use X$/);
+    assert.ok(builds[1]!.question && builds[1]!.answered, 'the prompt file carries the question and the answer');
+    assert.deepEqual(startedOf('build').map((e) => e.session), [first.sid, first.sid]);
+  });
+
+  it('refuses --answer for a job that did not leave build', () => {
+    fresh(claudeConfig().replace(/command = 'if .*\n/, 'command = "false"\n') + '\n[limits]\ngate_attempts = 1\n');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'needs-human');
+    const a = werk('resume', '7', '--answer', 'x');
+    assert.equal(a.code, 2);
+    assert.match(a.err, /--answer only applies to a job that left build/);
+    assert.equal(stage(7), 'needs-human');
+  });
+
+  it('stops an agent that stalls: needs-human, the process gone, the reason journaled and logged', () => {
+    fresh(claudeConfig('stall_minutes = 0.01\n'));
+    mark('claude-stall');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'needs-human');
+    const [stop] = stopped();
+    assert.ok(stop);
+    assert.equal(stop.stage, 'build');
+    assert.equal(stop.why, 'stall');
+    assert.equal(stop.reason, 'build stalled: no event from the agent for 0.01 minutes; werk stopped it');
+    assert.equal(stop.session, claudeCalls('build')[0]!.sid);
+    assert.equal(sessions(7), stop.session);
+    assert.equal(stopped().length, 1);
+    assert.ok(gone(Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'))), 'the agent is gone');
+    assert.match(r.err, /#7 build: stopped \(stall\): build stalled: no event from the agent for 0\.01 minutes; werk stopped it; now needs-human/);
+    assert.match(liveLog(7, 'build'), /\d\d:\d\d:\d\d {2}werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
+    assert.ok(journal().some((e) => e.kind === 'transition' && e.to === 'needs-human' && e.event === 'stopped' && e.reason?.includes('stalled')));
+    assert.match(werk('log', '7').out, /build stopped \(stall\): build stalled/);
+    assert.match(werk('status').out, /#7 needs-human[\s\S]*build stalled/);
+  });
+
+  it('stops an agent that repeats a tool call: needs-human with why loop', () => {
+    fresh(claudeConfig());
+    mark('claude-loop');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'needs-human');
+    const [stop] = stopped();
+    assert.equal(stop!.why, 'loop');
+    assert.equal(stop!.reason, 'build looped: the same tool call (Bash echo loop) 5 times in a row; werk stopped it');
+    assert.ok(gone(Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'))));
+    assert.equal(liveLog(7, 'build').split('\n').filter((l) => /^\d\d:\d\d:\d\d {2}tool {2}Bash echo loop$/.test(l)).length, 5, 'the sixth call is never read');
+    assert.match(liveLog(7, 'build'), /werk {2}stopped: build looped/);
+  });
+
+  it('resumes a stopped build into the same session', () => {
+    fresh(claudeConfig('stall_minutes = 0.01\n'));
+    mark('claude-stall');
+    assert.equal(werk('run').code, 0);
+    const sid = claudeCalls('build')[0]!.sid;
+    rmSync(join(fixture, 'claude-stall'));
+    assert.equal(werk('resume', '7').code, 0);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.deepEqual(claudeCalls('build').map((c) => [c.mode, c.sid]), [['new', sid], ['resume', sid]]);
+  });
+
+  it('logs prints the readable log; --stage picks another; bad keys and missing logs are usage errors', () => {
+    fresh(claudeConfig('', true));
+    assert.equal(werk('logs', '7').code, 2);
+    assert.match(werk('logs', '7').err, /no agent has run for #7/);
+    assert.equal(werk('run').code, 0);
+    const latest = werk('logs', '7');
+    assert.equal(latest.code, 0, latest.err);
+    assert.equal(latest.out, liveLog(7, 'review.code'), 'the latest started agent: the code reviewer');
+    assert.equal(werk('logs', '7', '--stage', 'build').out, liveLog(7, 'build'));
+    assert.equal(werk('logs', '7', '--stage', 'review.code').out, liveLog(7, 'review.code'));
+    assert.match(werk('logs', '7', '--stage', 'review.code').out, /init {2}session/);
+    const bad = werk('logs', '7', '--stage', 'gate');
+    assert.equal(bad.code, 2);
+    assert.match(bad.err, /unknown stage "gate"; use one of: intake, spec, build, review\.code/);
+    assert.equal(werk('logs', '7', '--stage', 'review.nope').code, 2);
+    const none = werk('logs', '7', '--stage', 'intake');
+    assert.equal(none.code, 2);
+    assert.match(none.err, new RegExp(`no live log at ${join(root, '.werk', 'state', '7', 'intake.log').replaceAll('.', '\\.')}; werk run writes one for model profiles`));
+    const json = werk('--json', 'logs', '7');
+    assert.equal(json.code, 2);
+    assert.match(json.out + json.err, /logs does not support --json/);
+    assert.equal(werk('logs', '7', '-f').code, 0, 'following a finished action ends at once');
+  });
+
+  it('logs -f follows a running build and exits when its action has reported', async () => {
+    fresh(claudeConfig());
+    mark('claude-slow');
+    const run = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: 'ignore' });
+    procs.push(run);
+    const runDone = new Promise<number | null>((res) => run.on('close', res));
+    const until = async (f: () => boolean, ms = 20_000) => {
+      const t0 = Date.now();
+      while (!f()) {
+        if (Date.now() - t0 > ms) throw new Error('timed out');
+        await new Promise((res) => setTimeout(res, 50));
+      }
+    };
+    await until(() => existsSync(join(root, '.werk', 'state', 'journal.jsonl')) && startedOf('build').length > 0);
+    const follow = spawn(process.execPath, [CLI, '-C', root, 'logs', '-f', '7'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(follow);
+    let out = '';
+    follow.stdout.on('data', (d: Buffer) => (out += d.toString()));
+    const code = await new Promise<number | null>((res) => follow.on('close', res));
+    assert.equal(code, 0);
+    assert.deepEqual(out.trimEnd().split('\n').map((l) => l.slice(10).split('  ')[0]), ['init', 'tool', 'tool', 'tool', 'done']);
+    assert.match(out, /tool {2}Bash echo step 3/);
+    assert.equal(await runDone, 0);
   });
 });
 

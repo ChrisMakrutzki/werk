@@ -103,7 +103,9 @@ export type Feedback =
   /** The check passed, but no test the branch added or changed fails on the base commit. */
   | { kind: 'repro'; reason: string; log: string }
   /** The check passed, but mutants of the lines the branch changed survived the tests. */
-  | { kind: 'mutation'; survived: { file: string; line: number; description: string }[]; log: string };
+  | { kind: 'mutation'; survived: { file: string; line: number; description: string }[]; log: string }
+  /** The builder stopped with a question (`blocked`) and a person answered it on `werk resume --answer`. */
+  | { kind: 'answer'; question: string; answer: string };
 
 export interface Job {
   issue: number;
@@ -115,8 +117,6 @@ export interface Job {
   intake?: IntakeResult;
   branch?: string;
   worktree?: string;
-  /** The runner's space holding the worktree (pal), where the build agent runs. */
-  space?: string;
   pr?: { number: number; url: string };
   prText?: { pr_title: string; pr_body: string };
   counters: { gate_attempts: number; review_rounds: number };

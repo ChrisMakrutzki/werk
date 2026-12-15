@@ -1310,15 +1310,13 @@ describe('from a job worktree', () => {
   });
 });
 
-describe('a recorded Claude config dir', () => {
+describe('started takes no Claude config dir', () => {
   let saved: string;
-  let dir: string;
   const wt = () => join(root, 'wt');
   const started = () => (ok('log', '9') as any[]).filter((e) => e.kind === 'started');
   before(() => {
     saved = root;
     root = realpathSync(mkdtempSync(join(tmpdir(), 'werk-walk-cdir-')));
-    dir = join(root, 'pal-claude');
     mkdirSync(join(root, '.werk'));
     writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
     mkdirSync(join(fixture(), 'issues'), { recursive: true });
@@ -1336,26 +1334,18 @@ describe('a recorded Claude config dir', () => {
     root = saved;
   });
 
-  it('exits 2 and journals nothing for a relative dir, outside build, or with --reviewer', () => {
-    assert.equal(werk('started', '9', '--claude-dir', 'rel/dir').code, 2);
-    assert.equal(werk('started', '9', '--claude-dir', '').code, 2);
-    assert.equal(werk('started', '8', '--claude-dir', dir).code, 2, 'intake');
-    assert.equal(werk('started', '10', '--reviewer', 'code', '--claude-dir', dir).code, 2, 'review');
-    assert.equal(werk('started', '9', '--reviewer', 'code', '--claude-dir', dir).code, 2, 'build with --reviewer');
+  it('exits 2 on --claude-dir like any unknown option, and journals nothing', () => {
+    for (const n of ['8', '9', '10']) assert.equal(werk('started', n, '--claude-dir', join(root, 'x')).code, 2, `#${n}`);
     for (const n of ['8', '9', '10']) assert.equal((ok('log', n) as any[]).filter((e) => e.kind === 'started').length, 0, `#${n}`);
   });
 
-  it('journals the dir and reads the build usage from it', () => {
-    ok('started', '9', '--session', 's', '--claude-dir', dir);
-    assert.deepEqual(started().map((e) => [e.session, e.claude_dir]), [['s', dir]]);
-    const project = claudeProjectDir(wt(), dir);
+  it('journals the session only and reads the build usage from the default Claude config dir', () => {
+    ok('started', '9', '--session', 's');
+    assert.deepEqual(started().map((e) => [e.session, e.claude_dir]), [['s', undefined]]);
+    const project = claudeProjectDir(wt(), join(root, 'claude'));
     mkdirSync(project, { recursive: true });
     const line = (id: string, input: number) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(), message: { id, usage: { input_tokens: input, output_tokens: 20 } } });
     writeFileSync(join(project, 's.jsonl'), `${line('m1', 100)}\n`);
-    // The user's own config dir holds a decoy that must not count.
-    const decoy = claudeProjectDir(wt(), join(root, 'claude'));
-    mkdirSync(decoy, { recursive: true });
-    writeFileSync(join(decoy, 'x.jsonl'), `${line('m2', 5000)}\n`);
     const [a] = ok('next', '--only', '9');
     write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B' });
     ok('report', '9');

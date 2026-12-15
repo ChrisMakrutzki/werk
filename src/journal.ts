@@ -13,7 +13,7 @@ export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** file-issue: the number of the issue werk opened. */ filed?: number }
-  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; claude_dir?: string; profile?: string; model?: string; command?: string }
+  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string }
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
@@ -21,8 +21,12 @@ export type JournalEvent =
   | { kind: 'mutation'; files: string[]; mutants: number; survived: { file: string; line: number; description: string }[]; duration_ms: number; log?: string; reason?: string; error?: string; timed_out?: true; exit_code?: number; signal?: string; cleanup_error?: string }
   | { kind: 'checks'; pr: number; state: 'passing' | 'pending' | 'failing'; detail: string }
   | { kind: 'finding'; reviewer: string; severity: 'must' | 'should'; file: string; line: number; summary: string; to: 'builder' | 'pr'; addressed?: boolean; outside_diff?: true }
+  /** Read only: old journals; werk no longer writes it. */
   | { kind: 'needs-you'; stage: Stage; reviewer?: string; session: string }
+  /** Read only: old journals; werk no longer writes it. */
   | { kind: 'pal-sandbox'; stage: 'build'; sandbox?: string }
+  /** `werk run` stopped a model agent that stalled or looped; the job moved to needs-human. */
+  | { kind: 'stopped'; stage: Stage; reviewer?: string; why: 'stall' | 'loop'; reason: string; session?: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number }
   | { kind: 'dropped' }
@@ -70,7 +74,7 @@ function clock(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function seconds(ms: number): string {
+export function seconds(ms: number): string {
   return ms < 60e3 ? `${(ms / 1e3).toFixed(1)}s` : `${Math.floor(ms / 60e3)}m${String(Math.round((ms % 60e3) / 1e3)).padStart(2, '0')}s`;
 }
 
@@ -129,6 +133,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'pal-sandbox':
       what = e.sandbox !== undefined ? `${e.stage} sandboxed by pal's [sandbox]; profile sandbox "${e.sandbox}" only requires it, [sandboxes.${e.sandbox}] runs its gate and checks` : `${e.stage} sandboxed by pal's [sandbox] (the profile has no sandbox)`;
+      break;
+    case 'stopped':
+      what = `${who(e.stage, e.reviewer)} stopped (${e.why}): ${e.reason}`;
       break;
     case 'abandoned':
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
