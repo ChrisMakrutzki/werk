@@ -129,7 +129,7 @@ if (cmd === 'wait') {
 } else if (cmd !== 'send' && cmd !== 'read') out({ ok: false, error: 'unknown ' + cmd }, 1);
 `;
 
-/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers, volumes and networks under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` (with the proxy variable of its env file). Its networks inspect as gateway 127.0.0.1 in 127.0.0.0/8; the probe (`exec <name> node -e`) answers from $FAKE_PROBE: blocked (default), open, garbage or host-open; FAKE_NET=fail makes `network create` fail. */
+/** A fake Apple `container`: logs argv as JSON lines, copies each env file it is given (mode and content), keeps containers, volumes and networks under $FIXTURE/container, and runs `sh -c <command>` on the host for `exec` (with the proxy variable of its env file). Its networks inspect as gateway 127.0.0.1 in 127.0.0.0/8; the probe (`exec <name> node -e`) answers from $FAKE_PROBE: blocked (default), open, garbage or host-open; FAKE_NET=fail makes `network create` fail; FAKE_RUN_SWAP=<path> makes a job container's `run` replace that path with a symlink to $FAKE_RUN_OUTSIDE. */
 const FAKE_CONTAINER = `const fs = require('fs');
 const path = require('path');
 const cp = require('child_process');
@@ -194,6 +194,10 @@ if (cmd === 'run') {
   const nw = flag('--network');
   if (nw && !fs.existsSync(net(nw))) fail('network not found: ' + nw);
   if (!args.includes('--no-dns')) fail('--no-dns missing');
+  if (process.env.FAKE_RUN_SWAP && !args.includes('--rm')) {
+    fs.rmSync(process.env.FAKE_RUN_SWAP, { recursive: true, force: true });
+    fs.symlinkSync(process.env.FAKE_RUN_OUTSIDE, process.env.FAKE_RUN_SWAP);
+  }
   fs.writeFileSync(box(n), JSON.stringify({ status: 'running' }));
 } else if (cmd === 'exec') exec();
 else if (cmd === 'inspect') {
@@ -1328,6 +1332,26 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
       assert.deepEqual(networks(), []);
+      assert.deepEqual(readdirSync(outside), []);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  for (const dir of ['claude', 'verify']) it(`refuses a build whose ${dir} dir is swapped while the container starts, removing the container`, () => {
+    const outside = mkdtempSync(join(tmpdir(), 'werk-outside-'));
+    try {
+      addIssue(7);
+      extraEnv.FAKE_RUN_SWAP = state(7, dir);
+      extraEnv.FAKE_RUN_OUTSIDE = outside;
+      const r = werk('run');
+      assert.equal(r.code, 1, r.err);
+      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, dir)} changed while the container started`), r.err);
+      assert.equal(runD().length, 1);
+      assert.ok(calls().some((c) => c[0] === 'delete' && c.includes('--force') && c.includes(name(7))));
+      assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+      assert.deepEqual(networks(), []);
+      assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
       assert.deepEqual(readdirSync(outside), []);
     } finally {
       rmSync(outside, { recursive: true, force: true });
