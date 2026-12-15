@@ -881,15 +881,18 @@ describe('werk run, sandboxed profiles', () => {
       assert.equal(stage(7), 'ready-to-merge');
       const shots = runRm();
       assert.deepEqual(shots.map((c) => c[c.indexOf('--name') + 1]), [name(7, '-intake'), name(7, '-spec')]);
-      for (const c of shots) {
-        assert.deepEqual(c.slice(-3, -1), ['sh', '-c']);
+      const wt = worktree(7);
+      const stubs = execs().filter((c) => c.at(-1)!.startsWith('stub-agent '));
+      const oneShots = stubs.filter((c) => c[5] !== name(7));
+      assert.deepEqual(oneShots.map((c) => c[5]), [name(7, '-intake'), name(7, '-spec')]);
+      for (const c of oneShots) {
+        assert.deepEqual(c.slice(6, 8), ['sh', '-c']);
         assert.match(c.at(-1)!, /^stub-agent .* m-x$/);
       }
-      const wt = worktree(7);
-      const agents = execs().filter((c) => c.at(-1)!.startsWith('stub-agent '));
+      const agents = stubs.filter((c) => c[5] === name(7));
       assert.equal(agents.length, 2, 'build and review');
       for (const c of agents) assert.deepEqual([c[0], c[3], c[4], c[5], c[6], c[7]], ['exec', '-w', wt, name(7), 'sh', '-c']);
-      assert.equal(stubLines(), shots.length + agents.length, 'every stub call is a container call');
+      assert.equal(stubLines(), stubs.length, 'every stub call is a container call');
       assert.match(r.err, /#7 build: started \(model m-x\)/);
     });
 
