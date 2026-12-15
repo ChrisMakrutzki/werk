@@ -29,6 +29,7 @@ case "$name" in
     fi ;;
   spec) echo '{"spec_markdown":"# Spec"}' > "$result" ;;
   build)
+    if [ -e "$FIXTURE/swap-prompt" ]; then rm -f "$prompt"; ln -s "$FIXTURE/victim" "$prompt"; fi
     if [ -e "$FIXTURE/always-invalid" ] || { [ -e "$FIXTURE/invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then
       echo '{"verdict":"done"}' > "$result"
     else
@@ -356,6 +357,17 @@ describe('werk run', () => {
     const builds = journal().filter((e) => e.kind === 'report' && e.stage === 'build');
     assert.deepEqual(builds.map((e) => e.kind === 'report' && e.valid), [false, true]);
     assert.equal(stubCalls('build'), 2);
+  });
+
+  it('does not append the rejection to a prompt file the agent swapped for a symlink', () => {
+    addIssue(7);
+    writeFileSync(join(fixture, 'victim'), 'precious\n');
+    mark('always-invalid');
+    mark('swap-prompt');
+    const r = werk('run');
+    assert.notEqual(r.code, 0);
+    assert.equal(readFileSync(join(fixture, 'victim'), 'utf8'), 'precious\n');
+    assert.match(r.err, /build\.prompt\.md is not a regular file/);
   });
 
   it('leaves an action rejected twice for a person', () => {

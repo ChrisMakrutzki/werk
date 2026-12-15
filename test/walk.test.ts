@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
@@ -2551,5 +2551,98 @@ describe('findings outside the diff do not block', () => {
     toReview(96, []);
     assert.equal(review(96, [{ file: 'a.ts', line: 40, severity: 'must', summary: 'anywhere' }]).stage, 'build');
     assert.equal(outsideFindings(96).length, 0);
+  });
+});
+
+describe('symlinks planted by a container', () => {
+  let victimDir: string;
+  let victim: string;
+  const PRECIOUS = 'precious\n';
+  const state = (n: number, f: string) => join(root, '.werk', 'state', String(n), f);
+  /** Plants a link at `path` to the victim file. */
+  const plant = (path: string) => {
+    mkdirSync(dirname(path), { recursive: true });
+    rmSync(path, { force: true });
+    symlinkSync(victim, path);
+  };
+  const untouched = () => assert.equal(readFileSync(victim, 'utf8'), PRECIOUS);
+  const worktreeOf = (n: number): string => ok('status').find((j: any) => j.issue === n).worktree;
+
+  before(() => writeFileSync(join(root, '.werk', 'config.toml'), CONFIG.replace('concurrency = 2', 'concurrency = 20')));
+  after(() => writeFileSync(join(root, '.werk', 'config.toml'), CONFIG));
+  beforeEach(() => {
+    victimDir = mkdtempSync(join(tmpdir(), 'werk-victim-'));
+    victim = join(victimDir, 'victim');
+    writeFileSync(victim, PRECIOUS);
+  });
+  afterEach(() => rmSync(victimDir, { recursive: true, force: true }));
+
+  it('spec.md is replaced by a regular file, the target untouched', () => {
+    addIssue(90, 'ready');
+    const [intake] = ok('next', '--only', '90');
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug: 'planted', risk: 'low', flags: [] });
+    ok('report', '90');
+    const [spec] = ok('next', '--only', '90');
+    write(spec.result_file, { spec_markdown: '# Spec\n\nThe spec.' });
+    plant(state(90, 'spec.md'));
+    assert.equal(ok('report', '90').stage, 'build');
+    untouched();
+    assert.ok(lstatSync(state(90, 'spec.md')).isFile());
+    assert.equal(readFileSync(state(90, 'spec.md'), 'utf8'), '# Spec\n\nThe spec.');
+  });
+
+  it('a spec.md link is never read into a prompt', () => {
+    writeFileSync(victim, 'SECRET-CONTENT\n');
+    plant(state(90, 'spec.md'));
+    const r = werk('next', '--only', '90');
+    assert.notEqual(r.code, 0);
+    assert.match(r.out.error ?? r.stderr, /spec\.md is not a regular file/);
+    assert.equal(readFileSync(victim, 'utf8'), 'SECRET-CONTENT\n');
+    rmSync(state(90, 'spec.md'));
+    writeFileSync(state(90, 'spec.md'), '# Spec\n\nThe spec.');
+  });
+
+  it('a prompt file link is replaced by a regular file', () => {
+    const wt = worktreeOf(90);
+    plant(join(wt, '.werk-job', 'build.prompt.md'));
+    const [a] = ok('next', '--only', '90');
+    untouched();
+    assert.ok(lstatSync(a.prompt_file).isFile());
+    assert.match(readFileSync(a.prompt_file, 'utf8'), /<spec>/);
+  });
+
+  it('a result file that is a link is refused with exit 2, and the job stays', () => {
+    const [a] = ok('next', '--only', '90');
+    const valid = join(victimDir, 'valid.json');
+    write(valid, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    rmSync(a.result_file, { force: true });
+    symlinkSync(valid, a.result_file);
+    const r = werk('report', '90');
+    assert.equal(r.code, 2);
+    assert.match(r.out.error, /is not a regular file/);
+    assert.equal(ok('status').find((j: any) => j.issue === 90).stage, 'build');
+    rmSync(a.result_file);
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    assert.equal(ok('report', '90').stage, 'gate');
+  });
+
+  it('gate.log link is replaced, the target untouched', () => {
+    plant(state(90, 'gate.log'));
+    assert.equal(ok('gate', '90').stage, 'review');
+    untouched();
+    assert.ok(lstatSync(state(90, 'gate.log')).isFile());
+  });
+
+  it('a check log and its result file are replaced, and the check reports normally', () => {
+    const wt = toReview(91, ['checks']);
+    plant(state(91, 'check.size.log'));
+    plant(join(wt, '.werk-job', 'review.size.result.json'));
+    const r = werk('check', '91', '--reviewer', 'size');
+    assert.equal(r.code, 0, r.stderr);
+    assert.equal(r.out.pass, true);
+    untouched();
+    assert.ok(lstatSync(state(91, 'check.size.log')).isFile());
+    assert.ok(lstatSync(join(wt, '.werk-job', 'review.size.result.json')).isFile());
+    assert.match(readFileSync(state(91, 'check.size.log'), 'utf8'), /size ok/);
   });
 });

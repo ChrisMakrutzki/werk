@@ -1,7 +1,7 @@
 // Local job state: .werk/state/<issue>.json is the truth for a running job;
 // .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Job } from './types.js';
 
@@ -31,6 +31,8 @@ export class StateStore {
    */
   exchangeDir(issue: number, worktree?: string): string {
     const d = worktree ? join(worktree, EXCHANGE_DIR) : this.jobDir(issue);
+    // A container with the worktree mounted can swap this folder for a link to a host folder.
+    if (worktree && lstatSync(d, { throwIfNoEntry: false })?.isDirectory() === false) throw new Error(`${d} is not a directory`);
     mkdirSync(d, { recursive: true });
     return d;
   }
