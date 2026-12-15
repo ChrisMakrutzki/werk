@@ -12,6 +12,8 @@ branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 #             placeholders {prompt_file} {result_file} {worktree} {job_dir}; optional
 #             resume = "..." with {session} continues an earlier run;
 #             the command writes "session": "<handle>" into its result for it
+#   sandbox = "agent"   (command profiles only) names a [sandboxes.<name>] table; "" means none.
+#             Not run in a container yet: the command still runs on the host.
 [agents.fast]
 model = ""
 [agents.balanced]
@@ -66,6 +68,18 @@ approval = "none"                    # none | human: wait for the card in approv
 auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve, CI passes and the gate passed on the branch's HEAD at the current origin/<base> (else it rebases and gates again), one PR per `werk next` pass;
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
+
+# Container sandboxes (Apple `container`). A table only matters when a command profile names it with sandbox = "...".
+# Nothing runs in a container yet; `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
+# [sandboxes.agent]
+# runtime       = "apple"            # the only runtime
+# image         = "werk-<repo>"      # default: werk- plus the project root's name, lowercased, other characters as -
+# containerfile = ".werk/Containerfile"  # default; a path inside the repo, relative to its root
+# setup         = "npm ci"           # default unset; run once per job container
+# cpus          = 4                  # default unset (runtime default); a positive integer
+# memory        = "4G"               # default unset (runtime default); like "4G" or "2048M"
+# env           = ["NPM_TOKEN"]      # default []; host variable names only, never values
+# mounts        = [{ path = "/opt/cache", readonly = true }]  # default []; absolute host paths, readonly defaults to true
 
 [run]
 # Optional: how `werk run` (no driver, so no subagents) runs `model` profiles. One command for all of them.

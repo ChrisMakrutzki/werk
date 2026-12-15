@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
-import { ConfigError, deepMerge, parseConfig, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, flagCheck, mutationCheck, nodeCheck } from '../src/doctor.js';
+import { ConfigError, deepMerge, parseConfig, sandboxImage, sinceMs } from '../src/config.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
@@ -628,6 +629,167 @@ describe('conventions', () => {
       assert.match(c.detail, /docs\/STYLE\.md/);
       assert.doesNotMatch(c.detail, /CLAUDE/);
       rmSync(r, { recursive: true, force: true });
+    });
+  });
+});
+
+describe('sandboxes', () => {
+  const withSandbox = (sb: Record<string, unknown> = {}, profile: Record<string, unknown> = { command: 'x', sandbox: 'agent' }) => ({
+    sandboxes: { agent: sb },
+    agents: { ...BASE_CONFIG.agents, cli: profile },
+  });
+  const refused = (over: Record<string, unknown>, re: RegExp) => assert.throws(() => config(over), (e) => e instanceof ConfigError && re.test(e.message));
+
+  it('parses with defaults', () => {
+    const c = config(withSandbox({ env: ['NPM_TOKEN'], mounts: [{ path: '/opt/cache' }] }));
+    const sb = c.sandboxes.agent!;
+    assert.equal(sb.runtime, 'apple');
+    assert.equal(sb.containerfile, '.werk/Containerfile');
+    assert.equal(sb.mounts[0]!.readonly, true);
+    for (const k of ['image', 'setup', 'cpus', 'memory'] as const) assert.equal(sb[k], undefined);
+    assert.equal(c.agents.cli!.sandbox, 'agent');
+    assert.deepEqual(config(withSandbox()).sandboxes.agent!.env, []);
+    assert.deepEqual(config().sandboxes, {});
+  });
+  it('refuses bad combinations and values', () => {
+    refused({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: 'agent' } }, sandboxes: { agent: {} } }, /agents\.fast\.sandbox: "sandbox" needs "command"/);
+    refused(withSandbox({}, { command: 'x', sandbox: 'nope' }), /agents\.cli\.sandbox: no sandbox named "nope"/);
+    refused(withSandbox({ runtime: 'docker' }), /sandboxes\.agent\.runtime/);
+    refused(withSandbox({ bogus: 1 }), /sandboxes\.agent/);
+    refused(withSandbox({ mounts: [{ path: '/a', bogus: 1 }] }), /sandboxes\.agent\.mounts/);
+    refused(withSandbox({ cpus: 0 }), /sandboxes\.agent\.cpus/);
+    refused(withSandbox({ cpus: 1.5 }), /sandboxes\.agent\.cpus/);
+    refused(withSandbox({ memory: 'lots' }), /memory like "4G" or "2048M"/);
+    refused(withSandbox({ env: ['A-B'] }), /sandboxes\.agent\.env/);
+    refused(withSandbox({ env: ['A', 'A'] }), /duplicate env name "A"/);
+    refused(withSandbox({ mounts: [{ path: 'rel' }] }), /sandboxes\.agent\.mounts\.0\.path/);
+    refused(withSandbox({ mounts: [{ path: '/a' }, { path: '/a' }] }), /duplicate mount path "\/a"/);
+    refused(withSandbox({ containerfile: '../x' }), /containerfile: a path inside the repo/);
+    refused(withSandbox({ containerfile: '/abs' }), /containerfile: a path inside the repo/);
+    refused({ sandboxes: { Bad_Name: {} } }, /sandbox name must be lowercase letters, digits and dashes/);
+  });
+  it('treats an empty sandbox as unset, and a local "" switches it off', () => {
+    assert.equal(config(withSandbox({}, { command: 'x', sandbox: '' })).agents.cli!.sandbox, undefined);
+    assert.equal(config({ agents: { ...BASE_CONFIG.agents, fast: { model: 'm', sandbox: '' } } }).agents.fast!.sandbox, undefined);
+    const merged = deepMerge({ ...structuredClone(BASE_CONFIG), ...withSandbox() }, { agents: { cli: { sandbox: '' } } });
+    assert.equal(parseConfig(merged).agents.cli!.sandbox, undefined);
+  });
+  it('names the default image after the project root', () => {
+    const sb = config(withSandbox()).sandboxes.agent!;
+    assert.equal(sandboxImage('agent', sb, '/x/My Repo'), 'werk-my-repo');
+    assert.equal(sandboxImage('agent', { ...sb, image: 'mine' }, '/x/My Repo'), 'mine');
+  });
+
+  describe('doctor', () => {
+    const tool = (dir: string, name: string, body: string) => {
+      mkdirSync(join(dir, 'bin'), { recursive: true });
+      writeFileSync(join(dir, 'bin', name), `#!/bin/sh\n${body}\n`);
+      chmodSync(join(dir, 'bin', name), 0o755);
+    };
+    const setup = () => {
+      const dir = mkdtempSync(join(tmpdir(), 'werk-sandbox-'));
+      const git = (...a: string[]) => execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { stdio: 'pipe' });
+      git('init', '-q');
+      writeFileSync(join(dir, 'a'), '1');
+      writeFileSync(join(dir, 'b'), '2');
+      git('add', '.');
+      git('commit', '-q', '-m', 'x');
+      // `container` fails for a subcommand named in the FAIL file
+      tool(dir, 'container', `case "$(cat "${dir}/FAIL" 2>/dev/null)" in "$1 $2"*) echo "$*" >> "${dir}/CALLS"; exit 1;; esac; echo "$*" >> "${dir}/CALLS"; exit 0`);
+      const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', ...over });
+      return { dir, env };
+    };
+    const find = (cs: { name: string }[], name: string) => cs.find((c) => c.name === name) as { name: string; ok: boolean; warn?: boolean; detail: string };
+    const withDir = async (fn: (t: ReturnType<typeof setup>) => Promise<void>) => {
+      const t = setup();
+      try {
+        await fn(t);
+      } finally {
+        rmSync(t.dir, { recursive: true, force: true });
+      }
+    };
+
+    it('returns nothing when no profile uses a sandbox', async () => {
+      await withDir(async ({ dir, env }) => {
+        assert.deepEqual(await sandboxChecks(config({ sandboxes: { agent: {} } }), dir, env()), []);
+      });
+    });
+    it('passes when everything is in place', async () => {
+      await withDir(async ({ dir, env }) => {
+        const checks = await sandboxChecks(config(withSandbox({ mounts: [{ path: dir }] })), dir, env());
+        assert.deepEqual(checks.map((c) => c.name), ['container', 'sandbox agent', 'sandbox token', 'sandbox files']);
+        assert.ok(checks.every((c) => c.ok && !c.warn), JSON.stringify(checks));
+        assert.equal(find(checks, 'sandbox files').detail, '2 tracked files');
+        assert.match(find(checks, 'sandbox agent').detail, /^image werk-werk-sandbox-\S+ \(profiles: cli\)$/);
+        assert.ok(!checks.some((c) => c.detail.includes('sekrit-token')));
+      });
+    });
+    it('fails without the container CLI, and does not run it for the sandbox', async () => {
+      await withDir(async ({ dir }) => {
+        const checks = await sandboxChecks(config(withSandbox()), dir, { PATH: '/nonexistent', CLAUDE_CODE_OAUTH_TOKEN: 'x' });
+        assert.equal(find(checks, 'container').ok, false);
+        assert.match(find(checks, 'container').detail, /not on PATH/);
+        assert.equal(find(checks, 'sandbox agent').ok, false);
+        assert.match(find(checks, 'sandbox agent').detail, /container unavailable/);
+      });
+    });
+    it('fails when the container system is not running', async () => {
+      await withDir(async ({ dir, env }) => {
+        writeFileSync(join(dir, 'FAIL'), 'system status');
+        const checks = await sandboxChecks(config(withSandbox()), dir, env());
+        assert.match(find(checks, 'container').detail, /container system start/);
+        assert.equal(find(checks, 'sandbox agent').ok, false);
+        assert.ok(!(await import('node:fs')).readFileSync(join(dir, 'CALLS'), 'utf8').includes('image inspect'));
+      });
+    });
+    it('fails when the image is missing', async () => {
+      await withDir(async ({ dir, env }) => {
+        writeFileSync(join(dir, 'FAIL'), 'image inspect');
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env()), 'sandbox agent');
+        assert.equal(c.ok, false);
+        assert.match(c.detail, /image "werk-[^"]+" not found; build it from \.werk\/Containerfile/);
+      });
+    });
+    it('fails on a missing mount path', async () => {
+      await withDir(async ({ dir, env }) => {
+        const c = find(await sandboxChecks(config(withSandbox({ mounts: [{ path: join(dir, 'nope') }] })), dir, env()), 'sandbox agent');
+        assert.equal(c.ok, false);
+        assert.match(c.detail, /mount .*nope does not exist/);
+      });
+    });
+    it('fails without the token and never prints it', async () => {
+      await withDir(async ({ dir, env }) => {
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env({ CLAUDE_CODE_OAUTH_TOKEN: '' })), 'sandbox token');
+        assert.equal(c.ok, false);
+        assert.match(c.detail, /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      });
+    });
+    it('warns about an unset or credential env name', async () => {
+      await withDir(async ({ dir, env }) => {
+        const c = find(await sandboxChecks(config(withSandbox({ env: ['UNSET_X', 'GH_TOKEN'] })), dir, env({ GH_TOKEN: 'ghp_secret' })), 'sandbox agent');
+        assert.equal(c.ok, true);
+        assert.equal(c.warn, true);
+        assert.match(c.detail, /env UNSET_X is not set on the host/);
+        assert.match(c.detail, /env GH_TOKEN gives the sandboxed agent GitHub credentials/);
+        assert.doesNotMatch(c.detail, /ghp_secret/);
+      });
+    });
+    it('warns above 50,000 tracked files only', () => {
+      assert.equal(fileCountCheck(50001).warn, true);
+      assert.match(fileCountCheck(50001).detail, /^50001 tracked files; /);
+      assert.equal(fileCountCheck(50000).warn, undefined);
+      assert.equal(fileCountCheck(50000).detail, '50000 tracked files');
+    });
+    it('adds no check to doctor when no sandbox is used', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'werk-doctor-'));
+      try {
+        mkdirSync(join(dir, '.werk'));
+        writeFileSync(join(dir, '.werk', 'config.toml'), 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n');
+        const names = (await doctor(dir)).map((c) => c.name);
+        assert.ok(!names.some((n) => n === 'container' || n.startsWith('sandbox')));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
   });
 });
