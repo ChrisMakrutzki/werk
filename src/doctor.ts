@@ -2,7 +2,7 @@
 
 import { accessSync, constants, existsSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { type Config, ConfigError, loadConfig } from './config.js';
+import { type Config, ConfigError, loadConfig, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
@@ -53,7 +53,7 @@ function profileChecks(config: Config, root: string): Check[] {
     }
     const words = [firstWord(p.command!), ...(p.resume ? [firstWord(p.resume)] : [])];
     const missing = [...new Set(words)].filter((w) => !executable(w, root));
-    return missing.length ? { name: check, ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: check, ok: true, detail: `command ${words[0]}` };
+    return missing.length ? { name: check, ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: check, ok: true, detail: `command ${words[0]}${p.sandbox !== undefined ? `, sandbox ${p.sandbox}` : ''}` };
   });
 }
 
@@ -172,6 +172,75 @@ async function environmentChecks(root: string): Promise<{ checks: Check[]; ghRea
   return { checks, ghReady: auth.ok };
 }
 
+/** Above this many tracked files a sandboxed container's host fd use is worth a warning. */
+export const SANDBOX_FILE_WARN = 50_000;
+
+export function fileCountCheck(n: number): Check {
+  return n > SANDBOX_FILE_WARN
+    ? { name: 'sandbox files', ok: true, warn: true, detail: `${n} tracked files; a sandboxed container holds a host file descriptor per file it reads until it is removed (apple/container#1097), so run few sandboxed jobs at once` }
+    : { name: 'sandbox files', ok: true, detail: `${n} tracked files` };
+}
+
+const HOST_CREDENTIALS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'SSH_AUTH_SOCK'];
+
+/** Checks for the sandboxes some profile uses; [] when none is. `env` is the environment `container` runs in and the variables are read from. */
+export async function sandboxChecks(config: Config, root: string, env: NodeJS.ProcessEnv = process.env): Promise<Check[]> {
+  const inUse = sandboxesInUse(config);
+  if (!inUse.size) return [];
+  const checks: Check[] = [];
+
+  const container = which('container', env.PATH);
+  let containerOk = false;
+  if (!container) {
+    checks.push({ name: 'container', ok: false, detail: 'container is not on PATH; install Apple container' });
+  } else {
+    try {
+      await run(container, ['system', 'status'], { env });
+      containerOk = true;
+      checks.push({ name: 'container', ok: true, detail: 'container system running' });
+    } catch {
+      checks.push({ name: 'container', ok: false, detail: 'container system is not running; run: container system start' });
+    }
+  }
+
+  for (const [name, profiles] of inUse) {
+    const sandbox = config.sandboxes[name]!;
+    const image = sandboxImage(name, sandbox, root);
+    const problems: string[] = [];
+    const warnings: string[] = [];
+    if (!containerOk) problems.push('container unavailable');
+    else {
+      try {
+        await run(container!, ['image', 'inspect', image], { env });
+      } catch {
+        problems.push(`image "${image}" not found; build it from ${sandbox.containerfile}`);
+      }
+    }
+    for (const m of sandbox.mounts) if (!existsSync(m.path)) problems.push(`mount ${m.path} does not exist`);
+    for (const v of sandbox.env) {
+      if (!env[v]) warnings.push(`env ${v} is not set on the host`);
+      if (HOST_CREDENTIALS.includes(v)) warnings.push(`env ${v} gives the sandboxed agent GitHub credentials; werk pushes from the host`);
+    }
+    const all = [...problems, ...warnings];
+    if (problems.length) checks.push({ name: `sandbox ${name}`, ok: false, detail: all.join('; ') });
+    else checks.push({ name: `sandbox ${name}`, ok: true, ...(warnings.length ? { warn: true } : {}), detail: [`image ${image} (profiles: ${profiles.join(', ')})`, ...warnings].join('; ') });
+  }
+
+  checks.push(
+    env.CLAUDE_CODE_OAUTH_TOKEN
+      ? { name: 'sandbox token', ok: true, detail: 'CLAUDE_CODE_OAUTH_TOKEN is set' }
+      : { name: 'sandbox token', ok: false, detail: 'CLAUDE_CODE_OAUTH_TOKEN is not set; sandboxed agents log in with it (create one with: claude setup-token)' },
+  );
+
+  try {
+    const out = await run('git', ['-C', root, 'ls-files', '-z'], { env: gitEnv() });
+    checks.push(fileCountCheck(out.split('\0').filter(Boolean).length));
+  } catch (e) {
+    checks.push({ name: 'sandbox files', ok: false, detail: (e as Error).message.trim() });
+  }
+  return checks;
+}
+
 export async function doctor(root: string): Promise<Check[]> {
   let config: Config;
   try {
@@ -191,6 +260,8 @@ export async function doctor(root: string): Promise<Check[]> {
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
   checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root));
+
+  checks.push(...(await sandboxChecks(config, root)));
 
   if (config.source.kind === 'fixture') return checks;
   const source = config.source;
