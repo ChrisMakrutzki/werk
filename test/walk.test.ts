@@ -2639,7 +2639,7 @@ describe('findings outside the diff do not block', () => {
   const state = (n: number) => JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8'));
   // Jobs count against the concurrency limit until they end.
   afterEach(() => {
-    for (const n of [90, 91, 92, 93, 94, 95, 96]) if (existsSync(join(root, '.werk', 'state', `${n}.json`))) werk('drop', String(n));
+    for (const n of [90, 91, 92, 93, 94, 95, 96, 97]) if (existsSync(join(root, '.werk', 'state', `${n}.json`))) werk('drop', String(n));
   });
 
   it('a must on an unchanged line counts as approve: ready to merge, on the PR with the marker', () => {
@@ -2652,6 +2652,7 @@ describe('findings outside the diff do not block', () => {
     assert.deepEqual([f[0].to, f[0].outside_diff, f[0].severity], ['pr', true, 'must']);
     assert.equal(state(90).review.verdicts.code, 'approve');
     assert.equal(state(90).review.findings, undefined);
+    assert.deepEqual(ok('status').find((j: any) => j.issue === 90).findings, [{ reviewer: 'code', severity: 'must', file: 'a.ts', line: 40, summary: 'far away', outside_diff: true }]);
     assert.match(spawnSync(process.execPath, [CLI, '-C', root, 'log', '90'], { encoding: 'utf8' }).stdout, /a\.ts:40 \(code\): far away → on the PR \(outside the diff\)$/m);
   });
 
@@ -2681,6 +2682,24 @@ describe('findings outside the diff do not block', () => {
     assert.doesNotMatch(prompt, /far away/);
     assert.equal(entries(92).filter((e) => e.kind === 'finding').length, 1, 'the in-diff finding is journaled at the gate pass, the outside one at the report');
     assert.equal(outsideFindings(92).length, 1);
+    assert.deepEqual(ok('status').find((j: any) => j.issue === 92).findings, [{ reviewer: 'code', severity: 'must', file: 'a.ts', line: 40, summary: 'far away', outside_diff: true }]);
+  });
+
+  it('status lists a blocking approve\'s inside and outside findings, the outside one marked', () => {
+    toReview(97, []);
+    ranges(97, 'a.ts:10-12\n');
+    const r = review(97, [
+      { file: 'a.ts', line: 11, severity: 'should', summary: 'in the hunk' },
+      { file: 'a.ts', line: 40, severity: 'should', summary: 'far away' },
+    ]);
+    assert.equal(r.stage, 'ready-to-merge');
+    assert.deepEqual(ok('status').find((j: any) => j.issue === 97).findings, [
+      { reviewer: 'code', severity: 'should', file: 'a.ts', line: 11, summary: 'in the hunk' },
+      { reviewer: 'code', severity: 'should', file: 'a.ts', line: 40, summary: 'far away', outside_diff: true },
+    ]);
+    const text = spawnSync(process.execPath, [CLI, '-C', root, 'status'], { encoding: 'utf8' }).stdout;
+    assert.match(text, /^ {2}finding \[should\] a\.ts:11 \(code\): in the hunk$/m);
+    assert.match(text, /^ {2}finding \[should\] a\.ts:40 \(code, outside the diff\): far away$/m);
   });
 
   it('three lines of slack count as in the diff, four do not', () => {
