@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
@@ -2539,18 +2539,66 @@ describe('the prompt of a started agent action', () => {
     symlinkSync(victim, file);
   };
 
-  it('is left alone by next while the agent runs, refused by report, and next gives the job up', () => {
-    const a = toBuild(40);
-    ok('started', '40');
-    swap(a.prompt_file);
-    const [b, ...rest] = ok('next', '--only', '40');
+  it('is left alone by next while the agent runs', () => {
+    const a = toBuild(43);
+    ok('started', '43');
+    appendFileSync(a.prompt_file, 'marker\n');
+    const [b, ...rest] = ok('next', '--only', '43');
     assert.equal(rest.length, 0);
     assert.equal(b.stage, 'build');
     assert.equal(b.prompt_file, a.prompt_file);
     assert.equal(b.result_file, a.result_file);
+    assert.match(readFileSync(a.prompt_file, 'utf8'), /marker\n$/);
+  });
+
+  it('is given up by next when the journal says the agent runs and the prompt is a link', () => {
+    const a = toBuild(44);
+    ok('started', '44');
+    swap(a.prompt_file);
+    assert.deepEqual(ok('next', '--only', '44'), []);
+    assert.ok((ok('log', '44') as any[]).some((e) => e.kind === 'abandoned' && e.stage === 'build'));
+    assert.equal(stageOf(44), 'needs-human');
+    const moved = (ok('log', '44') as any[]).filter((e) => e.kind === 'transition').at(-1);
+    assert.equal(moved.event, 'stopped');
+    assert.ok(moved.reason.includes(`${a.prompt_file} is not a regular file`), moved.reason);
     assert.ok(lstatSync(a.prompt_file).isSymbolicLink());
     untouched();
+  });
 
+  for (const whole of [false, true]) {
+    it(`does not count another reviewer's linked prompt in a ${whole ? 'whole-round' : 'reviewer'} report`, () => {
+      const n = whole ? 46 : 45;
+      toReview(n, ['security']);
+      const actions = ok('next', '--only', String(n));
+      const code = actions.find((x: any) => x.reviewer === 'code');
+      const security = actions.find((x: any) => x.reviewer === 'security');
+      ok('started', String(n), '--reviewer', 'code');
+      ok('started', String(n), '--reviewer', 'security');
+      swap(security.prompt_file);
+      write(security.result_file, { verdict: 'approve', findings: [] });
+      write(code.result_file, { verdict: 'approve', findings: [] });
+      const r = ok('report', String(n), ...(whole ? [] : ['--reviewer', 'code']));
+      assert.deepEqual(r.waiting_for, ['security']);
+      assert.equal(r.stage, 'review');
+      const log = ok('log', String(n)) as any[];
+      assert.ok(log.some((e) => e.kind === 'abandoned' && e.stage === 'review' && e.reviewer === 'security'));
+      const rep = log.filter((e) => e.kind === 'report').at(-1);
+      assert.equal(rep.valid, true);
+      assert.deepEqual(rep.waiting_for, ['security']);
+      assert.ok(!log.some((e) => e.kind === 'transition' && e.from === 'review'));
+      assert.equal(stageOf(n), 'review');
+      assert.ok(lstatSync(security.prompt_file).isSymbolicLink());
+      untouched();
+      assert.deepEqual(ok('next', '--only', String(n)), []);
+      assert.equal(stageOf(n), 'needs-human');
+      untouched();
+    });
+  }
+
+  it('is refused by report, and next gives the job up', () => {
+    const a = toBuild(40);
+    ok('started', '40');
+    swap(a.prompt_file);
     write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
     const r = werk('report', '40');
     assert.equal(r.code, 1);

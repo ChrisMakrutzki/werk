@@ -410,10 +410,16 @@ class PromptGivenUp extends Error {
 
 /**
  * Writes an agent action's prompt, unless the action is running (the journal says so, or the caller does): then the file stays as it is.
- * An action that ran before and whose prompt path is not a regular file is given up (`PromptGivenUp`), not replaced.
+ * An action the caller runs (`running.files`) keeps its prompt whatever it is; the caller's report handles it. An action running only per the
+ * journal, or one that ran before, whose prompt path is not a regular file is given up (`PromptGivenUp`), not replaced.
  */
 function writePrompt(running: Running, job: Job, stage: Stage, reviewer: string | undefined, prompt_file: string, result_file: string, prompt: string): void {
-  if (running.files?.has(result_file) || running.journal.has(actionKey(job.issue, stage, reviewer))) return;
+  if (running.files?.has(result_file)) return;
+  if (running.journal.has(actionKey(job.issue, stage, reviewer))) {
+    const at = lstatSync(prompt_file, { throwIfNoEntry: false });
+    if (at && !at.isFile()) throw new PromptGivenUp(stage, reviewer, prompt_file);
+    return;
+  }
   if (startedSinceClaim(running.entries, job.issue, stage, reviewer)) {
     const at = lstatSync(prompt_file, { throwIfNoEntry: false });
     if (at && !at.isFile()) throw new PromptGivenUp(stage, reviewer, prompt_file);
@@ -423,7 +429,7 @@ function writePrompt(running: Running, job: Job, stage: Stage, reviewer: string 
 
 /**
  * `running`: what `next` read from the journal, and the result files of the agent actions the caller runs. The prompt of a running
- * action is left as it is; one that ran before and has a non-regular file at its prompt path throws `PromptGivenUp`.
+ * action is left as it is, unless it is running only per the journal (or ran before) and its prompt path holds a non-regular file: that throws `PromptGivenUp`.
  * `only`: a review's reviewer, the one action to build.
  */
 async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string): Promise<Action[]> {
@@ -904,6 +910,15 @@ function refuseNonRegularPrompt(ctx: Ctx, job: Job, stage: Stage, reviewer?: str
   throw new Error(`${error}: an agent may have replaced it, so #${job.issue} ${stage}${reviewer ? ` (${reviewer})` : ''} is given up and its result is not read. Remove it, then run werk next`);
 }
 
+/** Like `refuseNonRegularPrompt`, for another reviewer whose result a report is about to read: journals `abandoned` and returns true instead of throwing. */
+function giveUpNonRegularPrompt(ctx: Ctx, job: Job, reviewer: string): boolean {
+  const prompt_file = ctx.store.promptFile(job.issue, 'review', reviewer, job.worktree); // re-checks the folder
+  const at = lstatSync(prompt_file, { throwIfNoEntry: false });
+  if (!at || at.isFile()) return false;
+  ctx.journal.append(job.issue, { kind: 'abandoned', stage: 'review', reviewer, error: `${prompt_file} is not a regular file` });
+  return true;
+}
+
 /** Reads the pending reviewers' result files and reports them; a check's report carries no usage (nothing ran as an agent). */
 async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: boolean): Promise<ReportOutcome> {
   const n = job.issue;
@@ -924,6 +939,10 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     if (!lstatSync(file, { throwIfNoEntry: false })) {
       if (name === opts.reviewer) errors.push(`${name}: result file ${file} does not exist`);
       else missing.push(name);
+      continue;
+    }
+    if (ctx.config.reviewers.find((x) => x.name === name)?.check === undefined && giveUpNonRegularPrompt(ctx, job, name)) {
+      missing.push(name);
       continue;
     }
     const r = readResult(file, 'review');
