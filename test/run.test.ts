@@ -1362,10 +1362,21 @@ describe('werk run, sandboxed profiles', () => {
       await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
       assert.ok(existsSync(markerFile(7, 'intake')));
       const pid = Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'));
+      const envFile = execs().find((c) => c.at(-1)!.includes('stub-claude'))![2]!;
+      const port = Number(/^HTTPS_PROXY=http:\/\/127\.0\.0\.1:(\d+)$/m.exec(envs().find((e) => e.file === envFile)!.content)![1]);
+      const connects = (): Promise<string> =>
+        new Promise((res) => {
+          const socket = connect({ host: '127.0.0.1', port });
+          socket.once('connect', () => (socket.destroy(), res('connected')));
+          socket.once('error', (e: NodeJS.ErrnoException) => res(e.code ?? String(e)));
+        });
+      assert.equal(await connects(), 'connected', 'the proxy of this process listens');
       child.kill('SIGTERM');
       const r = await exited;
       assert.equal(r.code, 143, r.err);
       assert.equal(r.out, '');
+      assert.equal(await connects(), 'ECONNREFUSED', 'no proxy outlives the process');
+      assert.ok(!existsSync(envFile), 'its env file is removed');
       assert.ok(!journal().some((e) => e.kind === 'report'));
       assert.ok(gone(pid), 'the agent is gone');
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
