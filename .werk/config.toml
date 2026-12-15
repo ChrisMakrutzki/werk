@@ -37,7 +37,7 @@ done = "Done"
 rejected = "Rejected"
 
 [gate]
-command = "[ -d node_modules ] || npm ci --silent; npm test"  # the project's checks, run in the worktree; exit 0 passes
+command = "[ -f node_modules/.package-lock.json ] || npm ci --silent; npm test"  # the project's checks, run in the worktree; exit 0 passes
 timeout = "20m"                      # WERK_ISSUE is set while it runs
 
 [limits]

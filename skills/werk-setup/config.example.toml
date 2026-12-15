@@ -47,7 +47,7 @@ timeout = "20m"                      # WERK_ISSUE is set while it runs
 
 [verify]                             # optional: evidence that the tests catch the change (fix and feature jobs)
 # tests = ["**/*.test.*", "**/*.spec.*", "**/*_test.*", "**/test_*.*", "**/__tests__/**", "test/**", "tests/**"]   # globs for test files; these are the defaults
-# repro = "[ -d node_modules ] || npm ci --silent; npm test"   # run on the base commit with the branch's test files in place; it must fail there. {files}: those test files. Unset: no reproduction check
+# repro = "[ -f node_modules/.package-lock.json ] || npm ci --silent; npm test"   # run on the base commit with the branch's test files in place; it must fail there. {files}: those test files. Unset: no reproduction check
 # mutation = 'npx stryker run --mutate "$(echo {files} | tr " " ",")" && node scripts/stryker-to-werk.mjs {ranges} {out}'   # mutation-tests the lines a fix or feature branch changed, on a detached checkout of the gated head. {files}: the changed non-test files; {ranges}: a file of `path:start-end` lines; {out}: where the command writes {"mutants": N, "survived": [{"file", "line", "description"}]}. Survivors send the job back to build. Unset: no mutation testing
 # timeout = "10m"                    # default: gate.timeout; WERK_ISSUE and WERK_VERIFY=repro or WERK_VERIFY=mutation are set while it runs
 

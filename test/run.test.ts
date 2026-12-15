@@ -2,10 +2,10 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug } from '../src/config.js';
@@ -28,7 +28,11 @@ case "$name" in
     else
       echo '{"verdict":"accept","type":"feature","slug":"thing","risk":"low"}' > "$result"
     fi ;;
-  spec) echo '{"spec_markdown":"# Spec"}' > "$result" ;;
+  spec)
+    for d in claude verify; do
+      if [ -e "$FIXTURE/link-$d" ]; then rm -rf "$(dirname "$result")/$d"; ln -s "$(cat "$FIXTURE/link-$d")" "$(dirname "$result")/$d"; fi
+    done
+    echo '{"spec_markdown":"# Spec"}' > "$result" ;;
   build)
     # A marker file holding an issue number applies only to that issue's build.
     scoped() { [ ! -s "$FIXTURE/$1" ] || echo "$result" | grep -q "#$(cat "$FIXTURE/$1")/"; }
@@ -283,7 +287,7 @@ function setup(cfg = config()) {
 
 /** Extra variables for the next werk processes; reset after each test. */
 let extraEnv: Record<string, string> = {};
-const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), WERK_PAL_POLL_MS: '50', ...extraEnv });
+const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, PAL_LOG: palLog, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, WERK_PAL_POLL_MS: '50', ...extraEnv });
 
 function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -314,8 +318,15 @@ const palSetup = () => {
 const sessions = (n: number): string | undefined =>
   (JSON.parse(readFileSync(join(root, '.werk', 'state', `${n}.json`), 'utf8')) as { sessions?: Record<string, string> }).sessions?.build;
 
-beforeEach(() => setup());
+let cacheRoot: string;
+/** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
+const cache = (n: number, f: string) => join(cacheRoot, 'werk', repoSlug(root), String(n), f);
+beforeEach(() => {
+  cacheRoot = mkdtempSync(join(tmpdir(), 'werk-cache-'));
+  setup();
+});
 afterEach(() => {
+  rmSync(cacheRoot, { recursive: true, force: true });
   extraEnv = {};
   for (const p of procs.splice(0)) p.kill('SIGKILL');
   rmSync(root, { recursive: true, force: true });
@@ -831,11 +842,12 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(stubCalls('intake'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started'));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
-    assert.ok(!existsSync(state(7, 'container.intake.env')));
+    assert.ok(!existsSync(cache(7, 'container.intake.env')));
     assert.deepEqual(networks(), []);
     assert.equal(execs().length, 0, 'nothing ran after the probe');
   };
   const state = (n: number, f: string) => join(root, '.werk', 'state', String(n), f);
+  const noStateEnvs = (n: number) => assert.deepEqual(readdirSync(join(root, '.werk', 'state', String(n))).filter((f) => /^container.*\.env$/.test(f)), []);
   const bind = (p: string, ro = false) => `type=bind,source=${p},target=${p}${ro ? ',readonly' : ''}`;
   const sleepUntil = async (ok: () => boolean) => {
     for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 100));
@@ -868,7 +880,7 @@ describe('werk run, sandboxed profiles', () => {
     }
     for (const stg of ['intake', 'spec']) {
       const ex = execs().filter((c) => c[c.indexOf('-w') + 2] === name(7, `-${stg}`));
-      assert.deepEqual(ex.map((c) => c.slice(0, 8)), [['exec', '--env-file', state(7, `container.${stg}.env`), '-w', root, name(7, `-${stg}`), 'sh', '-c']]);
+      assert.deepEqual(ex.map((c) => c.slice(0, 8)), [['exec', '--env-file', cache(7, `container.${stg}.env`), '-w', root, name(7, `-${stg}`), 'sh', '-c']]);
       assert.match(ex[0]!.at(-1)!, /^stub-agent /);
     }
     assert.deepEqual(deleted().filter((n) => n !== name(7)), [name(7, '-intake'), name(7, '-spec')], 'each one-shot is deleted when its exec ends');
@@ -887,7 +899,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.deepEqual(networks(), [name(7)]);
     for (const c of [...shots, up!]) assert.equal(c[c.indexOf('--network') + 1], name(7));
 
-    const envFile = state(7, 'container.env');
+    const envFile = cache(7, 'container.env');
     const ex = execs();
     const setupCalls = ex.filter((c) => c.at(-1)!.startsWith('echo setup'));
     assert.deepEqual(setupCalls, [['exec', '--env-file', envFile, '-w', wt, name(7), 'sh', '-c', 'echo setup >> "$FIXTURE/setup.log"']]);
@@ -1051,7 +1063,7 @@ describe('werk run, sandboxed profiles', () => {
         assert.equal(runD().length, 1);
         assert.equal(execs().length, 1, 'the gate');
         assert.equal(execs()[0]![execs()[0]!.indexOf('-w') + 1], worktree(7));
-        const env = readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8');
+        const env = readFileSync(cache(7, 'container.env'), 'utf8');
         assert.ok(!env.includes('CLAUDE_CODE_OAUTH_TOKEN'));
         assert.match(env, /^GIT_AUTHOR_NAME=Ada Lovelace$/m);
         assert.match(env, /^HTTP_PROXY=/m);
@@ -1061,7 +1073,7 @@ describe('werk run, sandboxed profiles', () => {
         palSandboxed(true, 'pal-sandbox-configured');
         addIssue(7);
         assert.equal(werk('run').code, 0);
-        assert.ok(!readFileSync(join(root, '.werk', 'state', '7', 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
+        assert.ok(!readFileSync(cache(7, 'container.env'), 'utf8').includes('CLAUDE_CODE_OAUTH_TOKEN'));
         assert.ok(!envs().some((e) => e.content.includes(TOKEN)));
       });
 
@@ -1178,7 +1190,7 @@ describe('werk run, sandboxed profiles', () => {
     const jobRuns = probes(name(7)).length;
     assert.ok(jobRuns >= 2 && jobRuns <= runs, `${jobRuns} probes in ${runs} runs`);
     assert.equal(verb('network', 'create').length, 1, 'the network is reused');
-    const writes = envs().filter((e) => e.file === state(7, 'container.env'));
+    const writes = envs().filter((e) => e.file === cache(7, 'container.env'));
     assert.ok(writes.length >= jobRuns, 'every exec of the job container carries the env file');
     const ports = new Set(writes.map((e) => /^HTTPS_PROXY=http:\/\/127\.0\.0\.1:(\d+)$/m.exec(e.content)![1]));
     assert.ok(ports.size >= 2, `the env file is rewritten with each run's proxy port: ${[...ports]}`);
@@ -1221,9 +1233,16 @@ describe('werk run, sandboxed profiles', () => {
     for (const c of all.filter((c) => c[0] === 'run')) assert.ok(!c.includes('--env-file'), c.join(' '));
     for (const c of probes()) assert.ok(!c.includes('--env-file'), c.join(' '));
     for (const c of execs()) assert.ok(c.includes('--env-file'), c.join(' '));
-    assert.ok(existsSync(state(7, 'container.env')), 'the job container keeps its env file');
-    assert.ok(!existsSync(state(7, 'container.intake.env')) && !existsSync(state(7, 'container.spec.env')), 'a one-shot removes its own');
+    assert.ok(existsSync(cache(7, 'container.env')), 'the job container keeps its env file');
+    assert.ok(!existsSync(cache(7, 'container.intake.env')) && !existsSync(cache(7, 'container.spec.env')), 'a one-shot removes its own');
     assert.ok(existsSync(state(7, 'claude')));
+    assert.ok(envs().length > 0);
+    for (const e of envs()) {
+      assert.ok(!e.file.startsWith(root), `${e.file} is outside the main checkout`);
+      assert.equal(e.mode, '600');
+      assert.equal(statSync(dirname(e.file)).mode & 0o777, 0o700);
+    }
+    noStateEnvs(7);
   });
 
   it('on SIGTERM during a sandboxed build removes the container, its volume, its network and env file; a later run starts again', async () => {
@@ -1234,13 +1253,14 @@ describe('werk run, sandboxed profiles', () => {
     const exited = new Promise<number | null>((r) => child.on('close', (code) => r(code)));
     await sleepUntil(() => existsSync(join(fixture, 'build.pid')));
     assert.ok(existsSync(join(fixture, 'build.pid')), 'the build runs in the container');
-    assert.ok(existsSync(state(7, 'container.env')));
+    assert.ok(existsSync(cache(7, 'container.env')));
     child.kill('SIGTERM');
     assert.equal(await exited, 143);
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
-    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.ok(!existsSync(cache(7, 'container.env')));
+    noStateEnvs(7);
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
     assert.equal(stage(7), 'build');
@@ -1268,7 +1288,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.deepEqual(networks(), []);
-    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.ok(!existsSync(cache(7, 'container.env')));
     const order = calls().map((c) => c.join(' '));
     const last = (pre: string) => order.map((l, i) => (l.startsWith(pre) ? i : -1)).filter((i) => i >= 0).at(-1)!;
     assert.ok(last(`delete --force ${name(7)}`) < last('volume delete') && last('volume delete') < last('network delete'), 'container, volume, network');
@@ -1285,12 +1305,33 @@ describe('werk run, sandboxed profiles', () => {
     const steps = (JSON.parse(dry.out) as { steps: string[] }).steps;
     assert.equal(steps[0], `remove container ${name(7)}`);
     assert.equal(calls().length, before);
+    writeFileSync(state(7, 'container.env'), 'old');
     const r = werk('drop', '7');
     assert.equal(r.code, 0, r.err);
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.equal(stage(7), undefined);
+    assert.ok(!existsSync(state(7, 'container.env')), 'the legacy env file is gone');
+    assert.ok(!existsSync(cache(7, 'container.env')) && !existsSync(dirname(cache(7, 'container.env'))), 'the env file and its empty folder are gone');
+  });
+
+  for (const dir of ['claude', 'verify']) it(`refuses a build whose ${dir} dir is a symlink, mounting nothing`, () => {
+    const outside = mkdtempSync(join(tmpdir(), 'werk-outside-'));
+    try {
+      addIssue(7);
+      writeFileSync(join(fixture, `link-${dir}`), outside);
+      const r = werk('run');
+      assert.equal(r.code, 1, r.err);
+      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, dir)} is not a directory owned by you`), r.err);
+      assert.equal(runD().length, 0);
+      assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+      assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+      assert.deepEqual(networks(), []);
+      assert.deepEqual(readdirSync(outside), []);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it('aborts when the probe connects to the internet directly, naming apple/container#2062, and leaves nothing behind', () => {
@@ -1315,7 +1356,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
-    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.ok(!existsSync(cache(7, 'container.env')));
     assert.equal(verb('volume', 'delete').length, 1);
     assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 0, 'setup never ran');
   });
@@ -1425,7 +1466,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
-    assert.ok(!existsSync(state(7, 'container.env')));
+    assert.ok(!existsSync(cache(7, 'container.env')));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
   });
@@ -1466,7 +1507,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('gate.calls'), '7:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
+    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
     tokenBlankedAfterEnvFile(GATE);
     assert.equal(runD().length, 1, 'werk run starts the container once for the gate action and the agents');
   });
@@ -1479,7 +1520,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(content('check.calls'), '7:size:[]\n');
-    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
+    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', cache(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
     tokenBlankedAfterEnvFile(CHECK);
   });
 
@@ -1547,7 +1588,7 @@ describe('werk run, sandboxed profiles', () => {
       toGate(7);
       assert.equal(werk('gate', '7').code, 0);
       assert.equal(runD().length, 1);
-      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(state(7, 'container.env'), 'utf8'))![1]!);
+      const url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileSync(cache(7, 'container.env'), 'utf8'))![1]!);
       return { host: url.hostname, port: Number(url.port) };
     };
     const listen = (host: string, port: number): Promise<Server> =>
@@ -1562,11 +1603,12 @@ describe('werk run, sandboxed profiles', () => {
       // The werk gate process has exited, so its proxy is gone; a listener on the port stands in for a live `werk run`.
       const s = await listen(host, port);
       try {
-        writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
+        writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
         const c = werk('check', '7', '--reviewer', 'size');
         assert.equal(c.code, 0, c.err);
         assert.equal(runD().length, 1);
-        assert.equal(readFileSync(state(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+        assert.equal(readFileSync(cache(7, 'container.env'), 'utf8'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
         assert.equal(content('check.calls'), 'size\n');
       } finally {
         s.close();
@@ -1575,11 +1617,12 @@ describe('werk run, sandboxed profiles', () => {
 
     it('whose proxy died gets a proxy and env file of its own, with no second container', () => {
       const { host, port } = withCheck();
-      writeFileSync(state(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
+      mkdirSync(dirname(cache(7, 'container.env')), { recursive: true });
+      writeFileSync(cache(7, 'container.env'), `HTTP_PROXY=http://${host}:${port}\nMARK=1\n`);
       const c = werk('check', '7', '--reviewer', 'size');
       assert.equal(c.code, 0, c.err);
       assert.equal(runD().length, 1, 'the container is not created again');
-      const env = readFileSync(state(7, 'container.env'), 'utf8');
+      const env = readFileSync(cache(7, 'container.env'), 'utf8');
       assert.ok(!env.includes('MARK=1'), 'the env file is rewritten');
       assert.match(env, /^HTTP_PROXY=http:\/\/[^:]+:\d+$/m);
       assert.equal(content('check.calls'), 'size\n');

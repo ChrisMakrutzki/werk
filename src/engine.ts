@@ -16,7 +16,7 @@ import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
-import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
+import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
@@ -1089,7 +1089,15 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
   const command = verify.repro!.replaceAll('{files}', () => files.map(shellQuote).join(' '));
   const target = jobContainer(ctx, n);
   // A container that predates the verify mount may run without the dir; the probe below then names the fix.
-  if (target) mkdirSync(verifyDir(ctx.root, n), { recursive: true });
+  if (target) {
+    try {
+      ensureOwnDir(verifyDir(ctx.root, n));
+    } catch (e) {
+      const reason = `could not prepare the verify dir: ${(e as Error).message}`;
+      ctx.journal.append(n, { kind: 'repro', reproduced: false, files: [], duration_ms: Date.now() - t0, reason });
+      return { reason, log: '' };
+    }
+  }
   const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) }, target ? verifyDir(ctx.root, n) : undefined);
   let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
@@ -1145,7 +1153,8 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   const logFile = join(dir, 'mutation.log');
   const shown = (p: string) => relative(ctx.root, p) || p;
   try {
-    mkdirSync(exchange, { recursive: true });
+    if (target) ensureOwnDir(exchange);
+    else mkdirSync(exchange, { recursive: true });
     writeFileNoFollow(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
     rmSync(outFile, { force: true });
   } catch (e) {
