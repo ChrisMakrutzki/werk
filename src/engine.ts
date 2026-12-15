@@ -4,6 +4,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
+import { parse as parseToml } from 'smol-toml';
 import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
@@ -106,6 +107,43 @@ export function readPalSandbox(root: string): PalSandboxStatus {
     } catch {
       return palSandboxStatus({ ok: false, result: null, error: (e as Error).message });
     }
+  }
+}
+
+/** The `[sandbox]` fields of pal's config that werk compares in `werk doctor`. */
+export interface PalSandboxConfig {
+  image?: string;
+  env: string[];
+}
+
+function palSandboxFields(sandbox: unknown): PalSandboxConfig | null {
+  if (sandbox === null || typeof sandbox !== 'object') return null;
+  const { image, env } = sandbox as { image?: unknown; env?: unknown };
+  const hasImage = typeof image === 'string';
+  const hasEnv = Array.isArray(env) && env.every((e) => typeof e === 'string');
+  if (!hasImage && !hasEnv) return null;
+  return { ...(hasImage ? { image } : {}), env: hasEnv ? (env as string[]) : [] };
+}
+
+/** Pal's `[sandbox]` image and env: from `pal host --json` when it reports them, else the main checkout's `.pal/config.toml`. Null when neither has them; never throws. */
+export function readPalSandboxConfig(root: string, env: NodeJS.ProcessEnv = process.env): PalSandboxConfig | null {
+  try {
+    const out = execFileSync('pal', ['-C', root, 'host', '--json'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], env: gitEnv(env) });
+    const j = JSON.parse(out) as { ok?: boolean; result?: { sandbox?: unknown } | null };
+    if (j.ok === true) {
+      const fromHost = palSandboxFields(j.result?.sandbox);
+      if (fromHost !== null) return fromHost;
+    }
+  } catch {
+    // fall back to the file
+  }
+  try {
+    const toml = parseToml(readFileSync(join(root, '.pal', 'config.toml'), 'utf8')) as { sandbox?: unknown };
+    if (toml.sandbox === null || typeof toml.sandbox !== 'object') return null;
+    const { image, env: names } = toml.sandbox as { image?: unknown; env?: unknown };
+    return { ...(typeof image === 'string' ? { image } : {}), env: Array.isArray(names) ? names.filter((n): n is string => typeof n === 'string') : [] };
+  } catch {
+    return null;
   }
 }
 
