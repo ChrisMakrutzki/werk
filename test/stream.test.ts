@@ -32,9 +32,21 @@ describe('stream: readable lines', () => {
     assert.equal(tool[0]!.text, `Bash ${'y'.repeat(195)}…`, 'name and summary are cut together');
   });
 
+  it('keeps the line breaks of a multi-line tool call visible as a separator', () => {
+    const lines = readable(assistant({ type: 'tool_use', name: 'Bash', input: { command: "cat >> a.js <<'EOF'\nexport const x = 1;\r\nEOF" } }));
+    assert.deepEqual(lines, [{ kind: 'tool', text: "Bash cat >> a.js <<'EOF' ⏎ export const x = 1; ⏎ EOF" }]);
+    const out = formatLine(lines[0]!, new Date(2026, 0, 2, 3, 4, 5));
+    assert.doesNotMatch(out, /[\u0000-\u001f\u007f-\u009f]/);
+    assert.match(out, / ⏎ export const x = 1; ⏎ EOF/);
+    const long = readable(assistant({ type: 'tool_use', name: 'Bash', input: { command: `${'a'.repeat(100)}\n${'b'.repeat(200)}` } }));
+    assert.equal(long[0]!.text, `Bash ${'a'.repeat(100)} ⏎ ${'b'.repeat(200 - 5 - 100 - 3)}…`, 'separators count towards the cut');
+  });
+
   it('gives the first line of a tool result that is an error, and nothing for others', () => {
     const user = (...content: unknown[]) => ({ type: 'user', message: { content } });
     assert.deepEqual(readable(user({ type: 'tool_result', is_error: true, content: 'boom\nmore' })), [{ kind: 'error', text: 'boom' }]);
+    assert.deepEqual(readable(user({ type: 'tool_result', is_error: true, content: 'boom\r\nmore' })), [{ kind: 'error', text: 'boom' }]);
+    assert.deepEqual(readable(user({ type: 'tool_result', is_error: true, content: 'a\rb' })), [{ kind: 'error', text: 'a' }]);
     assert.deepEqual(readable(user({ type: 'tool_result', is_error: true, content: [{ type: 'text', text: 'bad\nworse' }] })), [{ kind: 'error', text: 'bad' }]);
     assert.deepEqual(readable(user({ type: 'tool_result', content: 'fine' })), []);
   });

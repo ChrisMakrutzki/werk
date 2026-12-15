@@ -71,7 +71,7 @@ export function toolCalls(e: Obj): { name: string; summary: string; key: string 
 
 function firstLine(content: unknown): string {
   const text = typeof content === 'string' ? content : Array.isArray(content) ? content.filter(isObj).map((c) => str(c.text) ?? '').join('\n') : '';
-  return text.split('\n')[0] ?? '';
+  return text.split(/\r\n|\r|\n/)[0] ?? '';
 }
 
 /** The readable lines of one event: at most one per content block. Other event types give none. */
@@ -83,7 +83,7 @@ export function readable(e: Obj): Line[] {
       if (b.type === 'text') out.push({ kind: 'say', text: cut((str(b.text) ?? '').replace(/\r?\n/g, ' ')) });
       else if (b.type === 'tool_use') {
         const name = str(b.name) ?? '';
-        out.push({ kind: 'tool', text: cut(`${name} ${toolSummary(name, b.input)}`) });
+        out.push({ kind: 'tool', text: cut(`${name} ${toolSummary(name, b.input)}`.replace(/\r\n|\r|\n/g, ' ⏎ ')) });
       }
     }
     return out;
