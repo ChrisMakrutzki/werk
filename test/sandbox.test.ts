@@ -1,15 +1,15 @@
 // `werk sandbox build`: the argv plan, the CLI against a fake `container`, and the shipped files.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, verifyDir, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -204,6 +204,53 @@ describe('shipped sandbox files', () => {
   });
 });
 
+describe('ensureOwnDir', () => {
+  it('creates a missing dir and accepts a real one', () => {
+    const d = join(root, 'a');
+    ensureOwnDir(d);
+    assert.ok(existsSync(d));
+    ensureOwnDir(d);
+  });
+  it('refuses a symlink, a dangling symlink and a file, without following the link', () => {
+    const target = join(root, 'target');
+    mkdirSync(target);
+    symlinkSync(target, join(root, 'link'));
+    assert.throws(() => ensureOwnDir(join(root, 'link')), SandboxRefusal);
+    symlinkSync(join(root, 'nowhere'), join(root, 'dangling'));
+    assert.throws(() => ensureOwnDir(join(root, 'dangling')), SandboxRefusal);
+    assert.ok(!existsSync(join(root, 'nowhere')), 'nothing created through the link');
+    writeFileSync(join(root, 'file'), '');
+    assert.throws(() => ensureOwnDir(join(root, 'file')), /not a directory owned by you/);
+  });
+});
+
+describe('startJobContainer', () => {
+  it('refuses a symlinked git hooks dir before any container run', async () => {
+    const repo = join(root, 'repo');
+    mkdirSync(repo);
+    execFileSync('git', ['init', '-q', repo]);
+    execFileSync('git', ['-C', repo, 'config', 'user.name', 'Ada']);
+    execFileSync('git', ['-C', repo, 'config', 'user.email', 'ada@example.com']);
+    const outside = join(root, 'outside');
+    mkdirSync(outside);
+    rmSync(join(repo, '.git', 'hooks'), { recursive: true, force: true });
+    symlinkSync(outside, join(repo, '.git', 'hooks'));
+    const log = join(root, 'container.log');
+    mkdirSync(join(root, 'bin'));
+    writeFileSync(
+      join(root, 'bin', 'container'),
+      `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) exit 1;;\nesac\n`,
+    );
+    chmodSync(join(root, 'bin', 'container'), 0o755);
+    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+    const cfg = withSandboxes({ box: {} });
+    await assert.rejects(startJobContainer({ root: repo, config: cfg, sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env), (e: Error) => e instanceof SandboxRefusal && e.message.includes(join(repo, '.git', 'hooks')));
+    assert.ok(!/^run /m.test(readFileSync(log, 'utf8')), 'no container run');
+    assert.deepEqual(readdirSync(outside), []);
+    assert.ok(!existsSync(envFilePath(repo, 7, undefined, env)));
+  });
+});
+
 describe('container names', () => {
   it('derive from the project root, shared with the image name', () => {
     assert.equal(repoSlug('/home/me/My Repo!'), 'my-repo-');
@@ -213,8 +260,10 @@ describe('container names', () => {
     assert.equal(networkName('/p/My Repo', 7), containerName('/p/My Repo', 7));
     const box = withSandboxes({ box: {} }).sandboxes.box!;
     assert.equal(sandboxImage('box', box, '/p/My Repo'), `werk-${repoSlug('/p/My Repo')}`);
-    assert.equal(envFilePath('/p/werk', 7), '/p/werk/.werk/state/7/container.env');
-    assert.equal(envFilePath('/p/werk', 7, 'spec'), '/p/werk/.werk/state/7/container.spec.env');
+    assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: '/c' }), '/c/werk/werk/7/container.env');
+    assert.equal(envFilePath('/p/werk', 7, 'spec', { XDG_CACHE_HOME: '/c' }), '/c/werk/werk/7/container.spec.env');
+    assert.equal(envFilePath('/p/werk', 7, undefined, { XDG_CACHE_HOME: 'rel' }), envFilePath('/p/werk', 7, undefined, {}));
+    if (process.platform === 'darwin') assert.equal(envFilePath('/p/werk', 7, undefined, {}), join(homedir(), 'Library', 'Caches', 'werk', 'werk', '7', 'container.env'));
     assert.equal(claudeConfigDir('/p/werk', 7), '/p/werk/.werk/state/7/claude');
   });
 });

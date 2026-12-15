@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { connect, createServer } from 'node:net';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
 import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.js';
@@ -109,8 +110,27 @@ export const claudeConfigDir = (root: string, issue: number): string => join(res
 /** The job's folder the container may write: base checkouts and mutation files for repro and mutation runs; mounted at the same path. */
 export const verifyDir = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'verify');
 
-/** The env file of the job container, or of a one-shot's stage. */
-export const envFilePath = (root: string, issue: number, stage?: string): string => join(resolve(root), '.werk', 'state', String(issue), stage ? `container.${stage}.env` : 'container.env');
+/** The per-user cache folder: `$XDG_CACHE_HOME` when absolute, else `~/Library/Caches` on darwin, else `~/.cache`. */
+function cacheDir(env: NodeJS.ProcessEnv): string {
+  const xdg = env.XDG_CACHE_HOME;
+  if (xdg && isAbsolute(xdg)) return xdg;
+  return process.platform === 'darwin' ? join(homedir(), 'Library', 'Caches') : join(homedir(), '.cache');
+}
+
+/** The env file of the job container, or of a one-shot's stage; outside the main checkout, which every one-shot mounts. */
+export const envFilePath = (root: string, issue: number, stage?: string, env: NodeJS.ProcessEnv = process.env): string =>
+  join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : 'container.env');
+
+/** Creates `path` as a plain directory when missing, then refuses unless it is a real directory (no link followed) owned by the user. */
+export function ensureOwnDir(path: string): void {
+  try {
+    mkdirSync(path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+  }
+  const st = lstatSync(path);
+  if (!st.isDirectory() || st.uid !== process.getuid!()) throw new SandboxRefusal(`${path} is not a directory owned by you; refusing to mount it`);
+}
 
 /**
  * The env file's content: exactly the keys a sandboxed agent gets, and nothing else from the host. `host` is werk's
@@ -144,9 +164,13 @@ export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.Proce
   return pairs.map(([k, v]) => `${k}=${v}\n`).join('');
 }
 
-/** Writes an env file created with mode 0600 (never widened and narrowed after), replacing any earlier one. */
+/** Writes an env file created with mode 0600 (never widened and narrowed after), replacing any earlier one, in a 0700 folder owned by the user. */
 export function writeEnvFile(file: string, content: string): void {
-  mkdirSync(dirname(file), { recursive: true });
+  const dir = dirname(file);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const st = lstatSync(dir);
+  if (!st.isDirectory() || st.uid !== process.getuid!()) throw new SandboxRefusal(`${dir} is not a directory owned by you; refusing to write the env file there`);
+  if ((st.mode & 0o077) !== 0) chmodSync(dir, 0o700);
   rmSync(file, { force: true });
   writeFileSync(file, content, { mode: 0o600, flag: 'wx' });
 }
@@ -245,7 +269,7 @@ const firstLine = (e: unknown): string => (e instanceof ExecError ? e.stderr.tri
 export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env, withToken = true): Promise<void> {
   const configDir = claudeConfigDir(root, issue);
   const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir, proxyUrl, withToken);
-  mkdirSync(configDir, { recursive: true });
+  ensureOwnDir(configDir);
   writeEnvFile(file, content);
 }
 
@@ -488,10 +512,19 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
   else {
     for (const w of [await deleteContainer(bin, name, env), await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
   }
+  const file = envFilePath(root, issue, undefined, env);
+  for (const f of [file, join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
+    try {
+      rmSync(f, { force: true });
+    } catch (e) {
+      warnings.push(`could not remove ${f}: ${(e as Error).message}`);
+    }
+  }
   try {
-    rmSync(envFilePath(root, issue), { force: true });
+    rmdirSync(dirname(file));
   } catch (e) {
-    warnings.push(`could not remove ${envFilePath(root, issue)}: ${(e as Error).message}`);
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT' && code !== 'ENOTEMPTY') warnings.push(`could not remove ${dirname(file)}: ${(e as Error).message}`);
   }
   return warnings;
 }
@@ -533,7 +566,7 @@ export interface JobStart {
 export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<{ hostOpen: boolean }> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
-  const envFile = envFilePath(o.root, o.issue);
+  const envFile = envFilePath(o.root, o.issue, undefined, env);
   const name = containerName(o.root, o.issue);
   const volume = volumeName(o.root, o.issue);
   const fail = async (reason: string, foreign = false): Promise<never> => {
@@ -542,7 +575,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
   };
 
   await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
-  mkdirSync(verifyDir(o.root, o.issue), { recursive: true });
+  mkdirSync(dirname(verifyDir(o.root, o.issue)), { recursive: true });
   const state = await containerState(bin, name, env);
   let net: JobNetwork;
   try {
@@ -572,9 +605,10 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
     } catch {
       // not a git worktree (fixture)
     }
-    if (commonDir !== undefined) for (const d of ['hooks', 'info']) mkdirSync(join(commonDir, d), { recursive: true });
-
     try {
+      if (commonDir !== undefined) for (const d of ['hooks', 'info']) ensureOwnDir(join(commonDir, d));
+      ensureOwnDir(claudeConfigDir(o.root, o.issue));
+      ensureOwnDir(verifyDir(o.root, o.issue));
       const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue), verifyDir: verifyDir(o.root, o.issue) });
       await run(bin, argv, { env });
     } catch (e) {
@@ -621,7 +655,7 @@ async function proxyAlive(envFile: string): Promise<boolean> {
  */
 export async function readyJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const bin = containerBin(env);
-  if ((await containerState(bin, containerName(o.root, o.issue), env)) === 'running' && (await proxyAlive(envFilePath(o.root, o.issue)))) return;
+  if ((await containerState(bin, containerName(o.root, o.issue), env)) === 'running' && (await proxyAlive(envFilePath(o.root, o.issue, undefined, env)))) return;
   await startJobContainer(o, env);
 }
 
@@ -641,7 +675,7 @@ export interface PreparedOneShot {
 export async function prepareOneShot(o: { root: string; config: Config; sandboxName: string; issue: number; stage: string; command: string }, env: NodeJS.ProcessEnv = process.env): Promise<PreparedOneShot> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
-  const envFile = envFilePath(o.root, o.issue, o.stage);
+  const envFile = envFilePath(o.root, o.issue, o.stage, env);
   const name = oneShotName(o.root, o.issue, o.stage);
   const network = networkName(o.root, o.issue);
   await checkEnvFile(o.root, o.issue, sandbox, env);
