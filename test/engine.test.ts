@@ -1,7 +1,7 @@
 // Reviewer-trigger wiring in advance: what is fetched for routing, and only when some reviewer needs it.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -126,6 +126,32 @@ describe('intake prompt: other open issues and jobs', () => {
   it('holds (none) with no other issues and no other jobs', async () => {
     issue(7, 'Judged');
     assert.equal(tag(await intakePrompt(makeCtx(root, config()))), '(none)');
+  });
+});
+
+describe('prompt of a running agent action', () => {
+  it('is left alone by next, and rewritten as a regular file when the action is not running', async () => {
+    writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready' }));
+    writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
+    const ctx: Ctx = makeCtx(root, config());
+    const wt = join(root, 'wt-#7');
+    mkdirSync(wt, { recursive: true });
+    ctx.store.save({ ...newJob(7), stage: 'build', branch: 'fix/x-#7', worktree: wt, prText: { pr_title: 'T', pr_body: 'B' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
+    const [first] = await next(ctx, 7);
+    const rendered = readFileSync(first!.prompt_file!, 'utf8');
+    const victim = join(root, 'victim');
+    writeFileSync(victim, 'precious\n');
+    rmSync(first!.prompt_file!);
+    symlinkSync(victim, first!.prompt_file!);
+    const [running] = await next(ctx, 7, new Set([first!.result_file!]));
+    assert.equal(running!.prompt_file, first!.prompt_file);
+    assert.equal(running!.result_file, first!.result_file);
+    assert.ok(lstatSync(first!.prompt_file!).isSymbolicLink());
+    assert.equal(readFileSync(victim, 'utf8'), 'precious\n');
+    await next(ctx, 7);
+    assert.ok(lstatSync(first!.prompt_file!).isFile());
+    assert.equal(readFileSync(first!.prompt_file!, 'utf8'), rendered);
+    assert.equal(readFileSync(victim, 'utf8'), 'precious\n');
   });
 });
 
