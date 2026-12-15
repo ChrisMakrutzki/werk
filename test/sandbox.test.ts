@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
 import { StateStore } from '../src/state.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyAlive, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, verifyDir, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyAlive, readyJobContainer, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, unsafeMarkerPath, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -280,6 +280,80 @@ describe('startJobContainer mount race', () => {
     assert.ok(!calls.some((c) => c.startsWith('exec ')), 'no probe, no setup');
     assert.ok(!existsSync(envFilePath(repo, 7, undefined, env)));
     assert.deepEqual(readdirSync(outside), []);
+    assert.ok(!existsSync(unsafeMarkerPath(repo, 7, env)));
+  });
+
+  describe('when the container cannot be deleted', () => {
+    const setup = () => {
+      const repo = join(root, 'repo');
+      mkdirSync(repo);
+      execFileSync('git', ['init', '-q', repo]);
+      execFileSync('git', ['-C', repo, 'config', 'user.name', 'Ada']);
+      execFileSync('git', ['-C', repo, 'config', 'user.email', 'ada@example.com']);
+      const outside = join(root, 'outside');
+      mkdirSync(outside);
+      const hooks = join(repo, '.git', 'hooks');
+      const log = join(root, 'container.log');
+      const ran = join(root, 'ran');
+      const delOk = join(root, 'delete-ok');
+      mkdirSync(join(root, 'bin'));
+      writeFileSync(
+        join(root, 'bin', 'container'),
+        `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) [ -e "${ran}" ] && echo '[{"status":"running"}]' && exit 0; exit 1;;\n  "delete --force") [ -e "${delOk}" ] && rm -f "${ran}" && exit 0; echo boom >&2; exit 1;;\n  "run -d"*) touch "${ran}"; rm -rf "${hooks}"; ln -s "${outside}" "${hooks}";;\nesac\n`,
+      );
+      chmodSync(join(root, 'bin', 'container'), 0o755);
+      const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+      const start = () => startJobContainer({ root: repo, config: withSandboxes({ box: {} }), sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env);
+      const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean);
+      return { repo, hooks, env, start, calls, delOk, log, name: containerName(repo, 7), marker: unsafeMarkerPath(repo, 7, env) };
+    };
+
+    it('names the failed removal and marks the container', async () => {
+      const t = setup();
+      await assert.rejects(t.start(), (e: Error) => e instanceof SandboxRefusal && e.message.includes(t.hooks) && e.message.includes('changed') && e.message.includes(`could not remove container ${t.name}`) && e.message.includes('boom') && e.message.includes('will not be reused'));
+      assert.ok(existsSync(t.marker));
+      assert.ok(!t.calls().some((c) => c.startsWith('exec ')));
+    });
+
+    it('does not reuse the marked container on the next start', async () => {
+      const t = setup();
+      await assert.rejects(t.start(), SandboxRefusal);
+      const before = t.calls().length;
+      await assert.rejects(t.start(), (e: Error) => e instanceof SandboxRefusal && e.message.includes(t.name) && e.message.includes(`container delete --force ${t.name}`));
+      const after = t.calls().slice(before);
+      assert.ok(after.includes(`delete --force ${t.name}`), after.join('\n'));
+      assert.ok(!after.some((c) => c.startsWith('run -d') || c.startsWith('volume create') || c.startsWith('exec ')), after.join('\n'));
+      assert.ok(existsSync(t.marker));
+    });
+
+    it('starts fresh once the delete succeeds', async () => {
+      const t = setup();
+      await assert.rejects(t.start(), SandboxRefusal);
+      const before = t.calls().length;
+      writeFileSync(t.delOk, '');
+      rmSync(t.hooks, { recursive: true, force: true });
+      mkdirSync(t.hooks);
+      await assert.rejects(t.start(), SandboxRefusal);
+      const after = t.calls().slice(before);
+      const del = after.indexOf(`delete --force ${t.name}`);
+      assert.ok(del >= 0 && after.findIndex((c) => c.startsWith('run -d')) > del, after.join('\n'));
+      assert.ok(!existsSync(t.marker));
+    });
+
+    it('readyJobContainer does not use a marked running container behind a live proxy', async () => {
+      const t = setup();
+      await assert.rejects(t.start(), SandboxRefusal);
+      const server = createServer();
+      await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+      try {
+        const file = envFilePath(t.repo, 7, undefined, t.env);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, `HTTP_PROXY=http://127.0.0.1:${(server.address() as AddressInfo).port}\n`);
+        await assert.rejects(readyJobContainer({ root: t.repo, config: withSandboxes({ box: {} }), sandboxName: 'box', issue: 7, worktree: t.repo, log: join(root, 'run.log') }, t.env), SandboxRefusal);
+      } finally {
+        server.close();
+      }
+    });
   });
 });
 
