@@ -284,7 +284,7 @@ describe('startJobContainer mount race', () => {
   });
 
   describe('when the container cannot be deleted', () => {
-    const setup = () => {
+    const setup = (onRun = '') => {
       const repo = join(root, 'repo');
       mkdirSync(repo);
       execFileSync('git', ['init', '-q', repo]);
@@ -299,7 +299,7 @@ describe('startJobContainer mount race', () => {
       mkdirSync(join(root, 'bin'));
       writeFileSync(
         join(root, 'bin', 'container'),
-        `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) [ -e "${ran}" ] && echo '[{"status":"running"}]' && exit 0; exit 1;;\n  "delete --force") [ -e "${delOk}" ] && rm -f "${ran}" && exit 0; echo boom >&2; exit 1;;\n  "run -d"*) touch "${ran}"; rm -rf "${hooks}"; ln -s "${outside}" "${hooks}";;\nesac\n`,
+        `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) [ -e "${ran}" ] && echo '[{"status":"running"}]' && exit 0; exit 1;;\n  "delete --force") [ -e "${delOk}" ] && rm -f "${ran}" && exit 0; echo boom >&2; exit 1;;\n  "run -d"*) touch "${ran}"; rm -rf "${hooks}"; ln -s "${outside}" "${hooks}"${onRun};;\nesac\n`,
       );
       chmodSync(join(root, 'bin', 'container'), 0o755);
       const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
@@ -313,6 +313,16 @@ describe('startJobContainer mount race', () => {
       await assert.rejects(t.start(), (e: Error) => e instanceof SandboxRefusal && e.message.includes(t.hooks) && e.message.includes('changed') && e.message.includes(`could not remove container ${t.name}`) && e.message.includes('boom') && e.message.includes('will not be reused'));
       assert.ok(existsSync(t.marker));
       assert.ok(!t.calls().some((c) => c.startsWith('exec ')));
+    });
+
+    it('refuses to write the marker into a symlinked env folder', async () => {
+      const outside2 = join(root, 'outside2');
+      const folder = dirname(envFilePath(join(root, 'repo'), 7, undefined, { ...process.env, XDG_CACHE_HOME: join(root, 'cache') }));
+      mkdirSync(outside2);
+      const t = setup(`; mkdir -p "${dirname(folder)}"; rm -rf "${folder}"; ln -s "${outside2}" "${folder}"`);
+      assert.equal(dirname(envFilePath(t.repo, 7, undefined, t.env)), folder);
+      await assert.rejects(t.start(), (e: Error) => e instanceof SandboxRefusal && e.message.includes(t.hooks) && e.message.includes(`could not remove container ${t.name}`) && e.message.includes(`could not mark ${t.name} as unsafe`) && e.message.includes(folder) && !e.message.includes('will not be reused'));
+      assert.ok(!readdirSync(outside2).includes('container.unsafe'));
     });
 
     it('does not reuse the marked container on the next start', async () => {
@@ -338,6 +348,23 @@ describe('startJobContainer mount race', () => {
       const del = after.indexOf(`delete --force ${t.name}`);
       assert.ok(del >= 0 && after.findIndex((c) => c.startsWith('run -d')) > del, after.join('\n'));
       assert.ok(!existsSync(t.marker));
+    });
+
+    it('refuses cleanly when the marker cannot be removed after the delete', async () => {
+      const t = setup();
+      await assert.rejects(t.start(), SandboxRefusal);
+      const before = t.calls().length;
+      writeFileSync(t.delOk, '');
+      chmodSync(dirname(t.marker), 0o500);
+      try {
+        await assert.rejects(t.start(), (e: Error) => e instanceof SandboxRefusal && e.message.includes(t.marker));
+      } finally {
+        chmodSync(dirname(t.marker), 0o700);
+      }
+      const after = t.calls().slice(before);
+      assert.ok(after.includes(`delete --force ${t.name}`), after.join('\n'));
+      assert.ok(!after.some((c) => c.startsWith('run -d') || c.startsWith('volume create') || c.startsWith('exec ')), after.join('\n'));
+      assert.ok(existsSync(t.marker));
     });
 
     it('readyJobContainer does not use a marked running container behind a live proxy', async () => {
