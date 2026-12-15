@@ -201,6 +201,7 @@ export class GitHubSource implements Source {
       comments: i.comments.nodes.filter((c) => !c.body.startsWith(STICKY_MARKER)).map((c) => ({ author: c.author?.login ?? 'ghost', body: c.body })),
       status: this.toStatus(item?.fieldValueByName?.name),
       open: i.state === 'OPEN',
+      ...(closedAs ? { closedAs } : {}),
     };
   }
 
