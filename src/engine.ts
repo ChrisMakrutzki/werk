@@ -388,7 +388,8 @@ async function testChangesSection(ctx: Ctx, cwd: string, diffBase: string): Prom
   return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n\n`;
 }
 
-async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
+/** `running`: result files of the agent actions the caller is running; their prompt files are left as they are. */
+async function agentActions(ctx: Ctx, job: Job, running?: ReadonlySet<string>): Promise<Action[]> {
   const { config, store, root } = ctx;
   const n = job.issue;
   const issue = await ctx.source.get(n);
@@ -429,7 +430,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       });
       // Re-checked right before the write: the folder may have been swapped since the path was made.
       store.exchangeDir(n, job.worktree);
-      writeFileNoFollow(prompt_file, prompt);
+      if (!running?.has(result_file)) writeFileNoFollow(prompt_file, prompt);
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
       const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree), usage_file: store.usageFile(n, 'review', name, job.worktree) };
@@ -480,7 +481,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   const prompt = renderTemplate(root, [stage], vars);
   // Re-checked right before the write: the folder may have been swapped during the awaits above.
   store.exchangeDir(n, job.worktree);
-  writeFileNoFollow(prompt_file, prompt);
+  if (!running?.has(result_file)) writeFileNoFollow(prompt_file, prompt);
   const session = job.sessions[stage] ?? null;
   const profile = stageConf.agent;
   return [
@@ -499,8 +500,8 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
   ];
 }
 
-async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
-  if (STAGE_KIND[job.stage] === 'agent') return agentActions(ctx, job);
+async function actionsFor(ctx: Ctx, job: Job, running?: ReadonlySet<string>): Promise<Action[]> {
+  if (STAGE_KIND[job.stage] === 'agent') return agentActions(ctx, job, running);
   if (job.stage === 'gate') {
     return [
       {
@@ -534,13 +535,14 @@ async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => P
   }
 }
 
-export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
+/** `running`: result files of the agent actions the caller is running; `next` does not rewrite their prompt files. */
+export async function next(ctx: Ctx, only?: number, running?: ReadonlySet<string>): Promise<Action[]> {
   const at: { issue?: number } = {};
-  return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at));
+  return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at, running));
 }
 
 /** `at.issue` is the job being worked on, for journaling a refusal to run git. */
-async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }): Promise<Action[]> {
+async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }, running?: ReadonlySet<string>): Promise<Action[]> {
   const { store, source, forge, config } = ctx;
   const mine = (n: number) => only === undefined || n === only;
 
@@ -649,7 +651,7 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await forge.fetchBase();
   for (const job of jobs) {
     at.issue = job.issue;
-    actions.push(...(await actionsFor(ctx, job)));
+    actions.push(...(await actionsFor(ctx, job, running)));
   }
   return actions;
 }

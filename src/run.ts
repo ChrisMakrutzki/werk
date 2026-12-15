@@ -584,21 +584,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     await handle(r.x, r.code);
   }
 
-  /** Keeps a rerun's rejection paragraph on its prompt, which `next` renders afresh. */
-  function restoreParagraphs(): void {
-    for (const [k, paragraph] of rejected) {
-      const r = running.get(k);
-      const file = r?.action.prompt_file;
-      if (!file || !existsSync(file)) continue;
-      try {
-        ctx.store.exchangeDir(r.action.issue, r.action.worktree ?? undefined);
-        if (!readFileNoFollow(file).includes(paragraph)) appendNoFollow(file, `\n\n${paragraph}\n`);
-      } catch {
-        // not a regular file or folder: the next prompt render replaces it
-      }
-    }
-  }
-
   async function sleep(ms: number): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     await Promise.race([new Promise<void>((r) => (timer = setTimeout(r, ms))), woken]);
@@ -615,12 +600,11 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       let reported = false;
       let actions: Action[];
       try {
-        actions = await engine.next(ctx, only);
+        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)));
       } catch (e) {
         fail((e as Error).message, errorCode(e));
         break;
       }
-      restoreParagraphs();
       for (const a of actions) {
         if (stopped()) break;
         const k = key(a);
