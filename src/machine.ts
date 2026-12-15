@@ -19,7 +19,7 @@ export type Event =
   | { type: 'closed' }
   | { type: 'auto-merge' }
   | { type: 'checks-failed'; detail: string }
-  /** `werk run` stopped a stalled or looping agent. */
+  /** An agent was given up: `werk run` stopped it (stalled or looping), or `werk next` found its prompt file replaced. */
   | { type: 'stopped'; reason: string }
   | { type: 'resume'; /** The person's answer to the question the builder stopped with. */ answer?: string };
 

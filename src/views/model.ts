@@ -7,7 +7,7 @@ import type { Config } from '../config.js';
 import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
 import { readFileNoFollow } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
-import { describe } from '../journal.js';
+import { describe, runningActions } from '../journal.js';
 import { stats, type Stats } from '../stats.js';
 import { formatTokens } from '../usage.js';
 import { type Job, STAGE_KIND, type Stage } from '../types.js';
@@ -133,39 +133,10 @@ export interface RunningAgent {
  * the job's next transition, or a drop.
  */
 export function runningAgents(entries: JournalEntry[], live?: Live): RunningAgent[] {
-  const running = new Map<string, RunningAgent>();
-  const key = (issue: number, stage: string, reviewer?: string) => `${issue}|${stage}|${reviewer ?? ''}`;
-  const endIssue = (issue: number, stage?: string) => {
-    for (const [k, a] of running) if (a.issue === issue && (stage === undefined || a.stage === stage)) running.delete(k);
-  };
-  for (const e of entries) {
-    switch (e.kind) {
-      case 'started': {
-        const { at, issue, kind: _, ...rest } = e;
-        running.set(key(issue, e.stage, e.reviewer), { ...rest, issue, started: at });
-        break;
-      }
-      case 'report':
-        if (!e.valid) break;
-        if (e.stage === 'review' && !e.reviewer) endIssue(e.issue, 'review');
-        else running.delete(key(e.issue, e.stage, e.reviewer));
-        break;
-      case 'abandoned':
-        running.delete(key(e.issue, e.stage, e.reviewer));
-        break;
-      case 'gate':
-        running.delete(key(e.issue, 'gate'));
-        break;
-      case 'check':
-        running.delete(key(e.issue, 'review', e.reviewer));
-        break;
-      case 'transition':
-      case 'dropped':
-        endIssue(e.issue);
-        break;
-    }
-  }
-  const out = [...running.values()];
+  const out = [...runningActions(entries).values()].map((e): RunningAgent => {
+    const { at, issue, kind: _, ...rest } = e;
+    return { ...rest, issue, started: at };
+  });
   for (const a of out) {
     const tool = live?.lastTool.get(agentKey(a));
     if (tool) a.lastTool = tool;

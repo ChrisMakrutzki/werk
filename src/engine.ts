@@ -9,7 +9,7 @@ import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFi
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
-import { Journal, type JournalEvent } from './journal.js';
+import { actionKey, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition, unposted } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
@@ -388,8 +388,44 @@ async function testChangesSection(ctx: Ctx, cwd: string, diffBase: string): Prom
   return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n\n`;
 }
 
-/** `running`: result files of the agent actions the caller is running; their prompt files are left as they are. */
-async function agentActions(ctx: Ctx, job: Job, running?: ReadonlySet<string>): Promise<Action[]> {
+/** What `next` knows about running agents: the journal, and the result files of the actions the caller says it runs. */
+interface Running {
+  entries: JournalEntry[];
+  /** `actionKey`s the journal says are running. */
+  journal: ReadonlySet<string>;
+  /** Result files of the actions the caller runs. */
+  files?: ReadonlySet<string>;
+}
+
+/** An agent's prompt path holds something that is not a regular file, and the action ran before: `next` gives it up. */
+class PromptGivenUp extends Error {
+  constructor(
+    readonly stage: Stage,
+    readonly reviewer: string | undefined,
+    readonly promptFile: string,
+  ) {
+    super(`${promptFile} is not a regular file`);
+  }
+}
+
+/**
+ * Writes an agent action's prompt, unless the action is running (the journal says so, or the caller does): then the file stays as it is.
+ * An action that ran before and whose prompt path is not a regular file is given up (`PromptGivenUp`), not replaced.
+ */
+function writePrompt(running: Running, job: Job, stage: Stage, reviewer: string | undefined, prompt_file: string, result_file: string, prompt: string): void {
+  if (running.files?.has(result_file) || running.journal.has(actionKey(job.issue, stage, reviewer))) return;
+  if (startedSinceClaim(running.entries, job.issue, stage, reviewer)) {
+    const at = lstatSync(prompt_file, { throwIfNoEntry: false });
+    if (at && !at.isFile()) throw new PromptGivenUp(stage, reviewer, prompt_file);
+  }
+  writeFileNoFollow(prompt_file, prompt);
+}
+
+/**
+ * `running`: what `next` read from the journal, and the result files of the agent actions the caller runs. The prompt of a running
+ * action is left as it is; one that ran before and has a non-regular file at its prompt path throws `PromptGivenUp`.
+ */
+async function agentActions(ctx: Ctx, job: Job, running: Running): Promise<Action[]> {
   const { config, store, root } = ctx;
   const n = job.issue;
   const issue = await ctx.source.get(n);
@@ -430,7 +466,7 @@ async function agentActions(ctx: Ctx, job: Job, running?: ReadonlySet<string>): 
       });
       // Re-checked right before the write: the folder may have been swapped since the path was made.
       store.exchangeDir(n, job.worktree);
-      if (!running?.has(result_file)) writeFileNoFollow(prompt_file, prompt);
+      writePrompt(running, job, 'review', name, prompt_file, result_file, prompt);
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
       const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree), usage_file: store.usageFile(n, 'review', name, job.worktree) };
@@ -481,7 +517,7 @@ async function agentActions(ctx: Ctx, job: Job, running?: ReadonlySet<string>): 
   const prompt = renderTemplate(root, [stage], vars);
   // Re-checked right before the write: the folder may have been swapped during the awaits above.
   store.exchangeDir(n, job.worktree);
-  if (!running?.has(result_file)) writeFileNoFollow(prompt_file, prompt);
+  writePrompt(running, job, stage, undefined, prompt_file, result_file, prompt);
   const session = job.sessions[stage] ?? null;
   const profile = stageConf.agent;
   return [
@@ -500,7 +536,7 @@ async function agentActions(ctx: Ctx, job: Job, running?: ReadonlySet<string>): 
   ];
 }
 
-async function actionsFor(ctx: Ctx, job: Job, running?: ReadonlySet<string>): Promise<Action[]> {
+async function actionsFor(ctx: Ctx, job: Job, running: Running): Promise<Action[]> {
   if (STAGE_KIND[job.stage] === 'agent') return agentActions(ctx, job, running);
   if (job.stage === 'gate') {
     return [
@@ -535,7 +571,11 @@ async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => P
   }
 }
 
-/** `running`: result files of the agent actions the caller is running; `next` does not rewrite their prompt files. */
+/**
+ * `running`: result files of the agent actions the caller runs (`werk run`). A CLI driver passes nothing: `next` reads the journal,
+ * and an action `started` and not yet reported is running too. `next` does not rewrite the prompt file of a running action. An action
+ * that ran before and whose prompt path is not a regular file is given up: the job goes to needs-human.
+ */
 export async function next(ctx: Ctx, only?: number, running?: ReadonlySet<string>): Promise<Action[]> {
   const at: { issue?: number } = {};
   return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at, running));
@@ -649,11 +689,28 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   const jobs = store.all().filter((j) => mine(j.issue));
   at.issue = undefined;
   if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await forge.fetchBase();
+  const entries = ctx.journal.read();
+  const state: Running = { entries, journal: new Set(runningActions(entries).keys()), ...(running ? { files: running } : {}) };
   for (const job of jobs) {
     at.issue = job.issue;
-    actions.push(...(await actionsFor(ctx, job, running)));
+    try {
+      actions.push(...(await actionsFor(ctx, job, state)));
+    } catch (e) {
+      if (!(e instanceof PromptGivenUp)) throw e;
+      await giveUpPrompt(ctx, job.issue, e);
+    }
   }
   return actions;
+}
+
+/** Journals `abandoned` for the action whose prompt path is not a regular file and sends the job to needs-human. */
+async function giveUpPrompt(ctx: Ctx, n: number, g: PromptGivenUp): Promise<void> {
+  await ctx.store.withLock(n, async () => {
+    const job = ctx.store.get(n);
+    if (!job || job.stage !== g.stage) return;
+    ctx.journal.append(n, { kind: 'abandoned', stage: g.stage, ...(g.reviewer ? { reviewer: g.reviewer } : {}), error: g.message });
+    await advance(ctx, job, { type: 'stopped', reason: `${g.message}; an agent may have replaced it. Remove it, then werk resume ${n}` });
+  });
 }
 
 /** The same-repo issues a body says it `Depends on #N` (one phrase may list several), ascending, without `self`. */
@@ -758,6 +815,16 @@ export interface ReportOptions {
 
 function checkReviewerMessage(name: string): string {
   return `reviewer "${name}" is a check; werk check runs and reports it`;
+}
+
+/** Before a result is read: a prompt path that holds something other than a regular file means the agent replaced it; werk gives the action up (exit 1: the agent is not sent back). */
+function refuseNonRegularPrompt(ctx: Ctx, job: Job, stage: Stage, reviewer?: string): void {
+  const prompt_file = ctx.store.promptFile(job.issue, stage, reviewer, job.worktree); // re-checks the folder
+  const at = lstatSync(prompt_file, { throwIfNoEntry: false });
+  if (!at || at.isFile()) return;
+  const error = `${prompt_file} is not a regular file`;
+  ctx.journal.append(job.issue, { kind: 'abandoned', stage, ...(reviewer ? { reviewer } : {}), error });
+  throw new Error(`${error}: an agent may have replaced it, so #${job.issue} ${stage}${reviewer ? ` (${reviewer})` : ''} is given up and its result is not read. Remove it, then run werk next`);
 }
 
 /** Reads the pending reviewers' result files and reports them; a check's report carries no usage (nothing ran as an agent). */
@@ -872,6 +939,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
 
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+      refuseNonRegularPrompt(ctx, job, job.stage);
       const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
       const session = opts.session ?? (r.ok ? r.value.session : undefined);
@@ -903,6 +971,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
 
     if (job.stage === 'review') {
       if (isCheck) throw new UsageError(checkReviewerMessage(opts.reviewer!));
+      if (opts.reviewer && !opts.failed && (job.review.pending ?? []).includes(opts.reviewer)) refuseNonRegularPrompt(ctx, job, 'review', opts.reviewer);
       return reportReview(ctx, job, opts, false);
     }
 
