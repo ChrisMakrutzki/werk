@@ -419,7 +419,7 @@ describe('werk run', () => {
     assert.match(r.err, /#8 build: reported, now /);
     assert.equal(stage(7), 'build');
     assert.notEqual(stage(8), 'build');
-    // #8 was reported while #7 still ran with its prompt swapped. The link is gone by now, so the stub checked it while #7 still ran.
+    // #8 was reported while #7 still ran with its prompt swapped. The stub checked the link while #7 still ran. (The link is still there afterwards: after #7's invalid report the journal counts it as running, so no pass renders its prompt again.)
     assert.equal(readFileSync(join(fixture, 'prompt-still-link.7'), 'utf8'), 'yes\n', "werk run left the running #7 build's prompt a symlink");
     const reports = journal().filter((e) => e.kind === 'report' && e.stage === 'build');
     assert.deepEqual(reports.map((e) => (e.kind === 'report' ? [e.issue, e.valid] : null)), [[8, true], [7, false]]);

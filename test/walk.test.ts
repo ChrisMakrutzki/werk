@@ -2439,6 +2439,116 @@ describe('needs-human resume', () => {
   });
 });
 
+describe('the prompt of a started agent action', () => {
+  let saved: string;
+  let victimDir: string;
+  let victim: string;
+  const PRECIOUS = 'precious\n';
+  const untouched = () => assert.equal(readFileSync(victim, 'utf8'), PRECIOUS);
+  const stageOf = (n: number): string => ok('status').find((j: any) => j.issue === n).stage;
+
+  before(() => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-prompt-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG.replace('concurrency = 2', 'concurrency = 20'));
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+  beforeEach(() => {
+    victimDir = mkdtempSync(join(tmpdir(), 'werk-victim-'));
+    victim = join(victimDir, 'victim');
+    writeFileSync(victim, PRECIOUS);
+  });
+  afterEach(() => rmSync(victimDir, { recursive: true, force: true }));
+
+  /** Claims issue `n` and walks it to its build action. */
+  function toBuild(n: number) {
+    addIssue(n, 'ready');
+    let [a] = ok('next', '--only', String(n));
+    write(a.result_file, { verdict: 'accept', type: 'fix', slug: 'prompt', risk: 'low', flags: [] });
+    ok('report', String(n));
+    [a] = ok('next', '--only', String(n));
+    write(a.result_file, { spec_markdown: '# Spec\n\nThe spec.' });
+    ok('report', String(n));
+    [a] = ok('next', '--only', String(n));
+    assert.equal(a.stage, 'build');
+    return a;
+  }
+
+  /** Replaces the file with a link to the victim. */
+  const swap = (file: string) => {
+    rmSync(file, { force: true });
+    symlinkSync(victim, file);
+  };
+
+  it('is left alone by next while the agent runs, refused by report, and next gives the job up', () => {
+    const a = toBuild(40);
+    ok('started', '40');
+    swap(a.prompt_file);
+    const [b, ...rest] = ok('next', '--only', '40');
+    assert.equal(rest.length, 0);
+    assert.equal(b.stage, 'build');
+    assert.equal(b.prompt_file, a.prompt_file);
+    assert.equal(b.result_file, a.result_file);
+    assert.ok(lstatSync(a.prompt_file).isSymbolicLink());
+    untouched();
+
+    write(a.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    const r = werk('report', '40');
+    assert.equal(r.code, 1);
+    const message = `${r.out.error ?? ''}${r.stderr}`;
+    assert.ok(message.includes(`${a.prompt_file} is not a regular file`), message);
+    assert.ok((ok('log', '40') as any[]).some((e) => e.kind === 'abandoned' && e.stage === 'build'));
+    assert.equal(stageOf(40), 'build');
+    assert.ok(lstatSync(a.prompt_file).isSymbolicLink());
+    untouched();
+
+    assert.deepEqual(ok('next', '--only', '40'), []);
+    assert.equal(stageOf(40), 'needs-human');
+    const moved = (ok('log', '40') as any[]).filter((e) => e.kind === 'transition').at(-1);
+    assert.equal(moved.event, 'stopped');
+    assert.ok(moved.reason.includes(`${a.prompt_file} is not a regular file`), moved.reason);
+    assert.ok(lstatSync(a.prompt_file).isSymbolicLink());
+    untouched();
+
+    rmSync(a.prompt_file);
+    assert.equal(ok('resume', '40').stage, 'build');
+    const [c] = ok('next', '--only', '40');
+    assert.equal(c.stage, 'build');
+    assert.ok(lstatSync(c.prompt_file).isFile());
+    untouched();
+  });
+
+  it('is written again when the stage ran again, and given up when it is a link by then', () => {
+    const a = toBuild(41);
+    const b = toBuild(42);
+    for (const [n, x] of [[41, a], [42, b]] as const) {
+      ok('started', String(n));
+      write(x.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+      assert.equal(ok('report', String(n)).stage, 'gate');
+      writeFileSync(join(x.worktree, 'fail'), '');
+      assert.equal(werk('gate', String(n)).out.stage, 'build');
+      rmSync(join(x.worktree, 'fail'));
+    }
+    swap(b.prompt_file);
+    const actions = ok('next');
+    const again = actions.find((x: any) => x.issue === 41);
+    assert.equal(again.return, 'gate');
+    assert.ok(lstatSync(again.prompt_file).isFile());
+    assert.match(readFileSync(again.prompt_file, 'utf8'), /This is a return[\s\S]*<gate-log>/);
+    assert.ok(!actions.some((x: any) => x.issue === 42));
+    assert.equal(stageOf(41), 'build');
+    assert.equal(stageOf(42), 'needs-human');
+    assert.ok(lstatSync(b.prompt_file).isSymbolicLink());
+    untouched();
+  });
+});
+
 describe('limits.awaiting_review', () => {
   let outer: string;
   const text = (...args: string[]) => spawnSync(process.execPath, [CLI, '-C', root, ...args], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } }).stdout;
