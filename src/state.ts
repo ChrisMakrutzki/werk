@@ -25,6 +25,11 @@ export class StateStore {
     return d;
   }
 
+  /** Where an agent's readable live log goes: a host-only folder no container mounts writable. Creates nothing; `logKey` names the key. */
+  liveLogFile(issue: number, key: string): string {
+    return join(this.dir, 'live', String(issue), `${key}.log`);
+  }
+
   /**
    * Where a stage's prompt and result files live: inside the job's worktree once it has one, so an agent working
    * there reaches them without access to anything outside it; else the job's state folder.
@@ -85,6 +90,7 @@ export class StateStore {
   remove(issue: number): void {
     rmSync(this.file(issue), { force: true });
     rmSync(join(this.dir, String(issue)), { recursive: true, force: true });
+    rmSync(join(this.dir, 'live', String(issue)), { recursive: true, force: true });
   }
 
   /** Clears the result files of a stage the job is entering, so stale results never count. Files modified after `keepNewerThan` (ms) stay. */

@@ -6,8 +6,8 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, statSync, writeSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, existsSync, lstatSync, mkdirSync, statSync, writeSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
@@ -248,13 +248,15 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The sandbox an action's own process runs in: an agent's profile; for a gate or check (it is werk itself, on the host) the one its commands use, which it only needs ready. */
   const sandboxOf = (a: Action): string | undefined => (a.kind === 'agent' ? a.agent!.sandbox : a.worktree ? buildSandbox(ctx.config) : undefined);
 
-  /** Where the live log of an action goes: the job dir, not the exchange dir. A one-shot container mounts the job dir, so readers (`werk logs`, the dashboard) strip control characters and read in bounded chunks. */
-  const liveLog = (a: Action) => join(ctx.store.jobDir(a.issue), `${logKey(a.stage, a.reviewer)}.log`);
+  /** Where the live log of an action goes: a host-only folder (`.werk/state/live/<n>/`) that no container mounts writable, so an agent cannot plant or append to it. Readers (`werk logs`, the dashboard) still strip control characters and read in bounded chunks. */
+  const liveLog = (a: Action) => ctx.store.liveLogFile(a.issue, logKey(a.stage, a.reviewer));
 
   /** Appends a line to an action's readable log; a failure is ignored, the log is a courtesy. */
   function writeLive(a: Action, line: string): void {
     try {
-      appendNoFollow(liveLog(a), `${line}\n`);
+      const file = liveLog(a);
+      mkdirSync(dirname(file), { recursive: true });
+      appendNoFollow(file, `${line}\n`);
     } catch {
       // the log is a courtesy
     }

@@ -287,7 +287,7 @@ const claudeRun = (extra = '') => `[run]\nmodel_command = "${CMD('--session-id')
 type Call = { name: string; sid: string; mode: 'new' | 'resume'; model: string; brief: string; answered: boolean; question: boolean };
 const claudeCalls = (name?: string): Call[] =>
   (existsSync(`${stubLog}.claude`) ? readFileSync(`${stubLog}.claude`, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as Call) : []).filter((c) => name === undefined || c.name === name);
-const liveLog = (n: number, key: string) => readFileSync(join(root, '.werk', 'state', String(n), `${key}.log`), 'utf8');
+const liveLog = (n: number, key: string) => readFileSync(join(root, '.werk', 'state', 'live', String(n), `${key}.log`), 'utf8');
 
 let cacheRoot: string;
 /** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
@@ -773,7 +773,8 @@ describe('werk run, sandboxed profiles', () => {
       assert.match(build.at(-1)!, /^stub-claude --session-id [0-9a-f-]{36} --model m-x --result \S+ --prompt \S+ 'Read `.*` and follow it\. Work in `.*`\.'$/);
       const sid = claudeCalls('build')[0]!.sid;
       assert.deepEqual(journal().filter((e) => e.kind === 'started' && e.stage === 'build').map((e) => (e as { session?: string }).session), [sid]);
-      assert.match(readFileSync(state(7, 'build.log'), 'utf8'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*tool {2}Bash echo hi\n[\s\S]*done {2}success in 1\.5s, 3 turns, 120 tokens\n$/);
+      assert.ok(!existsSync(state(7, 'build.log')), 'the live log is not in the job dir');
+    assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*tool {2}Bash echo hi\n[\s\S]*done {2}success in 1\.5s, 3 turns, 120 tokens\n$/);
       const report = journal().find((e) => e.kind === 'report' && e.stage === 'build' && e.valid)!;
       assert.ok(report.kind === 'report' && report.usage?.source === 'stream' && report.usage.tokens === 120);
     });
@@ -789,7 +790,7 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(stop && stop.kind === 'stopped' && stop.why === 'stall' && stop.stage === 'build');
       assert.ok(deleted().includes(name(7)), `the job container is removed: ${JSON.stringify(deleted())}`);
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
-      assert.match(readFileSync(state(7, 'build.log'), 'utf8'), /werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
+      assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
       assert.match(r.err, /#7 build: stopped \(stall\)/);
     });
   });
@@ -1574,9 +1575,15 @@ describe('werk run, model agents with a stream', () => {
     assert.equal(werk('logs', '7', '--stage', 'review.nope').code, 2);
     const none = werk('logs', '7', '--stage', 'intake');
     assert.equal(none.code, 2);
-    assert.match(none.err, new RegExp(`no live log at ${join(root, '.werk', 'state', '7', 'intake.log').replaceAll('.', '\\.')}; werk run writes one for model profiles`));
-    // A log a container planted is printed without terminal escapes.
-    writeFileSync(join(root, '.werk', 'state', '7', 'intake.log'), '10:00:00  tool  Bash \u001b[31mred\u001b]0;x\u0007\n10:00:01  say  tail \u001b[0m');
+    assert.match(none.err, new RegExp(`no live log at ${join(root, '.werk', 'state', 'live', '7', 'intake.log').replaceAll('.', '\\.')}; werk run writes one for model profiles`));
+    // A file at the old location is ignored.
+    writeFileSync(join(root, '.werk', 'state', '7', 'intake.log'), '10:00:00  tool  Bash forged\n');
+    const old = werk('logs', '7', '--stage', 'intake');
+    assert.equal(old.code, 2);
+    assert.match(old.err, /no live log at/);
+    // A log that is not clean is printed without terminal escapes.
+    mkdirSync(join(root, '.werk', 'state', 'live', '7'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'state', 'live', '7', 'intake.log'), '10:00:00  tool  Bash \u001b[31mred\u001b]0;x\u0007\n10:00:01  say  tail \u001b[0m');
     const planted = werk('logs', '7', '--stage', 'intake');
     assert.equal(planted.code, 0, planted.err);
     assert.ok(!/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/.test(planted.out));
