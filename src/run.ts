@@ -3,12 +3,12 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { appendFileSync, closeSync, existsSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
-import { appendNoFollow, openAppendNoFollow } from './exec.js';
+import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { gitEnv, gitIdentityEnv, hostGitIdentity } from './git.js';
 import { builderIssue } from './views/model.js';
 import { TransitionError } from './machine.js';
@@ -569,7 +569,13 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   function checkOwn(a: Action): string | null {
     const file = a.result_file!;
     if (!existsSync(file)) return `result file ${file} does not exist`;
-    const r = parseResult(a.stage as ResultStage, readFileSync(file, 'utf8'));
+    let text: string;
+    try {
+      text = readFileNoFollow(file);
+    } catch {
+      return `result file ${file} is not a regular file`;
+    }
+    const r = parseResult(a.stage as ResultStage, text);
     return r.ok ? null : r.error;
   }
 
@@ -615,7 +621,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         running.set(k, palRunning(a, (ctl) => ((ctl.id = pal), palSend(a, ctl, pal, paragraph))));
         return;
       }
-      appendFileSync(a.prompt_file!, `\n\n${paragraph}\n`);
+      appendNoFollow(a.prompt_file!, `\n\n${paragraph}\n`);
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
       if (palBuild(a)) {
         // No builder to send it to: a new one starts, so pal's sandbox is checked again.
@@ -692,7 +698,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       const r = running.get(k);
       if (r?.pal) continue; // a pal builder got the paragraph as a message
       const file = r?.action.prompt_file;
-      if (file && existsSync(file) && !readFileSync(file, 'utf8').includes(paragraph)) appendFileSync(file, `\n\n${paragraph}\n`);
+      if (!file || !existsSync(file)) continue;
+      try {
+        if (!readFileNoFollow(file).includes(paragraph)) appendNoFollow(file, `\n\n${paragraph}\n`);
+      } catch {
+        // not a regular file: the next prompt render replaces it
+      }
     }
   }
 
