@@ -2,11 +2,11 @@
 // builds actions. Every board, git and PR call goes through the ports.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
-import { firstWord, run, which } from './exec.js';
+import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
@@ -195,7 +195,7 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
     case 'comment':
       return ctx.source.comment(n, e.body);
     case 'write-spec':
-      writeFileSync(join(ctx.store.jobDir(n), 'spec.md'), e.markdown);
+      writeFileNoFollow(join(ctx.store.jobDir(n), 'spec.md'), e.markdown);
       return;
     case 'create-worktree': {
       const w = await ctx.worktrees.create(job.branch!, n);
@@ -459,7 +459,7 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
 
 function readSpec(ctx: Ctx, job: Job): string {
   const p = join(ctx.store.jobDir(job.issue), 'spec.md');
-  return data('spec', existsSync(p) ? readFileSync(p, 'utf8') : '(no spec)');
+  return data('spec', existsSync(p) ? readFileNoFollow(p) : '(no spec)');
 }
 
 /** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading. */
@@ -495,7 +495,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       }
       const prompt_file = store.promptFile(n, 'review', name, job.worktree);
       const result_file = store.resultFile(n, 'review', name, job.worktree);
-      writeFileSync(
+      writeFileNoFollow(
         prompt_file,
         renderTemplate(root, ['review'], {
           reviewer: name,
@@ -560,7 +560,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);
   }
-  writeFileSync(prompt_file, renderTemplate(root, [stage], vars));
+  writeFileNoFollow(prompt_file, renderTemplate(root, [stage], vars));
   const session = job.sessions[stage] ?? null;
   const profile = stageConf.agent;
   return [
@@ -781,7 +781,13 @@ function jobOrFail(ctx: Ctx, n: number): Job {
 
 function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: string, stage: S) {
   if (!existsSync(file)) return { ok: false as const, error: `result file ${file} does not exist` };
-  return parseResult(stage, readFileSync(file, 'utf8'));
+  let text: string;
+  try {
+    text = readFileNoFollow(file);
+  } catch (e) {
+    return { ok: false as const, error: `result file ${file} is not a regular file` };
+  }
+  return parseResult(stage, text);
 }
 
 /**
@@ -793,7 +799,12 @@ function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session
   if (stage === 'review' && !opts.reviewer) return undefined;
   const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree);
   if (existsSync(file)) {
-    const u = parseUsageFile(readFileSync(file, 'utf8'));
+    let u: Usage | null;
+    try {
+      u = parseUsageFile(readFileNoFollow(file));
+    } catch {
+      u = null; // not a regular file: counts as absent
+    }
     rmSync(file, { force: true });
     if (u) return u;
   }
@@ -973,7 +984,13 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
 
 function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv, what = 'gate'): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
   return new Promise((done, fail) => {
-    const log = createWriteStream(logFile);
+    let log: WriteStream;
+    try {
+      log = createWriteStream('', { fd: openOverwriteNoFollow(logFile) });
+    } catch (e) {
+      fail(e);
+      return;
+    }
     const child = spawn(command, { cwd, env, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
@@ -1039,7 +1056,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
     ...(!result.timedOut && result.code === null && result.signal ? { signal: result.signal } : {}),
     ...(cleanup ? { cleanup_error: cleanup } : {}),
   });
-  return reason === undefined ? undefined : { reason, log: tail(readFileSync(logFile, 'utf8'), 400) };
+  return reason === undefined ? undefined : { reason, log: tail(readFileNoFollow(logFile), 400) };
 }
 
 /**
@@ -1062,7 +1079,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   const rangesFile = join(dir, 'mutation-ranges.txt');
   const outFile = join(dir, 'mutation.json');
   const logFile = join(dir, 'mutation.log');
-  writeFileSync(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
+  writeFileNoFollow(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
   rmSync(outFile, { force: true });
   const vars: Record<string, string> = { files: files.map(shellQuote).join(' '), ranges: shellQuote(rangesFile), out: shellQuote(outFile) };
   const command = verify.mutation!.replace(/\{(files|ranges|out)\}/g, (_m, key: string) => vars[key]!);
@@ -1089,7 +1106,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   } else {
     let json: unknown;
     try {
-      json = JSON.parse(readFileSync(outFile, 'utf8'));
+      json = JSON.parse(readFileNoFollow(outFile));
     } catch {
       json = undefined;
     }
@@ -1112,7 +1129,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
     ...(cleanup ? { cleanup_error: cleanup } : {}),
   });
   if (error) return { error };
-  return survived.length ? { survived, log: tail(readFileSync(logFile, 'utf8'), 400) } : undefined;
+  return survived.length ? { survived, log: tail(readFileNoFollow(logFile), 400) } : undefined;
 }
 
 export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
@@ -1185,7 +1202,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   const mutationLine = mutation
     ? `${mutation.survived.length} mutant${mutation.survived.length === 1 ? '' : 's'} survived on the changed lines: ${mutation.survived.map((s) => `${s.file}:${s.line} (${s.description})`).join(', ')}`
     : mutationError;
-  const log = readFileSync(logFile, 'utf8');
+  const log = readFileNoFollow(logFile);
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
@@ -1278,13 +1295,13 @@ async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): 
     ...(timedOut ? { timed_out: true as const } : {}),
     ...(code !== null ? { exit_code: code } : {}),
   });
-  const output = checkTail(readFileSync(logFile, 'utf8'));
+  const output = checkTail(readFileNoFollow(logFile));
   const head = timedOut ? `check \`${command}\` timed out after ${timeout / 1000}s` : `check \`${command}\` failed (${code === null ? `killed by ${signal ?? 'a signal'}` : `exit ${code}`})`;
   const result: ReviewResult = pass ? { verdict: 'approve', findings: [] } : { verdict: 'changes', findings: [{ file: '', line: 0, severity: 'must', summary: output ? `${head}\n${output}` : head }] };
   const outcome = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'review' || !(current.review.pending ?? []).includes(reviewerName)) throw new UsageError(`issue #${n} left the review round while the check ran`);
-    writeFileSync(ctx.store.resultFile(n, 'review', reviewerName, current.worktree), JSON.stringify(result, null, 2) + '\n');
+    writeFileNoFollow(ctx.store.resultFile(n, 'review', reviewerName, current.worktree), JSON.stringify(result, null, 2) + '\n');
     return reportReview(ctx, current, { reviewer: reviewerName }, true);
   });
   return { issue: n, reviewer: reviewerName, pass, log: logFile, stage: outcome.stage, ...(outcome.waiting_for ? { waiting_for: outcome.waiting_for } : {}) };

@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { accessSync, closeSync, constants, fstatSync, openSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readFileSync, rmSync, writeSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
 export class ExecError extends Error {
@@ -55,7 +55,13 @@ export function which(name: string, path = process.env.PATH ?? ''): string | nul
  * can replace a log in a folder it has mounted with a link to a host file; the host must not write through it.
  */
 export function openAppendNoFollow(path: string): number {
-  const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ELOOP') throw new Error(`${path} is not a regular file`);
+    throw e;
+  }
   try {
     if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
   } catch (e) {
@@ -70,6 +76,43 @@ export function appendNoFollow(path: string, text: string): void {
   const fd = openAppendNoFollow(path);
   try {
     writeSync(fd, text);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Opens a file for a whole-file overwrite without following a symlink: the entry at the path is removed (a link itself, never
+ * its target), then the file is created exclusively. A directory at the path is an error.
+ */
+export function openOverwriteNoFollow(path: string): number {
+  rmSync(path, { force: true });
+  return openSync(path, 'wx');
+}
+
+/** Writes a whole file as `openOverwriteNoFollow` opens it, replacing a planted symlink with a regular file. */
+export function writeFileNoFollow(path: string, content: string): void {
+  const fd = openOverwriteNoFollow(path);
+  try {
+    writeSync(fd, content);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Reads a file a container can write, refusing anything that is not a regular file (checked on the open fd, so a swap cannot race it). */
+export function readFileNoFollow(path: string): string {
+  let fd: number;
+  try {
+    // O_NONBLOCK so that opening a FIFO does not wait for a writer.
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ELOOP') throw new Error(`${path} is not a regular file`);
+    throw e;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) throw new Error(`${path} is not a regular file`);
+    return readFileSync(fd, 'utf8');
   } finally {
     closeSync(fd);
   }
