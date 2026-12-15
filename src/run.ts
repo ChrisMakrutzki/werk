@@ -3,6 +3,9 @@
 // in process and writes state only through `started`, `report` and `stopped` (plus the `abandoned` journal line for an action it
 // leaves for a person). A model agent's stdout is read as Claude Code's stream-json: a readable log per action, its session id and
 // usage, and a stop for an agent that stalls or loops.
+//
+// `werk agent` runs one sandboxed action for a session driver (`runAgent`). Both drivers call the same per-action code
+// (`createRunner`): starting an action, its stream and stops, and handling its result, so they cannot drift apart.
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +14,7 @@ import { dirname, join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
+import type { Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
@@ -57,11 +61,37 @@ interface Running {
   log: string;
   /** Sent SIGTERM by an interrupt or a stop: its result is not reported. */
   killed: boolean;
-  /** A sandboxed action that did not start: already given up and printed, nothing to report. */
-  refused?: boolean;
+  /** A sandboxed action that did not start: already given up and printed (this is the line), nothing to report. */
+  refused?: string;
+  /** Set when a stall or a loop stopped the agent: how the stop ended. */
+  stop?: Promise<StopResult>;
   /** A model profile's run: its stdout is a stream. */
   model?: ModelRun;
 }
+
+/** How a stop of a stalled or looping agent ended. */
+type StopResult = { kind: 'stopped'; stage: Stage } | { kind: 'moved' } | { kind: 'failed'; message: string };
+
+/** How a finished agent action was handled: everything is already journaled, reported and printed; this is what a driver goes on with. */
+export type Finish =
+  /** Reported; `out` is what `werk report` prints. */
+  | { kind: 'reported'; out: engine.ReportOutcome }
+  /** The action's own result is valid, but `report` refused it with a usage error (another reviewer's file is invalid, say). */
+  | { kind: 'refused'; message: string }
+  /** A step failed: `report`, or the prompt append. */
+  | { kind: 'failed'; message: string }
+  /** The first invalid result: the rejection is in the prompt, the agent runs again (`rerun`). */
+  | { kind: 'rerun'; paragraph: string }
+  /** The second invalid result of an advisory reviewer: reported failed. */
+  | { kind: 'advisory'; out: engine.ReportOutcome }
+  /** The advisory reviewer's failed report was refused with a usage error. */
+  | { kind: 'advisory-refused'; message: string }
+  /** The second invalid result of anyone else: left for a person. */
+  | { kind: 'abandoned'; message: string }
+  /** The first invalid result, while the driver is stopping: not started again. */
+  | { kind: 'halted' }
+  /** The job is not in the action's stage any more (or the reviewer is not pending): nothing was reported or journaled. */
+  | { kind: 'moved'; at: { issue: number; stage: string } };
 
 /** How werk starts a model action: the command line, and the session id it passes. */
 interface ModelPlan {
@@ -144,17 +174,26 @@ function errorCode(e: unknown): number {
   return e instanceof UsageError || e instanceof ConfigError || e instanceof TransitionError ? 2 : 1;
 }
 
-export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
-  const startedAt = Date.now();
-  const { only, once = false, json = false } = opts;
-  const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
-  const signals = opts.signals ?? process;
-  const mine = (n: number) => only === undefined || n === only;
+/** What a driver tells the per-action code about itself. */
+interface Hooks {
+  /** The driver is stopping (an interrupt, a fatal error): no rejected result is started again. */
+  halted(): boolean;
+  /** An interrupt is under way: an agent that stalls is not stopped, the interrupt kills it. */
+  interrupted(): boolean;
+  /** A step failed: the driver's exit code is 1. */
+  fail(): void;
+}
 
+/**
+ * The per-action machinery `werk run` and `werk agent` share: starting an action (in a container when its profile has a
+ * sandbox), a model agent's stream with its stall and loop stops, and handling its result. The drivers differ only in what
+ * they start and what they do with each outcome.
+ */
+function createRunner(ctx: Ctx, hooks: Hooks) {
   const running = new Map<string, Running>();
   const handled = new Map<string, number | null>();
   const givenUp = new Set<string>();
-  /** Actions rejected once this run, with the paragraph their prompt carries for the rerun. */
+  /** Actions rejected once, with the paragraph their prompt carries for the rerun. */
   const rejected = new Map<string, string>();
   /** The stops in progress: an agent killed for stalling or looping, until the job is in needs-human. */
   const stops = new Set<Promise<void>>();
@@ -162,28 +201,17 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const starts = new Map<string, Promise<{ hostOpen: boolean }>>();
   /** The starts still running. */
   const starting = new Set<Promise<unknown>>();
-  /** The jobs whose host-port warning was printed this run. */
+  /** The jobs whose host-port warning was printed. */
   const hostWarned = new Set<number>();
-  /** The containers this run started or reused, until they are removed: name → issue, whether it is a job container, its env file. */
+  /** The containers started or reused, until they are removed: name → issue, whether it is a job container, its env file. */
   const used = new Map<string, { issue: number; job: boolean; envFile: string; foreignNet?: boolean }>();
-  let cleanup: Promise<void> | null = null;
 
-  let failed = false;
-  let fatal: number | null = null;
-  let stopSignal: NodeJS.Signals | null = null;
-  let hard = false;
-  let wake = (): void => {};
-  let woken = new Promise<void>((r) => (wake = r));
-  let hardStop = (): void => {};
-  const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
-
-  const stopped = () => stopSignal !== null || fatal !== null || hard;
-
-  /** Removes every container this run used, with the job containers' volumes and env files; failures only warn. */
-  async function removeUsed(): Promise<void> {
+  /** Removes every container used, with the job containers' volumes and env files (unless `keepJob` says another process still needs them); failures only warn. */
+  async function removeUsed(keepJob?: () => boolean): Promise<void> {
     const all = async (): Promise<void> => {
       // One-shots first: a job's network cannot go while a one-shot of it is attached.
       for (const job of [false, true]) {
+        if (job && keepJob?.()) continue;
         await Promise.all(
           [...used]
             .filter(([, u]) => u.job === job)
@@ -202,32 +230,6 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       await all();
     }
   }
-
-  const onSignal = (sig: NodeJS.Signals) => {
-    if (stopSignal === null) {
-      stopSignal = sig;
-      for (const r of running.values()) {
-        if (r.action.kind === 'agent') {
-          r.killed = true;
-          killGroup(r.child, 'SIGTERM');
-        }
-      }
-      cleanup = removeUsed();
-      wake();
-    } else {
-      hard = true;
-      for (const r of running.values()) killGroup(r.child, 'SIGKILL');
-      hardStop();
-    }
-  };
-  signals.on('SIGINT', onSignal);
-  signals.on('SIGTERM', onSignal);
-
-  const fail = (message: string, code: number): void => {
-    if (json) console.log(JSON.stringify({ error: message }));
-    else console.error(`werk: ${message}`);
-    fatal ??= code;
-  };
 
   // ── starting ─────────────────────────────────────────────────────────────
 
@@ -308,11 +310,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   }
 
   /**
-   * Stops a model agent that stalled or looped: kills it (its job container too, which stops the processes inside), says why in
-   * its readable log, and hands the job to a person through `engine.stopped`. A stop is not a failure of this run.
+   * Stops a model agent that stalled or looped: kills it, hands the job to a person through `engine.stopped`, then removes its
+   * job container (which stops the processes inside), so a sibling agent that dies with the container finds the job moved on
+   * rather than reporting or rerunning. The stop is said in the agent's readable log. A stop is not a failure of the driver.
    */
   function stopAgent(r: Running, why: 'stall' | 'loop', reason: string): void {
-    if (r.killed || stopSignal !== null) return;
+    if (r.killed || hooks.interrupted()) return;
     const a = r.action;
     r.killed = true;
     clearTimeout(r.model?.stall);
@@ -321,7 +324,18 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     if (inContainer) {
       for (const other of running.values()) if (other !== r && other.action.issue === a.issue) other.killed = true;
     }
-    const stop = (async () => {
+    const stop = (async (): Promise<StopResult> => {
+      let result: StopResult;
+      try {
+        const out = await engine.stopped(ctx, a.issue, { stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), ...(r.model && (r.model.seen ?? r.model.session) ? { session: r.model.seen ?? r.model.session } : {}), why, reason });
+        say(`#${a.issue} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
+        result = { kind: 'stopped', stage: out.stage };
+      } catch (e) {
+        givenUp.add(r.key);
+        if (!(e instanceof UsageError)) hooks.fail();
+        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        result = e instanceof UsageError ? { kind: 'moved' } : { kind: 'failed', message: (e as Error).message };
+      }
       if (inContainer) {
         const name = containerName(ctx.root, a.issue);
         const foreignNet = used.get(name)?.foreignNet;
@@ -330,17 +344,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         for (const w of await removeJobSandbox(ctx.root, a.issue, process.env, foreignNet)) say(`werk: warning: #${a.issue}: ${w}`);
       }
       writeLive(a, formatLine({ kind: 'werk', text: `stopped: ${reason}` }));
-      try {
-        await engine.stopped(ctx, a.issue, { stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), ...(r.model && (r.model.seen ?? r.model.session) ? { session: r.model.seen ?? r.model.session } : {}), why, reason });
-        say(`#${a.issue} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
-      } catch (e) {
-        givenUp.add(r.key);
-        if (!(e instanceof UsageError)) failed = true;
-        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
-      }
+      return result;
     })();
-    stops.add(stop);
-    void stop.finally(() => stops.delete(stop));
+    r.stop = stop;
+    const done = stop.then(() => {});
+    stops.add(done);
+    void done.finally(() => stops.delete(done));
   }
 
   /** The job container of a build or review action, started once however many actions of the job ask. */
@@ -424,10 +433,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     };
     child.done = spawnIt().catch((e: unknown) => {
       if (r.killed) return null;
-      say(`#${a.issue} ${label(a)}: sandbox ${sandbox}: ${(e as Error).message}`);
+      r.refused = `sandbox ${sandbox}: ${(e as Error).message}`;
+      say(`#${a.issue} ${label(a)}: ${r.refused}`);
       givenUp.add(r.key);
-      failed = true;
-      r.refused = true;
+      hooks.fail();
       return null;
     });
   }
@@ -469,6 +478,13 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     return { command: m.command, ...(run.model_command!.includes('{session}') ? { session: fresh } : {}) };
   }
 
+  /** Starts a rejected action again: a model agent continues the session the first run recorded, when there is one. Null without `[run] model_command`. */
+  function rerun(a: Action, paragraph: string, session?: string): Running | null {
+    if (a.agent!.model === undefined) return launch(a);
+    const plan = modelPlan(a, { paragraph, ...(session ? { session } : {}) });
+    return plan === null ? null : launch(a, plan);
+  }
+
   // ── handling ─────────────────────────────────────────────────────────────
 
   /** The action's own result file: its error when invalid, else null. */
@@ -487,28 +503,37 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   const markHandled = (a: Action) => handled.set(key(a), mtime(a.result_file!));
 
-  /** Reports a finished agent action; a first rejection starts it again, a second leaves it for a person. */
-  async function finishAgent(a: Action, session?: string, usage?: Usage): Promise<void> {
+  /**
+   * Reports a finished agent action; a first rejection says so in its prompt and asks the caller to start it again, a second
+   * leaves it for a person. `moved` (`werk agent`) says whether the job went on without the action: then nothing is reported,
+   * journaled or started.
+   */
+  async function finishAgent(a: Action, session?: string, usage?: Usage, moved?: () => { issue: number; stage: string } | null): Promise<Finish> {
     const k = key(a);
     const own = checkOwn(a);
+    const gone = moved?.();
+    if (gone) return { kind: 'moved', at: gone };
     if (own === null) {
       try {
         const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(session ? { session } : {}), ...(usage ? { usage } : {}) });
         markHandled(a);
         if (out.counted) say(`#${a.issue} ${label(a)}: already counted with the round, now ${out.stage}`);
         else say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        return { kind: 'reported', out };
       } catch (e) {
         if (e instanceof UsageError) {
+          const gone = moved?.();
+          if (gone) return { kind: 'moved', at: gone };
           // Our own file is valid; another reviewer's is not, or the job moved on. Their handling decides.
           markHandled(a);
           say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
-        } else {
-          givenUp.add(k);
-          failed = true;
-          say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+          return { kind: 'refused', message: (e as Error).message };
         }
+        givenUp.add(k);
+        hooks.fail();
+        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        return { kind: 'failed', message: (e as Error).message };
       }
-      return;
     }
 
     const message = `invalid ${a.stage} result for #${a.issue}: ${own}`;
@@ -516,9 +541,9 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
     if (!rejected.has(k)) {
       const paragraph = `werk rejected your result: ${message}. Fix the result file, then stop.`;
-      if (stopped()) {
+      if (hooks.halted()) {
         say(`#${a.issue} ${label(a)}: ${message}`);
-        return;
+        return { kind: 'halted' };
       }
       rejected.set(k, paragraph);
       try {
@@ -527,20 +552,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         appendNoFollow(a.prompt_file!, `\n\n${paragraph}\n`);
       } catch (e) {
         givenUp.add(k);
-        failed = true;
+        hooks.fail();
         say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
-        return;
+        return { kind: 'failed', message: (e as Error).message };
       }
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
-      if (a.agent!.model !== undefined) {
-        // The rerun continues the session the first run recorded, when there is one.
-        const plan = modelPlan(a, { paragraph, ...(session ? { session } : {}) });
-        if (plan === null) return;
-        running.set(k, launch(a, plan));
-        return;
-      }
-      running.set(k, launch(a));
-      return;
+      return { kind: 'rerun', paragraph };
     }
 
     if (a.advisory && a.reviewer) {
@@ -549,17 +566,82 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       try {
         const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, failed: true });
         say(`#${a.issue} ${label(a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        return { kind: 'advisory', out };
       } catch (e) {
-        if (!(e instanceof UsageError)) failed = true;
+        if (!(e instanceof UsageError)) hooks.fail();
         say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        if (e instanceof UsageError) {
+          const gone = moved?.();
+          return gone ? { kind: 'moved', at: gone } : { kind: 'advisory-refused', message: (e as Error).message };
+        }
+        return { kind: 'failed', message: (e as Error).message };
       }
-      return;
     }
 
     ctx.journal.append(a.issue, { kind: 'abandoned', stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), error: message });
     givenUp.add(k);
-    failed = true;
+    hooks.fail();
     say(`#${a.issue} ${label(a)}: result rejected twice, left for a person: ${message}`);
+    return { kind: 'abandoned', message };
+  }
+
+  return { running, handled, givenUp, stops, starts, removeUsed, launch, start, modelPlan, rerun, finishAgent };
+}
+
+export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
+  const startedAt = Date.now();
+  const { only, once = false, json = false } = opts;
+  const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
+  const signals = opts.signals ?? process;
+  const mine = (n: number) => only === undefined || n === only;
+
+  let cleanup: Promise<void> | null = null;
+  let failed = false;
+  let fatal: number | null = null;
+  let stopSignal: NodeJS.Signals | null = null;
+  let hard = false;
+  let wake = (): void => {};
+  let woken = new Promise<void>((r) => (wake = r));
+  let hardStop = (): void => {};
+  const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
+
+  const stopped = () => stopSignal !== null || fatal !== null || hard;
+  const rt = createRunner(ctx, { halted: stopped, interrupted: () => stopSignal !== null, fail: () => void (failed = true) });
+  const { running, handled, givenUp, stops, start, modelPlan } = rt;
+
+  const onSignal = (sig: NodeJS.Signals) => {
+    if (stopSignal === null) {
+      stopSignal = sig;
+      for (const r of running.values()) {
+        if (r.action.kind === 'agent') {
+          r.killed = true;
+          killGroup(r.child, 'SIGTERM');
+        }
+      }
+      cleanup = rt.removeUsed();
+      wake();
+    } else {
+      hard = true;
+      for (const r of running.values()) killGroup(r.child, 'SIGKILL');
+      hardStop();
+    }
+  };
+  signals.on('SIGINT', onSignal);
+  signals.on('SIGTERM', onSignal);
+
+  const fail = (message: string, code: number): void => {
+    if (json) console.log(JSON.stringify({ error: message }));
+    else console.error(`werk: ${message}`);
+    fatal ??= code;
+  };
+
+  /** Reports a finished agent action; a first rejection starts it again. */
+  async function finishAgent(a: Action, session?: string, usage?: Usage): Promise<void> {
+    const f = await rt.finishAgent(a, session, usage);
+    if (f.kind !== 'rerun') return;
+    // The rerun continues the session the first run recorded, when there is one.
+    const again = rt.rerun(a, f.paragraph, session);
+    if (again) running.set(key(a), again);
   }
 
   async function handle(r: Running, code: number | null): Promise<void> {
@@ -616,7 +698,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
           if (a.agent!.model !== undefined) {
             const p = modelPlan(a);
             if (p === null) {
-              fail(`profile "${a.agent!.profile}" uses a model ("${a.agent!.model}"); set [run] model_command to run model profiles under werk run`, 2);
+              fail(engine.modelCommandMissing(a.agent!.profile, a.agent!.model), 2);
               break;
             }
             plan = p;
@@ -677,4 +759,134 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   if (stopSignal !== null) return stopSignal === 'SIGINT' ? 130 : 143;
   if (fatal !== null) return fatal;
   return failed ? 1 : 0;
+}
+
+/** What `werk agent` ends with: its exit code, and what it prints (the object `werk report --json` prints, or an error). Both are absent for an interrupt. */
+export interface AgentOutcome {
+  code: number;
+  out?: { issue: number; stage: string; waiting_for?: string[]; counted?: true };
+  error?: string;
+}
+
+/**
+ * `werk agent`: runs the one agent action `a` (its profile has a sandbox), the way `werk run` runs it, then reports it.
+ * It never reconciles or claims anything. An interrupt kills the agent and reports nothing.
+ */
+export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.EventEmitter } = {}): Promise<AgentOutcome> {
+  const signals = opts.signals ?? process;
+  const marker = logKey(a.stage, a.reviewer);
+  let signal: NodeJS.Signals | null = null;
+  let hard = false;
+  let current: Running | undefined;
+  let cleanup: Promise<void> | null = null;
+  let hardStop = (): void => {};
+  const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
+  const rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {} });
+  const container = containerName(ctx.root, a.issue);
+
+  const onSignal = (sig: NodeJS.Signals) => {
+    if (signal === null) {
+      signal = sig;
+      if (current) {
+        current.killed = true;
+        killGroup(current.child, 'SIGTERM');
+      }
+      // Gone from the markers first, so of siblings interrupted together the last one sees none and removes the job container.
+      ctx.store.removeLiveMarker(a.issue, marker);
+      cleanup = rt.removeUsed(() => ctx.store.liveAgents(a.issue).length > 0);
+    } else {
+      hard = true;
+      if (current) killGroup(current.child, 'SIGKILL');
+      hardStop();
+    }
+  };
+  signals.on('SIGINT', onSignal);
+  signals.on('SIGTERM', onSignal);
+
+  const moved = () => engine.movedOn(ctx, a);
+  const reportOut = (out: NonNullable<AgentOutcome['out']>): AgentOutcome => ({ code: 0, out });
+
+  async function body(): Promise<AgentOutcome> {
+    // The agent finished while nothing watched: its result is reported without starting it again.
+    let again: { paragraph: string; session?: string } | undefined;
+    for (;;) {
+      let session: string | undefined;
+      let usage: Usage | undefined;
+      if (again || !existsSync(a.result_file!)) {
+        if (again) {
+          // The container may have been readied by a sibling since: ready it again, so the env file names this process's proxy.
+          rt.starts.delete(container);
+          const r = rt.rerun(a, again.paragraph, again.session);
+          if (!r) return { code: 2, error: engine.modelCommandMissing(a.agent!.profile, a.agent!.model!) };
+          current = r;
+        } else {
+          const plan = a.agent!.model !== undefined ? rt.modelPlan(a) : undefined;
+          if (plan === null) return { code: 2, error: engine.modelCommandMissing(a.agent!.profile, a.agent!.model!) };
+          current = rt.launch(a, plan);
+        }
+        rt.running.set(current.key, current);
+        await current.child.done;
+        if (signal !== null || hard) return { code: signal === 'SIGINT' ? 130 : 143 };
+        if (current.refused) return { code: 1, error: current.refused };
+        if (current.killed && current.stop) {
+          const s = await current.stop;
+          if (s.kind === 'stopped') return reportOut({ issue: a.issue, stage: s.stage });
+          if (s.kind === 'failed') return { code: 1, error: s.message };
+          return reportOut(moved() ?? { issue: a.issue, stage: a.stage });
+        }
+        session = current.model ? (current.model.seen ?? current.model.session) : undefined;
+        usage = current.model?.usage;
+      }
+      const f = await rt.finishAgent(a, session, usage, moved);
+      switch (f.kind) {
+        case 'reported':
+        case 'advisory':
+          return reportOut(f.out);
+        case 'moved':
+          return reportOut(f.at);
+        case 'refused':
+        case 'advisory-refused':
+          return { code: 2, error: f.message };
+        case 'failed':
+          return { code: 1, error: f.message };
+        case 'abandoned':
+          return { code: 2, error: `result rejected twice, left for a person: ${f.message}` };
+        case 'halted':
+          return { code: signal === 'SIGINT' ? 130 : 143 };
+        case 'rerun':
+          again = { paragraph: f.paragraph, ...(session ? { session } : {}) };
+      }
+    }
+  }
+
+  try {
+    // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs.
+    ctx.store.writeLiveMarker(a.issue, marker);
+    let result: AgentOutcome | 'hard';
+    try {
+      result = await Promise.race([body(), hardStopped]);
+    } catch (e) {
+      if (signal === null && !hard) throw e;
+      result = { code: 1 };
+    }
+    if (signal !== null || hard) {
+      if (cleanup) {
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([cleanup, hardStopped, new Promise<void>((r) => (timer = setTimeout(r, CLEANUP_MS)))]);
+        clearTimeout(timer);
+      }
+      return { code: signal === 'SIGINT' ? 130 : 143 };
+    }
+    await Promise.all(rt.stops);
+    return result as AgentOutcome;
+  } finally {
+    signals.off('SIGINT', onSignal);
+    signals.off('SIGTERM', onSignal);
+    await closeAllProxies();
+    try {
+      ctx.store.removeLiveMarker(a.issue, marker);
+    } catch {
+      // gone with the job
+    }
+  }
 }

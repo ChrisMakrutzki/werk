@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { advance, findingAddressed, makeCtx, next, type Ctx } from '../src/engine.js';
+import { type Action, advance, findingAddressed, makeCtx, next, sandboxedAsExec, type Ctx } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
@@ -299,5 +299,36 @@ describe('a refusal to run git', () => {
     assert.equal(entries.length, 2, 'one per refusal');
     assert.deepEqual({ ...entries[0], at: undefined }, { at: undefined, issue: 7, kind: 'git-config', path: wt, keys: ['core.fsmonitor (/repo/.git/config)'] });
     assert.equal(ctx.store.get(7)!.stage, 'ready-to-merge');
+  });
+});
+
+describe('sandboxedAsExec', () => {
+  const act = (over: Partial<Action> = {}): Action => ({ issue: 7, stage: 'build', kind: 'agent', agent: { profile: 'p', sandbox: 'box', command: 'x' }, worktree: '/wt', cwd: '/wt', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git', ...over });
+  const withRun = (model_command?: string) => config({ run: model_command === undefined ? {} : { model_command } });
+
+  it('turns a sandboxed command profile into the werk agent exec action, keeping the rest and dropping the agent', () => {
+    const [a] = sandboxedAsExec([act()], withRun(), '/my repo');
+    assert.deepEqual(a, { issue: 7, stage: 'build', kind: 'exec', command: "werk -C '/my repo' agent 7", worktree: '/wt', cwd: '/my repo', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git' });
+    assert.ok(!('agent' in a!));
+  });
+
+  it('names the reviewer of a review action and keeps its advisory flag, answer and return', () => {
+    const [a] = sandboxedAsExec([act({ stage: 'review', reviewer: "o'neil", advisory: true, return: 'answer', answer: 'X' })], withRun(), '/r');
+    assert.equal(a!.command, "werk -C /r agent 7 --reviewer 'o'\\''neil'");
+    assert.deepEqual([a!.kind, a!.reviewer, a!.advisory, a!.return, a!.answer], ['exec', "o'neil", true, 'answer', 'X']);
+  });
+
+  it('turns a sandboxed model profile into exec only with [run] model_command', () => {
+    const model = act({ agent: { profile: 'm', model: 'm-x', sandbox: 'box' } });
+    assert.equal(sandboxedAsExec([model], withRun('stub {brief}'), '/r')[0]!.kind, 'exec');
+    const [kept] = sandboxedAsExec([model], withRun(), '/r');
+    assert.deepEqual(kept, model);
+  });
+
+  it('leaves an unsandboxed action, a gate and a check exec action as they are', () => {
+    const plain = act({ agent: { profile: 'p', command: 'x' } });
+    const gate = act({ stage: 'gate', kind: 'exec', agent: undefined, command: 'werk -C /r gate 7' });
+    const input = [plain, gate];
+    assert.deepEqual(sandboxedAsExec(input, withRun('stub'), '/r'), input);
   });
 });

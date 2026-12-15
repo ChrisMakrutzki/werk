@@ -13,7 +13,8 @@ branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
 #             resume = "..." with {session} continues an earlier run;
 #             the command writes "session": "<handle>" into its result for it
 #   sandbox = "agent"   names a [sandboxes.<name>] table; "" means none.
-#             `werk run` runs the command in a container; /werk does not run it at all (use `werk run`).
+#             `werk run` runs the command in a container; /werk runs it through `werk agent`, which does the same.
+#             A model profile with a sandbox needs [run] model_command under either driver.
 [agents.fast]
 model = ""
 [agents.balanced]

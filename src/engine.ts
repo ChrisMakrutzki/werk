@@ -198,7 +198,7 @@ export interface AgentSpec {
   model?: string;
   command?: string;
   resume?: string;
-  /** The `[sandboxes.<name>]` the profile runs in, a command profile or a model profile; only `werk run` runs it, in a container (a model profile needs `[run] model_command`). */
+  /** The `[sandboxes.<name>]` the profile runs in, a command profile or a model profile; `werk run` and `werk agent` run it, in a container (a model profile needs `[run] model_command`). */
   sandbox?: string;
 }
 
@@ -424,8 +424,9 @@ function writePrompt(running: Running, job: Job, stage: Stage, reviewer: string 
 /**
  * `running`: what `next` read from the journal, and the result files of the agent actions the caller runs. The prompt of a running
  * action is left as it is; one that ran before and has a non-regular file at its prompt path throws `PromptGivenUp`.
+ * `only`: a review's reviewer, the one action to build.
  */
-async function agentActions(ctx: Ctx, job: Job, running: Running): Promise<Action[]> {
+async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string): Promise<Action[]> {
   const { config, store, root } = ctx;
   const n = job.issue;
   const issue = await ctx.source.get(n);
@@ -435,7 +436,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running): Promise<Actio
   if (job.stage === 'review') {
     const diffBase = await ctx.forge.diffBase();
     // A check that already reported (its result file exists) waits for the round's others: no action to run again.
-    const todo = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).filter((name) => {
+    const todo = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).filter((name) => only === undefined || name === only).filter((name) => {
       const r = config.reviewers.find((x) => x.name === name);
       return r?.check === undefined || !existsSync(store.resultFile(n, 'review', name, job.worktree));
     });
@@ -703,7 +704,7 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   for (const job of jobs) {
     at.issue = job.issue;
     try {
-      actions.push(...(await actionsFor(ctx, job, state)));
+      actions.push(...(await actionsFor(ctx, job, withLive(ctx, job, state))));
     } catch (e) {
       if (!(e instanceof PromptGivenUp)) throw e;
       await giveUpPrompt(ctx, job.issue, e);
@@ -720,6 +721,69 @@ async function giveUpPrompt(ctx: Ctx, n: number, g: PromptGivenUp): Promise<void
     ctx.journal.append(n, { kind: 'abandoned', stage: g.stage, ...(g.reviewer ? { reviewer: g.reviewer } : {}), error: g.message });
     await advance(ctx, job, { type: 'stopped', reason: `${g.message}; an agent may have replaced it. Remove it, then werk resume ${n}` });
   });
+}
+
+/** `running` plus the result files of the job's actions a live `werk agent` process runs (it leaves a marker): their prompt files stay as they are too. */
+function withLive(ctx: Ctx, job: Job, running: Running): Running {
+  const keys = job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build' || job.stage === 'review' ? ctx.store.liveAgents(job.issue) : [];
+  if (!keys.length) return running;
+  const all = new Set(running.files);
+  for (const key of keys) {
+    if (job.stage === 'review' ? key.startsWith('review.') : key === job.stage) {
+      all.add(ctx.store.resultFile(job.issue, job.stage, job.stage === 'review' ? key.slice('review.'.length) : undefined, job.worktree ?? undefined));
+    }
+  }
+  return { ...running, files: all };
+}
+
+/** The message for a model profile when there is no `[run] model_command` to run it with. */
+export function modelCommandMissing(profile: string, model: string): string {
+  return `profile "${profile}" uses a model ("${model}"); set [run] model_command to run model profiles under werk run`;
+}
+
+/**
+ * What `werk next` prints: an agent action whose profile has a sandbox becomes the exec action `werk agent` that runs it, when
+ * werk can (a command profile always, a model profile with `[run] model_command`). `werk run` runs the engine's own agent form.
+ */
+export function sandboxedAsExec(actions: Action[], config: Pick<Config, 'run'>, root: string): Action[] {
+  return actions.map((a): Action => {
+    if (a.kind !== 'agent' || a.agent?.sandbox === undefined || (a.agent.model !== undefined && config.run.model_command === undefined)) return a;
+    const { agent: _agent, ...rest } = a;
+    return { ...rest, kind: 'exec', command: `werk -C ${shellQuote(root)} agent ${a.issue}${a.reviewer ? ` --reviewer ${shellQuote(a.reviewer)}` : ''}`, cwd: root };
+  });
+}
+
+/**
+ * The agent action of job `n` for `werk agent`: built the way `next` builds it (it renders and writes the prompt file) but without
+ * reconciling, claiming, merging or rebasing anything. A usage error when the job has no such action, or it is not one werk runs.
+ */
+export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promise<Action> {
+  return refusing(ctx, () => n, async () => {
+    const job = jobOrFail(ctx, n);
+    if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+    if (job.stage === 'review') {
+      const pending = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name));
+      const r = ctx.config.reviewers.find((x) => x.name === reviewer);
+      if (r?.check !== undefined) throw new UsageError(checkReviewerMessage(r.name));
+      if (!reviewer || !r || !pending.includes(reviewer)) throw new UsageError(`in the review stage, agent needs --reviewer with one of: ${pending.join(', ')}`);
+    } else if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+    const entries = ctx.journal.read();
+    const state: Running = { entries, journal: new Set(runningActions(entries).keys()) };
+    const a = (await agentActions(ctx, job, withLive(ctx, job, state), reviewer))[0];
+    if (!a) throw new UsageError(`issue #${n} has no ${job.stage} action to run`);
+    const p = a.agent!;
+    if (p.sandbox === undefined) throw new UsageError(`profile "${p.profile}" has no sandbox; a driver runs it itself`);
+    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(p.profile, p.model));
+    return a;
+  });
+}
+
+/** Where job `a.issue` is now when `werk agent` must not go on with `a` (the stage changed, the reviewer is not pending any more, the job is gone); else null. */
+export function movedOn(ctx: Ctx, a: Pick<Action, 'issue' | 'stage' | 'reviewer'>): { issue: number; stage: Stage | 'dropped' } | null {
+  const job = ctx.store.get(a.issue);
+  if (!job) return { issue: a.issue, stage: 'dropped' };
+  const there = job.stage === a.stage && (a.reviewer === undefined || ((job.review.pending ?? []).includes(a.reviewer) && !job.review.failed?.includes(a.reviewer)));
+  return there ? null : { issue: a.issue, stage: job.stage };
 }
 
 /** The same-repo issues a body says it `Depends on #N` (one phrase may list several), ascending, without `self`. */
