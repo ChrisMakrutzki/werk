@@ -440,14 +440,15 @@ describe('werk run', () => {
     // Not relaunched: the stub ran once for #7, and #8 ran and was reported.
     assert.equal(stubCalls('build'), 2);
     assert.match(r.err, /#8 build: reported, now /);
-    assert.equal(stage(7), 'build');
+    // After #7's invalid report the journal counts it as running with a link as its prompt, so the next pass gives it up.
+    assert.equal(stage(7), 'needs-human');
     assert.notEqual(stage(8), 'build');
-    // #8 was reported while #7 still ran with its prompt swapped. The stub checked the link while #7 still ran. (The link is still there afterwards: after #7's invalid report the journal counts it as running, so no pass renders its prompt again.)
+    // #8 was reported while #7 still ran with its prompt swapped. The stub checked the link while #7 still ran.
     assert.equal(readFileSync(join(fixture, 'prompt-still-link.7'), 'utf8'), 'yes\n', "werk run left the running #7 build's prompt a symlink");
     const reports = journal().filter((e) => e.kind === 'report' && e.stage === 'build');
     assert.deepEqual(reports.map((e) => (e.kind === 'report' ? [e.issue, e.valid] : null)), [[8, true], [7, false]]);
     // The summary still printed.
-    assert.match(r.out, /^#7 build/m);
+    assert.match(r.out, /^#7 needs-human .*build\.prompt\.md is not a regular file/m);
   });
 
   it('leaves an action rejected twice for a person', () => {
