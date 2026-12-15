@@ -10,7 +10,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, repoSlug } from '../src/config.js';
 import { modelSandboxChecks } from '../src/doctor.js';
-import { continueBrief, freshBrief, shellQuote } from '../src/engine.js';
+import { continueBrief, freshBrief, makeCtx, shellQuote, stopped } from '../src/engine.js';
 import { describe as describeEntry, type JournalEntry } from '../src/journal.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -1206,6 +1206,59 @@ describe('werk run, sandboxed profiles', () => {
       assert.equal(b.code, 0, b.err);
       assert.deepEqual(jobEnvFiles(7), []);
       assert.equal(runD().length, 1, JSON.stringify(runD()));
+    });
+
+    /** Holds the job's container start lock from this process, as a sibling `werk agent` mid-start would. */
+    const holdStartLock = () => {
+      const lock = join(root, '.werk', 'state', '7.start.lock');
+      mkdirSync(lock, { recursive: true });
+      writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+      return lock;
+    };
+    const stopBuild = () => stopped(makeCtx(root, loadConfig(root)), 7, { stage: 'build', why: 'stall', reason: 'stopped by a sibling' });
+
+    it('does not launch a job stopped by another process while it waits on the start lock', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      rmSync(join(root, 'container.log'), { force: true });
+      const lock = holdStartLock();
+      const { exited } = spawnAgent(only(7, 'build'));
+      await sleepUntil(() => existsSync(markerFile(7, 'build')));
+      await new Promise((r) => setTimeout(r, 300));
+      await stopBuild();
+      rmSync(lock, { recursive: true, force: true });
+      const r = await exited;
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'needs-human' });
+      assert.equal(runD().length, 0, JSON.stringify(runD()));
+      assert.equal(calls().filter((c) => c[0] === 'exec' && c.includes('stub-claude')).length, 0);
+      assert.equal(claudeCalls('build').length, 0);
+      assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+      assert.ok(!reports().some((e) => e.stage === 'build'));
+      assert.ok(!existsSync(markerFile(7, 'build')));
+      assert.doesNotMatch(r.err, /sandbox /);
+    });
+
+    it('does not rerun a job stopped between an invalid result and the rerun', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('invalid-first');
+      mark('claude-slow');
+      const a = only(7, 'build');
+      const { exited } = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      const lock = holdStartLock();
+      await sleepUntil(() => existsSync(a.prompt_file!) && prompt(a).includes('werk rejected your result'));
+      await stopBuild();
+      rmSync(lock, { recursive: true, force: true });
+      const r = await exited;
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'needs-human' });
+      assert.equal(claudeCalls('build').length, 1);
+      assert.equal(startedE().filter((e) => e.stage === 'build').length, 1);
+      assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [false]);
+      assert.equal(runD().length, 1, JSON.stringify(runD()));
+      assert.doesNotMatch(r.err, /sandbox /);
     });
 
     it('leaves a running agent\'s prompt alone in next, also once the process is gone while the journal says it runs', async () => {
