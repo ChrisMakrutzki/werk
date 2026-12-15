@@ -3,7 +3,7 @@
 // (plus the `abandoned` journal line for an action it leaves for a person).
 
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
-import { closeSync, existsSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, rmSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { ConfigError } from './config.js';
 import * as engine from './engine.js';
@@ -144,7 +144,11 @@ export function spawnLogged(command: string, cwd: string, logFile: string, argv?
       : spawn(command, { cwd, env: process.env, shell: true, stdio: ['ignore', fd, fd], detached: true });
     pid = child.pid;
     child.on('error', (e) => {
-      appendNoFollow(logFile, `\n[werk] could not start: ${e.message}\n`);
+      try {
+        appendNoFollow(logFile, `\n[werk] could not start: ${e.message}\n`);
+      } catch {
+        // the log is a courtesy
+      }
       resolve(null);
     });
     child.on('close', (code) => resolve(code));
@@ -569,12 +573,12 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   /** The action's own result file: its error when invalid, else null. */
   function checkOwn(a: Action): string | null {
     const file = a.result_file!;
-    if (!existsSync(file)) return `result file ${file} does not exist`;
+    if (!lstatSync(file, { throwIfNoEntry: false })) return `result file ${file} does not exist`;
     let text: string;
     try {
       text = readFileNoFollow(file);
-    } catch {
-      return `result file ${file} is not a regular file`;
+    } catch (e) {
+      return `result file ${(e as Error).message}`;
     }
     const r = parseResult(a.stage as ResultStage, text);
     return r.ok ? null : r.error;
@@ -622,7 +626,16 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         running.set(k, palRunning(a, (ctl) => ((ctl.id = pal), palSend(a, ctl, pal, paragraph))));
         return;
       }
-      appendNoFollow(a.prompt_file!, `\n\n${paragraph}\n`);
+      try {
+        // The folder is re-checked right before the append: the agent may have swapped it or the file for a link.
+        ctx.store.exchangeDir(a.issue, a.worktree ?? undefined);
+        appendNoFollow(a.prompt_file!, `\n\n${paragraph}\n`);
+      } catch (e) {
+        givenUp.add(k);
+        failed = true;
+        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        return;
+      }
       say(`#${a.issue} ${label(a)}: result rejected, starting again`);
       if (palBuild(a)) {
         // No builder to send it to: a new one starts, so pal's sandbox is checked again.
@@ -701,9 +714,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       const file = r?.action.prompt_file;
       if (!file || !existsSync(file)) continue;
       try {
+        ctx.store.exchangeDir(r.action.issue, r.action.worktree ?? undefined);
         if (!readFileNoFollow(file).includes(paragraph)) appendNoFollow(file, `\n\n${paragraph}\n`);
       } catch {
-        // not a regular file: the next prompt render replaces it
+        // not a regular file or folder: the next prompt render replaces it
       }
     }
   }

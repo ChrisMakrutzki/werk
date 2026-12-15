@@ -2,7 +2,7 @@
 // builds actions. Every board, git and PR call goes through the ports.
 
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
+import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
@@ -459,7 +459,8 @@ async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
 
 function readSpec(ctx: Ctx, job: Job): string {
   const p = join(ctx.store.jobDir(job.issue), 'spec.md');
-  return data('spec', existsSync(p) ? readFileNoFollow(p) : '(no spec)');
+  // lstat, not exists: a dangling link is an entry, and reading it is refused with an error naming the path.
+  return data('spec', lstatSync(p, { throwIfNoEntry: false }) ? readFileNoFollow(p) : '(no spec)');
 }
 
 /** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading. */
@@ -495,9 +496,7 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
       }
       const prompt_file = store.promptFile(n, 'review', name, job.worktree);
       const result_file = store.resultFile(n, 'review', name, job.worktree);
-      writeFileNoFollow(
-        prompt_file,
-        renderTemplate(root, ['review'], {
+      const prompt = renderTemplate(root, ['review'], {
           reviewer: name,
           focus: readFileSync(findTemplate(root, [`review-${name}`]), 'utf8').trim(),
           issue_number: String(n),
@@ -511,8 +510,10 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
           conventions: name === 'code' ? conventionsBlock(config.conventions, 'review') : '',
           result_file,
           schema: JSON.stringify(resultJsonSchema('review'), null, 2),
-        }),
-      );
+      });
+      // Re-checked right before the write: the folder may have been swapped since the path was made.
+      store.exchangeDir(n, job.worktree);
+      writeFileNoFollow(prompt_file, prompt);
       const profile = reviewerProfile(r, job.intake);
       const session = job.sessions[`review:${name}`] ?? null;
       const vars = { prompt_file, result_file, worktree: cwd, job_dir: store.exchangeDir(n, job.worktree), usage_file: store.usageFile(n, 'review', name, job.worktree) };
@@ -560,7 +561,10 @@ async function agentActions(ctx: Ctx, job: Job): Promise<Action[]> {
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);
   }
-  writeFileNoFollow(prompt_file, renderTemplate(root, [stage], vars));
+  const prompt = renderTemplate(root, [stage], vars);
+  // Re-checked right before the write: the folder may have been swapped during the awaits above.
+  store.exchangeDir(n, job.worktree);
+  writeFileNoFollow(prompt_file, prompt);
   const session = job.sessions[stage] ?? null;
   const profile = stageConf.agent;
   return [
@@ -780,12 +784,12 @@ function jobOrFail(ctx: Ctx, n: number): Job {
 }
 
 function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: string, stage: S) {
-  if (!existsSync(file)) return { ok: false as const, error: `result file ${file} does not exist` };
+  if (!lstatSync(file, { throwIfNoEntry: false })) return { ok: false as const, error: `result file ${file} does not exist` };
   let text: string;
   try {
     text = readFileNoFollow(file);
   } catch (e) {
-    return { ok: false as const, error: `result file ${file} is not a regular file` };
+    return { ok: false as const, error: `result file ${(e as Error).message}` };
   }
   return parseResult(stage, text);
 }
@@ -797,7 +801,7 @@ function readResult<S extends 'intake' | 'spec' | 'build' | 'review'>(file: stri
 function runUsage(ctx: Ctx, job: Job, stage: Stage, opts: ReportOptions, session: string | undefined): Usage | undefined {
   if (opts.tokens !== undefined) return { tokens: opts.tokens, source: 'driver' };
   if (stage === 'review' && !opts.reviewer) return undefined;
-  const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree);
+  const file = ctx.store.usageFile(job.issue, stage, opts.reviewer, job.worktree); // re-checks the folder right before the read and the remove
   if (existsSync(file)) {
     let u: Usage | null;
     try {
@@ -857,7 +861,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
   for (const name of pending) {
     if (failed.includes(name)) continue;
     const file = store.resultFile(n, 'review', name, job.worktree);
-    if (!existsSync(file)) {
+    if (!lstatSync(file, { throwIfNoEntry: false })) {
       if (name === opts.reviewer) errors.push(`${name}: result file ${file} does not exist`);
       else missing.push(name);
       continue;
@@ -921,7 +925,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
 function reportCounted(ctx: Ctx, job: Job, opts: ReportOptions, reviewer: string): ReportOutcome {
   const n = job.issue;
   const file = ctx.store.resultFile(n, 'review', reviewer, job.worktree);
-  const r = existsSync(file) ? readResult(file, 'review') : undefined;
+  const r = lstatSync(file, { throwIfNoEntry: false }) ? readResult(file, 'review') : undefined;
   const session = opts.session ?? (r?.ok ? r.value.session : undefined) ?? job.sessions[`review:${reviewer}`];
   const usage = runUsage(ctx, job, 'review', { ...opts, reviewer }, session);
   ctx.journal.append(n, { kind: 'report', stage: 'review', reviewer, ...(session ? { session } : {}), valid: true, counted: true, ...(usage ? { usage } : {}) });
