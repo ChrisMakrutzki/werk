@@ -1300,12 +1300,14 @@ describe('werk run, sandboxed profiles', () => {
     const steps = (JSON.parse(dry.out) as { steps: string[] }).steps;
     assert.equal(steps[0], `remove container ${name(7)}`);
     assert.equal(calls().length, before);
+    writeFileSync(state(7, 'container.env'), 'old');
     const r = werk('drop', '7');
     assert.equal(r.code, 0, r.err);
     assert.equal(deleted().filter((n) => n === name(7)).length, 1, 'the job container is deleted once');
     assert.deepEqual(verb('volume', 'delete'), [['volume', 'delete', `${name(7)}-node_modules`]]);
     assert.deepEqual(verb('network', 'delete'), [['network', 'delete', name(7)]]);
     assert.equal(stage(7), undefined);
+    assert.ok(!existsSync(state(7, 'container.env')), 'the legacy env file is gone');
     assert.ok(!existsSync(cache(7, 'container.env')) && !existsSync(dirname(cache(7, 'container.env'))), 'the env file and its empty folder are gone');
   });
 

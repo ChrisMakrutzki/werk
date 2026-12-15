@@ -124,7 +124,6 @@ export const envFilePath = (root: string, issue: number, stage?: string, env: No
 /** Creates `path` as a plain directory when missing, then refuses unless it is a real directory (no link followed) owned by the user. */
 export function ensureOwnDir(path: string): void {
   try {
-    mkdirSync(dirname(path), { recursive: true });
     mkdirSync(path);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
