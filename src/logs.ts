@@ -1,4 +1,4 @@
-// `werk logs`: the readable live log `werk run` writes for a model agent (`.werk/state/live/<n>/<key>.log`), once or followed.
+// `werk logs`: the readable live log `werk run` or `werk agent` writes for a model agent (`.werk/state/live/<n>/<key>.log`), once or followed.
 
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';

@@ -2,14 +2,15 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { repoSlug } from '../src/config.js';
-import { continueBrief, freshBrief } from '../src/engine.js';
+import { loadConfig, repoSlug } from '../src/config.js';
+import { modelSandboxChecks } from '../src/doctor.js';
+import { continueBrief, freshBrief, shellQuote } from '../src/engine.js';
 import { describe as describeEntry, type JournalEntry } from '../src/journal.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -90,12 +91,13 @@ const finish = () => {
   else if (name === 'spec') fs.writeFileSync(result, '{"spec_markdown":"# Spec"}');
   else if (name === 'build') {
     if (consume('claude-blocked')) fs.writeFileSync(result, '{"verdict":"blocked","message":"Postgres or SQLite?"}');
-    else if (marker('invalid-first') && !promptText.includes('werk rejected your result')) fs.writeFileSync(result, '{"verdict":"done"}');
+    else if (marker('always-invalid') || (marker('invalid-first') && !promptText.includes('werk rejected your result'))) fs.writeFileSync(result, '{"verdict":"done"}');
     else fs.writeFileSync(result, '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}');
-  } else fs.writeFileSync(result, '{"verdict":"approve","findings":[]}');
+  } else if (marker('always-invalid-' + name)) fs.writeFileSync(result, '{"verdict":"nonsense"}');
+  else fs.writeFileSync(result, '{"verdict":"approve","findings":[]}');
   send({ type: 'result', subtype: 'success', session_id: sid, duration_ms: 1500, num_turns: 3, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } });
 };
-if (name === 'build' && marker('claude-stall')) hang();
+if (marker('claude-hang') || (name === 'build' && marker('claude-stall'))) hang();
 else if (name === 'build' && marker('claude-loop')) {
   for (let i = 0; i < 6; i++) tool('echo loop');
   hang();
@@ -186,7 +188,11 @@ if (cmd === 'run') {
 else if (cmd === 'inspect') {
   if (!fs.existsSync(box(sub))) fail('container not found: ' + sub);
   console.log(JSON.stringify([{ status: JSON.parse(fs.readFileSync(box(sub), 'utf8')).status, configuration: { id: sub } }]));
-} else if (cmd === 'delete') fs.rmSync(box(args[args.length - 1]), { force: true });
+} else if (cmd === 'delete') {
+  const journal = path.join(F, '..', '.werk', 'state', 'journal.jsonl');
+  fs.appendFileSync(process.env.CONTAINER_LOG + '.deletes', JSON.stringify({ name: args[args.length - 1], stopped: fs.existsSync(journal) && fs.readFileSync(journal, 'utf8').includes('"kind":"stopped"') }) + '\\n');
+  fs.rmSync(box(args[args.length - 1]), { force: true });
+}
 else if (cmd === 'volume') {
   const v = path.join(D, 'volumes', args[2]);
   if (sub === 'create') fs.writeFileSync(v, '');
@@ -750,15 +756,15 @@ describe('werk run, sandboxed profiles', () => {
     }
   });
 
-  describe('a model profile', () => {
-    const MODEL_RUN = '[run]\nmodel_command = "stub-agent {result_file} {prompt_file} {model}"';
-    const modelSandboxed = (run = MODEL_RUN) =>
-      sandboxed()
-        .replaceAll('agent = "stub"', 'agent = "modeled"')
-        .replace('[agents.modeled]\nmodel = "m-x"', '[agents.modeled]\nmodel = "m-x"\nsandbox = "box"')
-        .replace('\n[run]\n', '\n') + `\n${run}\n`;
-    const stubLines = () => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter(Boolean).length : 0);
+  const MODEL_RUN = '[run]\nmodel_command = "stub-agent {result_file} {prompt_file} {model}"';
+  const modelSandboxed = (run = MODEL_RUN) =>
+    sandboxed()
+      .replaceAll('agent = "stub"', 'agent = "modeled"')
+      .replace('[agents.modeled]\nmodel = "m-x"', '[agents.modeled]\nmodel = "m-x"\nsandbox = "box"')
+      .replace('\n[run]\n', '\n') + `\n${run}\n`;
+  const stubLines = () => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter(Boolean).length : 0);
 
+  describe('a model profile', () => {
     it('with model_command runs in the container, never on the host', () => {
       setup(modelSandboxed());
       addIssue(7);
@@ -825,6 +831,423 @@ describe('werk run, sandboxed profiles', () => {
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
       assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
       assert.match(r.err, /#7 build: stopped \(stall\)/);
+    });
+  });
+
+  describe('werk agent', () => {
+    type Act = { issue: number; stage: string; kind: string; command?: string; cwd: string; reviewer?: string; advisory?: boolean; agent?: { profile: string; sandbox?: string }; prompt_file?: string; result_file?: string; worktree: string | null };
+    const actions = (n = 7): Act[] => JSON.parse(werk('--json', 'next', '--only', String(n)).out) as Act[];
+    const asJson = (a: Act) => a.command!.replace(/^werk /, 'werk --json ');
+    const sh = (a: Act) => {
+      const r = spawnSync('sh', ['-c', asJson(a)], { cwd: a.cwd, encoding: 'utf8', env: env() });
+      return { code: r.status, out: r.stdout, err: r.stderr };
+    };
+    const spawnAgent = (a: Act) => {
+      // The pid of the agent this starts, not of an earlier stage's.
+      rmSync(join(fixture, 'claude.pid'), { force: true });
+      const child = spawn('sh', ['-c', asJson(a)], { cwd: a.cwd, env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+      procs.push(child);
+      let out = '';
+      let err = '';
+      child.stdout!.on('data', (d: Buffer) => (out += d));
+      child.stderr!.on('data', (d: Buffer) => (err += d));
+      const exited = new Promise<{ code: number | null; out: string; err: string }>((res) => child.on('close', (code) => res({ code, out, err })));
+      return { child, exited };
+    };
+    const only = (n: number, stg: string, reviewer?: string): Act => {
+      const found = actions(n).filter((a) => a.stage === stg && a.reviewer === reviewer);
+      assert.equal(found.length, 1, JSON.stringify(found));
+      return found[0]!;
+    };
+    /** Runs the one action of the stage and returns what it printed. */
+    const step = (stg: string, n = 7) => {
+      const a = only(n, stg);
+      assert.equal(a.kind, 'exec');
+      const r = sh(a);
+      assert.equal(r.code, 0, r.err);
+      return JSON.parse(r.out) as { issue: number; stage: string; waiting_for?: string[] };
+    };
+    const toBuild = (n = 7) => {
+      addIssue(n);
+      assert.deepEqual(step('intake', n), { issue: n, stage: 'spec' });
+      assert.deepEqual(step('spec', n), { issue: n, stage: 'build' });
+    };
+    const toReview = (n = 7) => {
+      toBuild(n);
+      assert.deepEqual(step('build', n), { issue: n, stage: 'gate' });
+      assert.equal(werk('gate', String(n)).code, 0);
+      assert.equal(stage(n), 'review');
+    };
+    const UX = '\n[[reviewers]]\nname = "ux"\nagent = "modeled"\nalways = true\n';
+    const claudeSandboxed = (extra = '') => modelSandboxed(claudeRun(extra));
+    const reports = () => journal().filter((e) => e.kind === 'report') as Extract<JournalEntry, { kind: 'report' }>[];
+    const startedE = () => journal().filter((e) => e.kind === 'started') as Extract<JournalEntry, { kind: 'started' }>[];
+    const markerFile = (n: number, key: string) => join(root, '.werk', 'state', 'live', String(n), `${key}.pid`);
+    const prompt = (a: Act) => readFileSync(a.prompt_file!, 'utf8');
+    const gone = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+
+    it('hands a sandboxed model build out as exec, runs it in the job container, and journals and reports it itself', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      assert.equal(a.kind, 'exec');
+      assert.equal(a.command, `werk -C ${shellQuote(root)} agent 7`);
+      assert.equal(a.cwd, root);
+      assert.ok(!('agent' in a), 'an exec action carries no agent to start');
+      assert.ok(a.prompt_file!.endsWith('build.prompt.md') && a.result_file!.endsWith('build.result.json'));
+      assert.equal(a.worktree, worktree(7));
+      assert.match(werk('next', '--only', '7').out, /#7 build: werk -C \S+ agent 7\n {2}prompt .*build\.prompt\.md\n {2}result .*build\.result\.json/);
+
+      const r = sh(a);
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'gate' });
+      assert.match(r.err, /#7 build: started \(model m-x\)/);
+      assert.equal(stage(7), 'gate');
+      const wt = worktree(7);
+      const stubs = execs().filter((c) => c.at(-1)!.startsWith('stub-claude '));
+      assert.equal(claudeCalls().length, stubs.length, 'every stub-claude call is a container call');
+      const build = stubs.find((c) => c.at(-1)!.includes('build.result.json'))!;
+      assert.deepEqual([build[0], build[3], build[4], build[5], build[6], build[7]], ['exec', '-w', wt, name(7), 'sh', '-c']);
+      const sid = claudeCalls('build')[0]!.sid;
+      assert.deepEqual(startedE().filter((e) => e.stage === 'build').map((e) => e.session), [sid]);
+      const report = reports().find((e) => e.stage === 'build' && e.valid)!;
+      assert.equal(report.usage?.source, 'stream');
+      assert.equal(report.session, sid);
+      assert.match(liveLog(7, 'build'), /init {2}session [0-9a-f-]{36} model m-x\n[\s\S]*done {2}success/);
+      assert.ok(!existsSync(markerFile(7, 'build')), 'the marker is gone with the process');
+      assert.equal(deleted().includes(name(7)), false, 'the job container outlives a normal end');
+    });
+
+    it('prints the human report line without --json', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      const r = spawnSync('sh', ['-c', a.command!], { cwd: a.cwd, encoding: 'utf8', env: env() });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, '#7: now gate\n');
+    });
+
+    it('runs a sandboxed reviewer: the command carries --reviewer, the round waits for the other, the second closes it', () => {
+      setup(claudeSandboxed() + UX);
+      toReview();
+      const ux = only(7, 'review', 'ux');
+      const code = only(7, 'review', 'code');
+      assert.equal(code.command, `werk -C ${shellQuote(root)} agent 7 --reviewer code`);
+      assert.equal(ux.command, `werk -C ${shellQuote(root)} agent 7 --reviewer ux`);
+      assert.ok(!('agent' in ux) && !('agent' in code));
+      const first = sh(ux);
+      assert.equal(first.code, 0, first.err);
+      assert.deepEqual(JSON.parse(first.out), { issue: 7, stage: 'review', waiting_for: ['code'] });
+      assert.match(first.err, /#7 review \(ux\): started \(model m-x\)/);
+      const second = sh(code);
+      assert.equal(second.code, 0, second.err);
+      assert.deepEqual(JSON.parse(second.out), { issue: 7, stage: 'ready-to-merge' });
+      assert.equal(reports().filter((e) => e.stage === 'review' && e.valid).length, 2);
+      assert.deepEqual(startedE().filter((e) => e.stage === 'review').map((e) => e.reviewer).sort(), ['code', 'ux']);
+      assert.match(liveLog(7, 'review.ux'), /init/);
+    });
+
+    it('reports an advisory reviewer failed when its result is invalid twice, and exits 0', () => {
+      setup(claudeSandboxed() + UX.replace('always = true', 'always = true\nmode = "advisory"'));
+      toReview();
+      mark('always-invalid-review.ux');
+      const ux = only(7, 'review', 'ux');
+      assert.equal(ux.advisory, true);
+      const r = sh(ux);
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'review', waiting_for: ['code'] });
+      assert.equal(claudeCalls('review.ux').length, 2, 'one rerun');
+      const mine = reports().filter((e) => e.reviewer === 'ux');
+      assert.deepEqual(mine.map((e) => [e.valid, e.failed ?? false]), [[false, false], [false, false], [true, true]]);
+      assert.equal(journal().filter((e) => e.kind === 'abandoned').length, 0);
+    });
+
+    it('reruns a rejected result once, continuing the session with the rejection in its brief', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('invalid-first');
+      const r = sh(only(7, 'build'));
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'gate' });
+      assert.match(r.err, /#7 build: result rejected, starting again/);
+      const [first, again] = claudeCalls('build');
+      assert.equal(first!.mode, 'new');
+      assert.equal(again!.mode, 'resume');
+      assert.equal(again!.sid, first!.sid);
+      assert.match(again!.brief, /werk rejected your result: invalid build result for #7: .*Fix the result file, then stop\./);
+      assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [false, true]);
+      assert.equal(startedE().filter((e) => e.stage === 'build').length, 2, 'each run is journaled');
+    });
+
+    it('leaves a result rejected twice for a person: exit 2, abandoned, the job stays in build', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('always-invalid');
+      const r = sh(only(7, 'build'));
+      assert.equal(r.code, 2, r.err);
+      assert.match((JSON.parse(r.out) as { error: string }).error, /result rejected twice, left for a person: invalid build result for #7/);
+      assert.equal(stage(7), 'build');
+      assert.equal(journal().filter((e) => e.kind === 'abandoned').length, 1);
+      assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [false, false]);
+      assert.equal(claudeCalls('build').length, 2);
+    });
+
+    it('without model_command next keeps the agent form and werk agent refuses with no container call', () => {
+      setup(modelSandboxed(''));
+      addIssue(7);
+      const [a] = actions();
+      assert.equal(a!.kind, 'agent');
+      assert.equal(a!.agent!.sandbox, 'box');
+      assert.ok(!('command' in a!));
+      const before = journal().length;
+      const r = sh({ ...a!, command: `werk -C ${shellQuote(root)} agent 7`, cwd: root });
+      assert.equal(r.code, 2, r.err);
+      assert.match((JSON.parse(r.out) as { error: string }).error, /profile "modeled" uses a model \("m-x"\); set \[run\] model_command/);
+      assert.equal(journal().length, before);
+      assert.deepEqual(calls(), []);
+      const warned = modelSandboxChecks(loadConfig(root));
+      assert.deepEqual(warned.map((c) => [c.name, c.warn]), [['profile modeled sandbox', true]]);
+    });
+
+    it('runs a sandboxed command profile in a one-shot container, gone afterwards', () => {
+      addIssue(7);
+      const [a] = actions();
+      assert.equal(a!.kind, 'exec');
+      assert.equal(a!.command, `werk -C ${shellQuote(root)} agent 7`);
+      assert.equal(a!.worktree, null);
+      assert.ok(!('agent' in a!));
+      const r = sh(a!);
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'spec' });
+      assert.deepEqual(runRm().map((c) => c[c.indexOf('--name') + 1]), [name(7, '-intake')]);
+      assert.equal(execs().filter((c) => c[5] === name(7, '-intake') && c.at(-1)!.startsWith('stub-agent ')).length, 1);
+      assert.equal(stubCalls('intake'), 1);
+      assert.deepEqual(deleted(), [name(7, '-intake')]);
+      assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+      assert.deepEqual(startedE().map((e) => e.stage), ['intake']);
+      assert.equal(runD().length, 0, 'no job container for a stage without a worktree');
+    });
+
+    it('is a usage error, with nothing journaled and no container call, for what it cannot run', () => {
+      setup(claudeSandboxed() + '\n[[reviewers]]\nname = "size"\ncheck = "true"\nalways = true\n' + UX);
+      toReview();
+      const agent = (...args: string[]) => werk('--json', 'agent', ...args);
+      const rejects = (r: ReturnType<typeof werk>, message: RegExp) => {
+        assert.equal(r.code, 2, r.err);
+        assert.match((JSON.parse(r.out) as { error: string }).error, message);
+      };
+      const entries = journal().length;
+      const callsBefore = calls().length;
+      rejects(agent('99'), /no job for issue #99/);
+      rejects(agent('7'), /needs --reviewer with one of: /);
+      rejects(agent('7', '--reviewer', 'nope'), /needs --reviewer with one of: /);
+      rejects(agent('7', '--reviewer', 'size'), /reviewer "size" is a check; werk check runs and reports it/);
+      rejects(agent(), /agent needs an issue number/);
+      assert.equal(stage(7), 'review');
+      assert.equal(journal().length, entries);
+      assert.equal(calls().length, callsBefore);
+    });
+
+    it('is a usage error in a stage that runs no agent, or with --reviewer outside review', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const unchanged = (args: string[], message: RegExp) => {
+        const entries = journal().length;
+        const callsBefore = calls().length;
+        const r = werk('--json', 'agent', ...args);
+        assert.equal(r.code, 2, r.err);
+        assert.match((JSON.parse(r.out) as { error: string }).error, message);
+        assert.equal(journal().length, entries);
+        assert.equal(calls().length, callsBefore);
+      };
+      unchanged(['7', '--reviewer', 'code'], /--reviewer only applies to the review stage; issue #7 is in "build"/);
+      step('build');
+      unchanged(['7'], /issue #7 is in stage "gate", which runs no agent/);
+    });
+
+    it('refuses a profile without a sandbox: a driver runs it itself', () => {
+      setup(config());
+      addIssue(7);
+      const [a] = actions();
+      assert.equal(a!.kind, 'agent');
+      const r = werk('--json', 'agent', '7');
+      assert.equal(r.code, 2, r.err);
+      assert.match((JSON.parse(r.out) as { error: string }).error, /profile "stub" has no sandbox; a driver runs it itself/);
+      assert.equal(stubCalls('intake'), 0);
+      assert.ok(!journal().some((e) => e.kind === 'started'));
+    });
+
+    it('reports an existing valid result file without starting the agent', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      writeFileSync(a.result_file!, JSON.stringify({ verdict: 'done', pr_title: 'T', pr_body: 'B.' }));
+      const before = calls().length;
+      const r = sh(a);
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'gate' });
+      assert.equal(claudeCalls('build').length, 0);
+      assert.equal(calls().length, before, 'no container call');
+      assert.ok(!startedE().some((e) => e.stage === 'build'));
+      assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [true]);
+    });
+
+    it('counts an existing invalid result file as the first rejection', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      writeFileSync(a.result_file!, '{"verdict":"done"}');
+      const r = sh(a);
+      assert.equal(r.code, 0, r.err);
+      assert.equal(claudeCalls('build').length, 1, 'started once, to rerun');
+      assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [false, true]);
+    });
+
+    it('refuses without CLAUDE_CODE_OAUTH_TOKEN: exit 1, sandbox box on stderr, nothing journaled as started', () => {
+      setup(claudeSandboxed());
+      addIssue(7);
+      extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+      const a = only(7, 'intake');
+      const r = sh(a);
+      assert.equal(r.code, 1, r.err);
+      assert.match(r.err, /sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      assert.match((JSON.parse(r.out) as { error: string }).error, /^sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      assert.ok(!journal().some((e) => e.kind === 'started'));
+      assert.equal(claudeCalls().length, 0);
+      assert.equal(stage(7), 'intake');
+    });
+
+    it('starts the job container once for reviewers started together, and both report', async () => {
+      setup(claudeSandboxed() + UX);
+      toReview();
+      rmSync(join(fixture, 'container', 'containers', name(7)));
+      rmSync(join(root, 'container.log'));
+      const ux = only(7, 'review', 'ux');
+      const code = only(7, 'review', 'code');
+      const [a, b] = await Promise.all([spawnAgent(ux).exited, spawnAgent(code).exited]);
+      assert.equal(a.code, 0, a.err);
+      assert.equal(b.code, 0, b.err);
+      assert.equal(runD().length, 1, JSON.stringify(runD()));
+      assert.equal(stage(7), 'ready-to-merge');
+      assert.equal(reports().filter((e) => e.stage === 'review' && e.valid).length, 2);
+      assert.ok(!existsSync(join(root, '.werk', 'state', '7.start.lock')), 'the lock is released');
+    });
+
+    it('leaves a running agent\'s prompt alone in next, also once the process is gone while the journal says it runs', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('claude-stall');
+      const a = only(7, 'build');
+      const { child, exited } = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      assert.ok(existsSync(markerFile(7, 'build')), 'a live agent leaves a marker');
+      assert.equal(gone(Number(readFileSync(markerFile(7, 'build'), 'utf8'))), false, 'it names a live process');
+      appendFileSync(a.prompt_file!, '\nKEEP THIS\n');
+      assert.equal(werk('next', '--only', '7').code, 0);
+      assert.match(prompt(a), /KEEP THIS/);
+      child.kill('SIGTERM');
+      const r = await exited;
+      assert.equal(r.code, 143, r.err);
+      assert.ok(!existsSync(markerFile(7, 'build')));
+      // `started` is journaled and no report followed, so the journal says it still runs and next leaves the prompt alone.
+      assert.equal(werk('next', '--only', '7').code, 0);
+      assert.match(prompt(a), /KEEP THIS/);
+    });
+
+    it('ignores a marker whose process is gone', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      mkdirSync(dirname(markerFile(7, 'build')), { recursive: true });
+      writeFileSync(markerFile(7, 'build'), '2147483646\n');
+      appendFileSync(a.prompt_file!, '\nSTALE\n');
+      assert.equal(werk('next', '--only', '7').code, 0);
+      assert.doesNotMatch(prompt(a), /STALE/);
+      assert.ok(!existsSync(markerFile(7, 'build')), 'cleared');
+    });
+
+    it('stops a stalled agent: needs-human, journaled before the job container is removed, exit 0', () => {
+      setup(claudeSandboxed('stall_minutes = 0.01\n'));
+      toBuild();
+      mark('claude-stall');
+      const r = sh(only(7, 'build'));
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'needs-human' });
+      assert.equal(stage(7), 'needs-human');
+      const [stop] = journal().filter((e) => e.kind === 'stopped');
+      assert.ok(stop && stop.kind === 'stopped' && stop.why === 'stall' && stop.stage === 'build');
+      assert.equal(reports().filter((e) => e.stage === 'build').length, 0);
+      assert.ok(deleted().includes(name(7)));
+      const deletes = readFileSync(join(root, 'container.log.deletes'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l) as { name: string; stopped: boolean });
+      const mine = deletes.filter((d) => d.name === name(7));
+      assert.ok(mine.length > 0 && mine.every((d) => d.stopped), `stopped is journaled before the container goes: ${JSON.stringify(mine)}`);
+      assert.match(liveLog(7, 'build'), /werk {2}stopped: build stalled/);
+      assert.ok(!existsSync(markerFile(7, 'build')));
+    });
+
+    it('prints a job that moved on and does nothing more', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('claude-stall');
+      const a = only(7, 'build');
+      const { exited } = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      // A person drops the job while the agent runs; the agent then finishes (it ends with the container).
+      const pid = Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'));
+      assert.equal(werk('drop', '7').code, 0);
+      process.kill(pid, 'SIGTERM');
+      const r = await exited;
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'dropped' });
+      assert.ok(!journal().some((e) => e.kind === 'report' && e.stage === 'build'));
+    });
+
+    it('kills the agent on SIGTERM: exit 143, nothing reported, its one-shot removed', async () => {
+      setup(claudeSandboxed());
+      addIssue(7);
+      mark('claude-hang');
+      const a = only(7, 'intake');
+      const { child, exited } = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      assert.ok(existsSync(markerFile(7, 'intake')));
+      const pid = Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'));
+      child.kill('SIGTERM');
+      const r = await exited;
+      assert.equal(r.code, 143, r.err);
+      assert.equal(r.out, '');
+      assert.ok(!journal().some((e) => e.kind === 'report'));
+      assert.ok(gone(pid), 'the agent is gone');
+      assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
+      assert.ok(deleted().includes(name(7, '-intake')));
+      assert.ok(!existsSync(markerFile(7, 'intake')));
+    });
+
+    it('removes the job container on an interrupt only when no other live werk agent of the job runs', async () => {
+      setup(claudeSandboxed());
+      toBuild();
+      mark('claude-hang');
+      const a = only(7, 'build');
+      // A sibling that is alive keeps the container.
+      mkdirSync(dirname(markerFile(7, 'review.code')), { recursive: true });
+      writeFileSync(markerFile(7, 'review.code'), `${process.pid}\n`);
+      const first = spawnAgent(a);
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      first.child.kill('SIGINT');
+      assert.equal((await first.exited).code, 130);
+      assert.equal(deleted().includes(name(7)), false, 'left to the sibling');
+      rmSync(markerFile(7, 'review.code'));
+      const second = spawnAgent(only(7, 'build'));
+      await sleepUntil(() => existsSync(join(fixture, 'claude.pid')));
+      second.child.kill('SIGTERM');
+      assert.equal((await second.exited).code, 143);
+      assert.ok(deleted().includes(name(7)), 'removed when nobody else needs it');
     });
   });
 

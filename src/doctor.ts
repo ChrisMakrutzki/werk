@@ -52,7 +52,7 @@ export function modelSandboxChecks(config: Config): Check[] {
   const checks: Check[] = [];
   for (const [name, p] of Object.entries(config.agents)) {
     if (p.model === undefined || p.sandbox === undefined) continue;
-    if (config.run.model_command === undefined) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: 'no [run] model_command: `werk run` refuses it, and `/werk` leaves sandboxed actions alone' });
+    if (config.run.model_command === undefined) checks.push({ name: `profile ${name} sandbox`, ok: true, warn: true, detail: 'no [run] model_command: neither `werk run` nor `werk agent` (what `/werk` runs it with) can run it, and `/werk` leaves the action alone' });
   }
   return checks;
 }
