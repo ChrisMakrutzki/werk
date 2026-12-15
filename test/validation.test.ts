@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { describe, it } from 'node:test';
 import { ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
-import { agentSpec, dependsOn, modelCommand, palSandboxStatus } from '../src/engine.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, palSandboxDriftChecks, sandboxChecks } from '../src/doctor.js';
+import { agentSpec, dependsOn, modelCommand, palSandboxStatus, readPalSandboxConfig } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -923,6 +923,83 @@ describe('sandboxes', () => {
         } finally {
           rmSync(dir, { recursive: true, force: true });
         }
+      });
+    });
+
+    describe('pal sandbox drift', () => {
+      const cfg = (build: Record<string, unknown> = { model: 'm', sandbox: 'box' }) =>
+        config({ agents: { ...BASE_CONFIG.agents, fast: build }, sandboxes: { box: {} }, stages: { ...BASE_CONFIG.stages, build: { agent: 'fast' } } });
+      const GIT = ['GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL'];
+      const image = sandboxImage('box', {} as never, '/x/myrepo');
+      const agreeing = { image, env: ['CLAUDE_CODE_OAUTH_TOKEN', ...GIT] };
+      it('gives no row when the configs agree', () => {
+        assert.deepEqual(palSandboxDriftChecks(cfg(), '/x/myrepo', agreeing), []);
+      });
+      it('warns when the image differs, naming both', () => {
+        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { ...agreeing, image: 'ubuntu:24.04' });
+        assert.equal(cs.length, 1);
+        assert.deepEqual({ name: cs[0]!.name, ok: cs[0]!.ok, warn: cs[0]!.warn }, { name: 'pal sandbox', ok: true, warn: true });
+        assert.match(cs[0]!.detail, /"ubuntu:24\.04".*"werk-myrepo"/);
+        assert.match(palSandboxDriftChecks(cfg(), '/x/myrepo', { env: agreeing.env })[0]!.detail, /image is not set.*"werk-myrepo"/);
+      });
+      it('warns when the token is not listed', () => {
+        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image, env: GIT });
+        assert.equal(cs.length, 1);
+        assert.match(cs[0]!.detail, /CLAUDE_CODE_OAUTH_TOKEN/);
+      });
+      it('warns once, listing only the missing git names', () => {
+        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image, env: ['CLAUDE_CODE_OAUTH_TOKEN', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL'] });
+        assert.equal(cs.length, 1);
+        assert.match(cs[0]!.detail, /lacks GIT_COMMITTER_NAME, GIT_COMMITTER_EMAIL;/);
+        assert.doesNotMatch(cs[0]!.detail, /GIT_AUTHOR/);
+      });
+      it('reports each drift in order, never as a failure', () => {
+        const cs = palSandboxDriftChecks(cfg(), '/x/myrepo', { image: 'other', env: [] });
+        assert.equal(cs.length, 3);
+        assert.deepEqual(cs.map((c) => c.ok), [true, true, true]);
+        assert.match(cs[0]!.detail, /image/);
+        assert.match(cs[1]!.detail, /CLAUDE_CODE_OAUTH_TOKEN/);
+        assert.match(cs[2]!.detail, /GIT_AUTHOR_NAME/);
+      });
+      it('gives no row without a pal config, a sandbox, or on a command profile', () => {
+        assert.deepEqual(palSandboxDriftChecks(cfg(), '/x/myrepo', null), []);
+        assert.deepEqual(palSandboxDriftChecks(cfg({ model: 'm' }), '/x/myrepo', { env: [] }), []);
+        assert.deepEqual(palSandboxDriftChecks(cfg({ command: 'x', sandbox: 'box' }), '/x/myrepo', { env: [] }), []);
+      });
+      it('adds no pal sandbox row to doctor when no sandbox is used', async () => {
+        await withDir(async ({ dir }) => {
+          writeFileSync(join(dir, '.werk', 'config.toml'), 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "fixture"\ndir = "f"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n');
+          assert.equal((await doctor(dir)).find((c) => c.name === 'pal sandbox'), undefined);
+        });
+      });
+    });
+
+    describe('readPalSandboxConfig', () => {
+      const withPal = (reply: string, toml: string | null, fn: (dir: string, env: NodeJS.ProcessEnv) => void) =>
+        withDir(async ({ dir, env }) => {
+          tool(dir, 'pal', `echo '${reply}'`);
+          if (toml !== null) {
+            mkdirSync(join(dir, '.pal'));
+            writeFileSync(join(dir, '.pal', 'config.toml'), toml);
+          }
+          fn(dir, env());
+        });
+      it('uses the sandbox that pal host reports', () =>
+        withPal('{"ok":true,"result":{"sandbox":{"available":true,"configured":true,"image":"img","env":["A","B"]}}}', '[sandbox]\nimage = "file"\n', (dir, env) => {
+          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'img', env: ['A', 'B'] });
+        }));
+      it('falls back to .pal/config.toml when host reports no config', () =>
+        withPal('{"ok":true,"result":{"sandbox":{"available":true,"configured":true}}}', '[sandbox]\nimage = "file"\nenv = ["X"]\n', (dir, env) => {
+          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'file', env: ['X'] });
+        }));
+      it('takes a missing env as empty', () =>
+        withPal('{"ok":false}', '[sandbox]\nimage = "file"\n', (dir, env) => {
+          assert.deepEqual(readPalSandboxConfig(dir, env), { image: 'file', env: [] });
+        }));
+      it('gives null without a [sandbox] table, without a file, or with invalid TOML', async () => {
+        await withPal('{"ok":true,"result":{}}', '[other]\nx = 1\n', (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
+        await withPal('{"ok":true,"result":{}}', null, (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
+        await withPal('not json', '[sandbox\n', (dir, env) => assert.equal(readPalSandboxConfig(dir, env), null));
       });
     });
   });
