@@ -221,9 +221,10 @@ export class FixtureForge implements Forge {
         return { status: r[1] as 'A' | 'M' | 'D', file: r[2]! };
       });
   }
-  async baseCheckout(worktree: string, _base: string, overlay: { write: string[]; remove: string[] }): Promise<string> {
+  async baseCheckout(worktree: string, _base: string, overlay: { write: string[]; remove: string[] }, parent?: string): Promise<string> {
     const m = /#(\d+)$/.exec(worktree);
-    const path = join(this.dir, 'base-checkouts', m?.[1] ?? '0');
+    if (parent !== undefined && !existsSync(parent)) throw new Error(`ENOENT: no such directory ${parent}`);
+    const path = join(parent ?? join(this.dir, 'base-checkouts'), m?.[1] ?? '0');
     rmSync(path, { recursive: true, force: true });
     mkdirSync(path, { recursive: true });
     // The fixture's base has every test file the branch changed or deleted; the overlay writes or removes them.

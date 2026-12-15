@@ -5,7 +5,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, isAbsolute, join, matchesGlob, relative, resolve } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
-import { type Config, type Profile, profileFor, usesSandbox } from './config.js';
+import { buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
@@ -16,7 +16,7 @@ import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
-import { claudeConfigDir, containerName, removeJobSandbox } from './sandbox.js';
+import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { isActive, type Issue, type Job, newJob, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
@@ -993,7 +993,44 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
   });
 }
 
-function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, env: NodeJS.ProcessEnv, what = 'gate'): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
+/** Where a repo command of a sandboxed job runs: in this job container, never on the host. */
+interface ContainerTarget {
+  name: string;
+  envFile: string;
+}
+
+/** The job container of a sandboxed job (the build profile has a sandbox), else undefined: its commands run on the host. */
+function jobContainer(ctx: Ctx, n: number): ContainerTarget | undefined {
+  return buildSandbox(ctx.config, ctx.runner) === undefined ? undefined : { name: containerName(ctx.root, n), envFile: envFilePath(ctx.root, n) };
+}
+
+/** Makes the job container of a sandboxed job run before its first command; a refusal reads `sandbox <name>: <reason>`. */
+async function readyContainer(ctx: Ctx, n: number, worktree: string): Promise<void> {
+  const sandboxName = buildSandbox(ctx.config, ctx.runner);
+  if (sandboxName === undefined) return;
+  try {
+    await readyJobContainer({ root: ctx.root, config: ctx.config, sandboxName, issue: n, worktree, log: join(ctx.store.jobDir(n), 'container-setup.log') });
+  } catch (e) {
+    if (e instanceof SandboxRefusal) throw new SandboxRefusal(`sandbox ${sandboxName}: ${e.message}`);
+    throw e;
+  }
+}
+
+/** The checkout a repo command runs in must be visible in the container; an old container lacks the verify mount, which must not read as a failing test. */
+async function assertVisible(target: ContainerTarget, path: string): Promise<void> {
+  try {
+    await run(containerBin(), ['exec', target.name, 'test', '-d', path]);
+  } catch (e) {
+    if (e instanceof SandboxRefusal) throw e;
+    throw new Error(`container ${target.name} cannot see ${path}: it predates the verify mount; run \`container delete --force ${target.name}\`, then run the gate again`);
+  }
+}
+
+/**
+ * Runs a repo command with its output in `logFile`. `werkVars` are the WERK_* variables: on the host they join werk's own
+ * environment; in a container they are all it gets (the token blanked), and `timeout` there stops the whole command.
+ */
+function runShell(command: string, cwd: string, timeoutMs: number, logFile: string, werkVars: Record<string, string>, what = 'gate', target?: ContainerTarget): Promise<{ code: number | null; signal: NodeJS.Signals | null; timedOut: boolean }> {
   return new Promise((done, fail) => {
     let log: WriteStream;
     try {
@@ -1002,7 +1039,16 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
       fail(e);
       return;
     }
-    const child = spawn(command, { cwd, env, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    let child;
+    try {
+      child = target
+        ? spawn(containerBin(), commandExecArgs(target.name, target.envFile, cwd, werkVars, Math.ceil(timeoutMs / 1000), command), { env: process.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+        : spawn(command, { cwd, env: { ...process.env, ...werkVars }, shell: true, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (e) {
+      log.end();
+      fail(e);
+      return;
+    }
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
     let timedOut = false;
@@ -1027,7 +1073,7 @@ function runShell(command: string, cwd: string, timeoutMs: number, logFile: stri
  * The reproduction check: the branch's test files on the base commit must fail. Returns why they did not, or undefined when
  * they fail there. Journals one `repro` entry; a git error throws.
  */
-async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, env: NodeJS.ProcessEnv): Promise<{ reason: string; log: string } | undefined> {
+async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, werkVars: Record<string, string>): Promise<{ reason: string; log: string } | undefined> {
   const n = job.issue;
   const { verify } = ctx.config;
   const worktree = job.worktree!;
@@ -1041,11 +1087,15 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
   }
   const logFile = join(ctx.store.jobDir(n), 'repro.log');
   const command = verify.repro!.replaceAll('{files}', () => files.map(shellQuote).join(' '));
-  const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) });
+  const target = jobContainer(ctx, n);
+  // A container that predates the verify mount may run without the dir; the probe below then names the fix.
+  if (target) mkdirSync(verifyDir(ctx.root, n), { recursive: true });
+  const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) }, target ? verifyDir(ctx.root, n) : undefined);
   let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
   try {
-    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...env, WERK_VERIFY: 'repro' }, 'reproduction check');
+    if (target) await assertVisible(target, path);
+    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...werkVars, WERK_VERIFY: 'repro' }, 'reproduction check', target);
   } finally {
     try {
       await ctx.forge.removeBaseCheckout(worktree, path);
@@ -1075,7 +1125,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
  * the surviving mutants to a result file. Returns the survivors on the changed lines, why the run failed, or undefined when
  * nothing survived or there was nothing to run. Journals one `mutation` entry; a git error throws.
  */
-async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, env: NodeJS.ProcessEnv): Promise<{ survived: MutationResult['survived']; log: string } | { error: string } | undefined> {
+async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: string }, werkVars: Record<string, string>): Promise<{ survived: MutationResult['survived']; log: string } | { error: string } | undefined> {
   const n = job.issue;
   const { verify } = ctx.config;
   const worktree = job.worktree!;
@@ -1087,18 +1137,31 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   }
   const files = [...new Set(ranges.map((r) => r.file))];
   const dir = ctx.store.jobDir(n);
-  const rangesFile = join(dir, 'mutation-ranges.txt');
-  const outFile = join(dir, 'mutation.json');
+  const target = jobContainer(ctx, n);
+  // A sandboxed job's command writes where the container sees; it may plant anything there, so nothing planted is followed.
+  const exchange = target ? verifyDir(ctx.root, n) : dir;
+  const rangesFile = join(exchange, 'mutation-ranges.txt');
+  const outFile = join(exchange, 'mutation.json');
   const logFile = join(dir, 'mutation.log');
-  writeFileNoFollow(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
-  rmSync(outFile, { force: true });
+  const shown = (p: string) => relative(ctx.root, p) || p;
+  try {
+    mkdirSync(exchange, { recursive: true });
+    writeFileNoFollow(rangesFile, ranges.map((r) => `${r.file}:${r.start}-${r.end}`).join('\n') + '\n');
+    rmSync(outFile, { force: true });
+  } catch (e) {
+    // Something in the container-writable dir got in the way: a failed run like any other, not a crash.
+    const error = `mutation run could not prepare ${shown(exchange)}: ${(e as Error).message}`;
+    ctx.journal.append(n, { kind: 'mutation', files, mutants: 0, survived: [], duration_ms: Date.now() - t0, error });
+    return { error };
+  }
   const vars: Record<string, string> = { files: files.map(shellQuote).join(' '), ranges: shellQuote(rangesFile), out: shellQuote(outFile) };
   const command = verify.mutation!.replace(/\{(files|ranges|out)\}/g, (_m, key: string) => vars[key]!);
-  const path = await ctx.forge.baseCheckout(worktree, gated.head, { write: [], remove: [] });
+  const path = await ctx.forge.baseCheckout(worktree, gated.head, { write: [], remove: [] }, target ? exchange : undefined);
   let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
   try {
-    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...env, WERK_VERIFY: 'mutation' }, 'mutation run');
+    if (target) await assertVisible(target, path);
+    result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...werkVars, WERK_VERIFY: 'mutation' }, 'mutation run', target);
   } finally {
     try {
       await ctx.forge.removeBaseCheckout(worktree, path);
@@ -1106,14 +1169,11 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
       cleanup = (e as Error).message;
     }
   }
-  const shown = (p: string) => relative(ctx.root, p) || p;
   const exit = result.timedOut ? 'timed out' : result.code !== null ? `exit ${result.code}` : result.signal ? `killed by ${result.signal}` : 'killed';
   let error: string | undefined;
   let parsed: MutationResult | undefined;
   if (result.timedOut) {
     error = `mutation run timed out after ${(verify.timeout ?? ctx.config.gate.timeout) / 1000}s; see ${shown(logFile)}`;
-  } else if (!existsSync(outFile)) {
-    error = `mutation run wrote no valid result to ${shown(outFile)} (${exit}); see ${shown(logFile)}`;
   } else {
     let json: unknown;
     try {
@@ -1144,7 +1204,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
 }
 
 export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
-  return refusing(ctx, () => n, () => gateJob(ctx, n));
+  return refusing(ctx, () => n, () => gateJob(ctx, n).finally(closeAllProxies));
 }
 
 async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
@@ -1153,7 +1213,9 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
   const logFile = join(ctx.store.jobDir(n), 'gate.log');
   // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
-  const env = { ...process.env, WERK_ISSUE: String(n) };
+  const werkVars = { WERK_ISSUE: String(n) };
+  // A sandboxed job's commands run in its container: it must run before anything is journaled or rebased.
+  await readyContainer(ctx, n, job.worktree);
   ctx.journal.append(n, { kind: 'started', stage: 'gate', command: ctx.config.gate.command });
   // A base that moved during the build: rebase onto it first, so the gate runs (and records) the current base.
   // A conflicting rebase is aborted and the gate runs on the branch as built.
@@ -1174,7 +1236,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   // What the gate checks: HEAD as it is before the command runs, and the base it contains.
   const gated = await ctx.forge.revs(job.worktree);
   const t0 = Date.now();
-  const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, env);
+  const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, werkVars, 'gate', jobContainer(ctx, n));
   const pass = code === 0 && !timedOut;
   // A passing check is not enough while the branch carries commits of other unfinished jobs.
   let carried: { issue: number; branch: string }[] = [];
@@ -1201,12 +1263,12 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   const rebaseKept = unchanged === true && job.feedback?.kind === 'rebased';
   const repro =
     pass && !carried.length && !rebaseKept && ctx.config.verify.repro !== undefined && (job.intake?.type === 'fix' || job.intake?.type === 'feature')
-      ? await reproCheck(ctx, job, gated, env)
+      ? await reproCheck(ctx, job, gated, werkVars)
       : undefined;
   // Then the tests must pin the change: mutants of the changed lines must not survive them.
   const mutationRun =
     pass && !carried.length && !rebaseKept && !repro && ctx.config.verify.mutation !== undefined && (job.intake?.type === 'fix' || job.intake?.type === 'feature')
-      ? await mutationCheck(ctx, job, gated, env)
+      ? await mutationCheck(ctx, job, gated, werkVars)
       : undefined;
   const mutation = mutationRun && 'survived' in mutationRun ? mutationRun : undefined;
   const mutationError = mutationRun && 'error' in mutationRun ? mutationRun.error : undefined;
@@ -1268,7 +1330,7 @@ export const CHECK_PLACEHOLDERS = ['pr_url', 'pr_number', 'worktree', 'branch', 
 
 /** Runs a check reviewer's command in the job's worktree and reports its result as that reviewer's review. */
 export async function check(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
-  return refusing(ctx, () => n, () => checkJob(ctx, n, reviewerName));
+  return refusing(ctx, () => n, () => checkJob(ctx, n, reviewerName).finally(closeAllProxies));
 }
 
 async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
@@ -1292,10 +1354,11 @@ async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): 
   };
   const command = fill(r.check, vars);
   const timeout = r.timeout ?? ctx.config.gate.timeout;
-  const env = { ...process.env, WERK_ISSUE: String(n), WERK_REVIEWER: reviewerName };
+  const werkVars = { WERK_ISSUE: String(n), WERK_REVIEWER: reviewerName };
+  await readyContainer(ctx, n, worktree);
   ctx.journal.append(n, { kind: 'started', stage: 'review', reviewer: reviewerName, command: r.check });
   const t0 = Date.now();
-  const { code, signal, timedOut } = await runShell(command, worktree, timeout, logFile, env, 'check');
+  const { code, signal, timedOut } = await runShell(command, worktree, timeout, logFile, werkVars, 'check', jobContainer(ctx, n));
   const pass = code === 0 && !timedOut;
   ctx.journal.append(n, {
     kind: 'check',

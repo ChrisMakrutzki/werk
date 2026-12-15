@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -340,6 +340,45 @@ describe('GitHubForge base checkout', () => {
     }
     assert.equal(existsSync(path), false);
     assert.equal(git(wt, 'worktree', 'list').includes(path), false);
+  });
+
+  it('makes the checkout under a given parent directory and removes it from there', async () => {
+    const wt = scenario('checkout-parent', () => {});
+    const parent = join(dir, 'verify');
+    mkdirSync(parent);
+    const path = await forge.baseCheckout(wt, 'origin/main', { write: [], remove: [] }, parent);
+    assert.equal(join(path, '..'), parent);
+    assert.ok(existsSync(join(path, '.git')));
+    await forge.removeBaseCheckout(wt, path);
+    assert.equal(existsSync(path), false);
+    assert.equal(git(wt, 'worktree', 'list').includes(path), false);
+  });
+
+  it('applies the overlay through git: a symlinked directory in the checkout is never written or removed through', async () => {
+    const wt = scenario('checkout-link', () => {});
+    const outside = join(dir, 'outside');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'gone.test.ts'), 'keep\n');
+    // The base has `linked` as a symlink to a directory outside; the branch replaces it with a real directory of test files.
+    git(wt, 'checkout', '-q', 'main');
+    symlinkSync(outside, join(wt, 'linked'));
+    git(wt, 'add', 'linked');
+    git(wt, 'commit', '-q', '-m', 'link');
+    git(wt, 'push', '-q', 'origin', 'main');
+    git(wt, 'fetch', '-q', 'origin', 'main');
+    const tip = git(wt, 'rev-parse', 'origin/main');
+    git(wt, 'checkout', '-q', '-b', 'branch3');
+    git(wt, 'rm', '-q', 'linked');
+    mkdirSync(join(wt, 'linked'));
+    commit(wt, 'linked/new.test.ts', 'new\n', 'dir');
+
+    const path = await forge.baseCheckout(wt, tip, { write: ['linked/new.test.ts'], remove: ['linked/gone.test.ts'] }, dir);
+    try {
+      assert.deepEqual(readdirSync(outside), ['gone.test.ts'], 'nothing written through the link');
+      assert.equal(readFileSync(join(outside, 'gone.test.ts'), 'utf8'), 'keep\n');
+    } finally {
+      await forge.removeBaseCheckout(wt, path);
+    }
   });
 
   it('removes what it made and throws when the base is unknown', async () => {

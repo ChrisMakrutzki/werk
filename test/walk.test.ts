@@ -2239,6 +2239,52 @@ describe('mutation testing', () => {
     assert.equal(existsSync(join(fixture(), 'base-checkouts', '118')), false);
   });
 
+  it('does not follow a symlink planted at the result path', () => {
+    setMutation('echo "$(pwd)/../../mutation-out.json" | { read t; ln -s "$t" {out}; }');
+    toGate(120, 'feature');
+    added(120, ['src/app.ts:10-20']);
+    result({ mutants: 1, survived: [] });
+    const g = werk('gate', '120');
+    assert.equal(g.out.stage, 'needs-human');
+    assert.match(g.out.mutation, /mutation run wrote no valid result to .*mutation\.json/);
+  });
+
+  it('reads no result from a FIFO planted at the result path, and does not hang', () => {
+    setMutation('mkfifo {out}');
+    toGate(122, 'feature');
+    added(122, ['src/app.ts:10-20']);
+    const g = werk('gate', '122');
+    assert.equal(g.out.stage, 'needs-human');
+    assert.match(g.out.mutation, /mutation run wrote no valid result/);
+  });
+
+  it('journals a mutation error, not a crash, when the ranges path cannot be replaced', () => {
+    setMutation(COPY);
+    toGate(123, 'feature');
+    added(123, ['src/app.ts:10-20']);
+    mkdirSync(join(root, '.werk', 'state', '123', 'mutation-ranges.txt', 'x'), { recursive: true });
+    const g = werk('gate', '123');
+    assert.equal(g.out.stage, 'needs-human');
+    assert.match(g.out.mutation, /mutation run could not prepare/);
+    assert.match(entries(123)[0].error, /could not prepare/);
+  });
+
+  it('replaces a symlink planted at the ranges path and leaves its target alone', () => {
+    setMutation(COPY);
+    toGate(121, 'feature');
+    added(121, ['src/app.ts:10-20']);
+    result({ mutants: 1, survived: [] });
+    const victim = join(fixture(), 'victim.txt');
+    writeFileSync(victim, 'keep\n');
+    mkdirSync(join(root, '.werk', 'state', '121'), { recursive: true });
+    symlinkSync(victim, join(root, '.werk', 'state', '121', 'mutation-ranges.txt'));
+    assert.equal(ok('gate', '121').stage, 'review');
+    assert.equal(readFileSync(victim, 'utf8'), 'keep\n');
+    const ranges = join(root, '.werk', 'state', '121', 'mutation-ranges.txt');
+    assert.equal(lstatSync(ranges).isSymbolicLink(), false);
+    assert.equal(readFileSync(ranges, 'utf8'), 'src/app.ts:10-20\n');
+  });
+
   it('does not run when the reproduction check fails', () => {
     setMutation('touch ../../ran-after-repro; ' + COPY, 'repro = "true"\n');
     toGate(119, 'feature');

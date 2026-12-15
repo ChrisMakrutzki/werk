@@ -340,6 +340,15 @@ export function usesSandbox(config: Pick<Config, 'agents'>): boolean {
   return Object.values(config.agents).some((p) => p.sandbox !== undefined);
 }
 
+/**
+ * The sandbox the build stage's profile runs in; a job is sandboxed exactly when this is set. A model build under the pal
+ * runner runs in pal's own sandbox, not in a werk container, so its commands stay on the host.
+ */
+export function buildSandbox(config: Pick<Config, 'agents' | 'stages'>, runner: string): string | undefined {
+  const p = profileFor(config, config.stages.build.agent);
+  return p.model !== undefined && runner === 'pal' ? undefined : p.sandbox;
+}
+
 /** The sandboxes some profile names, each with its profiles, in config order. */
 export function sandboxesInUse(config: Config): Map<string, string[]> {
   const out = new Map<string, string[]>();
@@ -349,7 +358,7 @@ export function sandboxesInUse(config: Config): Map<string, string[]> {
   return out;
 }
 
-export function profileFor(config: Config, name: string): Profile {
+export function profileFor(config: Pick<Config, 'agents'>, name: string): Profile {
   const p = config.agents[name];
   if (!p) throw new ConfigError(`no agent profile named "${name}"`);
   return p;

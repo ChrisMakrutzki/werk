@@ -151,6 +151,36 @@ const shell = () => {
   const r = cp.spawnSync('sh', ['-c', args[args.length - 1]], { cwd: flag('-w'), stdio: 'inherit', env });
   process.exit(r.status === null ? 143 : r.status);
 };
+// exec: the host env overlaid with the env the container started with, then the exec's own --env-file, then each -e in order, plus IN_CONTAINER=1.
+const exec = () => {
+  const env = { ...process.env };
+  let cwd;
+  let name;
+  let rest = [];
+  const parse = (text) => { for (const l of text.split('\\n')) if (l.includes('=')) env[l.slice(0, l.indexOf('='))] = l.slice(l.indexOf('=') + 1); };
+  const own = [];
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === '--env-file') own.push(fs.readFileSync(args[++i], 'utf8'));
+    else if (args[i] === '-e') own.push(args[++i]);
+    else if (args[i] === '-w') cwd = args[++i];
+    else { name = args[i]; rest = args.slice(i + 1); break; }
+  }
+  if (!fs.existsSync(box(name))) fail('container not found');
+  const b = JSON.parse(fs.readFileSync(box(name), 'utf8'));
+  parse(b.env || '');
+  for (const o of own) parse(o);
+  env.IN_CONTAINER = '1';
+  if (rest[0] === 'node' && rest[1] === '-e') {
+    const mode = process.env.FAKE_PROBE || 'blocked';
+    if (mode === 'garbage') console.log('not json at all');
+    else console.log(JSON.stringify({ internet: mode === 'open' ? 'open' : 'blocked', host: mode === 'host-open' ? 'open' : 'blocked' }));
+    process.exit(0);
+  }
+  if (rest[0] === 'test' && b.hide) process.exit(1);
+  if (rest[0] === 'timeout') rest = rest.slice(4);
+  const r = cp.spawnSync(rest[0], rest.slice(1), { cwd, env, stdio: 'inherit' });
+  process.exit(r.status === null ? 143 : r.status);
+};
 const [cmd, sub] = args;
 if (cmd === 'run') {
   if (!args.includes('-d')) fail('foreground run is not used any more');
@@ -160,17 +190,8 @@ if (cmd === 'run') {
   if (nw && !fs.existsSync(net(nw))) fail('network not found: ' + nw);
   if (!args.includes('--no-dns')) fail('--no-dns missing');
   fs.writeFileSync(box(n), JSON.stringify({ status: 'running' }));
-} else if (cmd === 'exec') {
-  const name = args[e >= 0 ? 1 : 1] === '--env-file' ? args[args.indexOf('-w') + 2] : args[1];
-  if (!fs.existsSync(box(name))) fail('container not found');
-  if (args[2] === 'node' && args[3] === '-e') {
-    const mode = process.env.FAKE_PROBE || 'blocked';
-    if (mode === 'garbage') console.log('not json at all');
-    else console.log(JSON.stringify({ internet: mode === 'open' ? 'open' : 'blocked', host: mode === 'host-open' ? 'open' : 'blocked' }));
-    process.exit(0);
-  }
-  shell();
-} else if (cmd === 'inspect') {
+} else if (cmd === 'exec') exec();
+else if (cmd === 'inspect') {
   if (!fs.existsSync(box(sub))) fail('container not found: ' + sub);
   console.log(JSON.stringify([{ status: JSON.parse(fs.readFileSync(box(sub), 'utf8')).status, configuration: { id: sub } }]));
 } else if (cmd === 'delete') fs.rmSync(box(args[args.length - 1]), { force: true });
@@ -857,7 +878,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(!up!.includes('--env-file'));
     assert.deepEqual([up![up!.indexOf('--network') + 1], up![up!.indexOf('--network') + 2]], [name(7), '--no-dns']);
     assert.deepEqual(up!.slice(-3), [`werk-${repoSlug(root)}`, 'sleep', 'infinity']);
-    assert.deepEqual(up!.filter((_, i) => up![i - 1] === '--mount'), [bind(wt), bind(join(root, '.werk', 'state', '7', 'claude'))], 'a fixture worktree has no git mounts');
+    assert.deepEqual(up!.filter((_, i) => up![i - 1] === '--mount'), [bind(wt), bind(join(root, '.werk', 'state', '7', 'claude')), bind(join(root, '.werk', 'state', '7', 'verify'))], 'a fixture worktree has no git mounts');
     assert.deepEqual(up!.filter((_, i) => up![i - 1] === '-v'), [`${name(7)}-node_modules:${join(wt, 'node_modules')}`]);
     assert.deepEqual(verb('volume', 'create'), [['volume', 'create', `${name(7)}-node_modules`]]);
 
@@ -876,7 +897,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(agents[0]!.at(-1)!.startsWith(`stub-agent '${wt}/.werk-job/build.result.json' `), agents[0]!.at(-1));
     assert.match(agents[1]!.at(-1)!, /review\.code\.result\.json' /);
     assert.ok(journal().some((e) => e.kind === 'started' && e.stage === 'build'));
-    assert.equal(ex.length, 5, 'intake, spec, setup, build, review');
+    assert.equal(ex.length, 6, 'intake, spec, setup, build, the gate command, review');
 
     // The probe runs once per container, with no env file, before anything else runs in it.
     assert.deepEqual(probes().map((c) => c[1]), [name(7, '-intake'), name(7, '-spec'), name(7)]);
@@ -1150,9 +1171,11 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(all.length > 5);
     for (const c of all) {
       assert.ok(!c.some((a) => a.includes(TOKEN) || a.includes('ghp_nope') || a.includes('listed-value')), `no secret on argv: ${c.join(' ')}`);
-      assert.ok(!c.includes('-e') || isProbe(c), c.join(' '));
       assert.ok(!c.includes('--ssh'), c.join(' '));
-      assert.ok(isProbe(c) || !c.some((a) => /^(-e|--env)(=|$)/.test(a)), c.join(' '));
+      // Only a repo command's exec passes -e: the blanked token and the WERK_* variables.
+      const dash = c.filter((_, i) => c[i - 1] === '-e');
+      assert.ok(isProbe(c) || dash.every((a) => a === 'CLAUDE_CODE_OAUTH_TOKEN=' || /^WERK_[A-Z]+=/.test(a)), c.join(' '));
+      assert.ok(isProbe(c) || !c.some((a) => /^--env(=|$)/.test(a)), c.join(' '));
     }
     const seen = envs();
     assert.ok(seen.length >= 5);
@@ -1358,6 +1381,160 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(!existsSync(state(7, 'container.env')));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
     assert.deepEqual(networks(), []);
+  });
+
+  // ── repo commands of a sandboxed job run through `container exec` ────────
+
+  const IN_BOX = 'test "$IN_CONTAINER" = 1';
+  const GATE = `${IN_BOX} && echo "$WERK_ISSUE:[$CLAUDE_CODE_OAUTH_TOKEN]" >> "$FIXTURE/gate.calls"`;
+  /** A sandboxed project whose gate command only passes inside the fake container. */
+  const resetup = (cfg: string) => {
+    rmSync(root, { recursive: true, force: true });
+    setup(cfg.replace('command = "test ! -e fail"', `command = '${GATE}'`));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada Lovelace\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+  };
+  const content = (f: string) => readFileSync(join(fixture, f), 'utf8');
+  const tokenBlankedAfterEnvFile = (command: string) => assert.ok(execs().filter((c) => c.at(-1) === command).every((c) => c.includes('--env-file') && c.indexOf('-e') > c.indexOf('--env-file')), 'the blanked token comes after the env file');
+  /** Takes issue `n` through intake, spec and build to the gate without running anything. */
+  function toGate(n: number) {
+    addIssue(n);
+    const results = [
+      { verdict: 'accept', type: 'feature', slug: 'thing', risk: 'low', flags: [] },
+      { spec_markdown: '# Spec' },
+      { verdict: 'done', pr_title: 'T', pr_body: 'B.' },
+    ];
+    for (const result of results) {
+      const [a] = JSON.parse(werk('--json', 'next', '--only', String(n)).out) as { result_file: string }[];
+      writeFileSync(a!.result_file, JSON.stringify(result));
+      assert.equal(werk('report', String(n)).code, 0);
+    }
+    assert.equal(stage(n), 'gate');
+  }
+
+  it('runs the gate command in the job container with the token blanked, never on the host', () => {
+    resetup(sandboxed());
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(content('gate.calls'), '7:[]\n');
+    assert.deepEqual(execs().filter((c) => c.at(-1) === GATE), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', GATE]]);
+    tokenBlankedAfterEnvFile(GATE);
+    assert.equal(runD().length, 1, 'werk run starts the container once for the gate action and the agents');
+  });
+
+  it('runs a check reviewer in the job container with WERK_REVIEWER', () => {
+    const CHECK = `${IN_BOX} && echo "$WERK_ISSUE:$WERK_REVIEWER:[$CLAUDE_CODE_OAUTH_TOKEN]" >> "$FIXTURE/check.calls"`;
+    resetup(`${sandboxed()}\n[[reviewers]]\nname = "size"\ncheck = '${CHECK}'\nalways = true\n`);
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(content('check.calls'), '7:size:[]\n');
+    assert.deepEqual(execs().filter((c) => c.at(-1) === CHECK), [['exec', '--env-file', state(7, 'container.env'), '-e', 'CLAUDE_CODE_OAUTH_TOKEN=', '-e', 'WERK_ISSUE=7', '-e', 'WERK_REVIEWER=size', '-w', worktree(7), name(7), 'timeout', '-k', '10', '10', 'sh', '-c', CHECK]]);
+    tokenBlankedAfterEnvFile(CHECK);
+  });
+
+  const verifyFixture = () => {
+    mkdirSync(join(fixture, 'changed'));
+    mkdirSync(join(fixture, 'added-ranges'));
+    writeFileSync(join(fixture, 'changed', '7.status'), 'A test/new.test.ts\nM src/app.ts\n');
+    writeFileSync(join(fixture, 'added-ranges', '7.txt'), 'src/app.ts:10-20\n');
+    writeFileSync(join(fixture, 'mutation-out.json'), JSON.stringify({ mutants: 3, survived: [] }));
+  };
+  const REPRO = `echo "$WERK_VERIFY:$PWD:[$CLAUDE_CODE_OAUTH_TOKEN]" >> "$FIXTURE/repro.calls"; ${IN_BOX} && exit 1; exit 0`;
+  const MUTATION = `${IN_BOX} && echo "$WERK_VERIFY:$PWD" >> "$FIXTURE/mutation.calls" && cp "$FIXTURE/mutation-out.json" {out} && cp {ranges} "$FIXTURE/ranges.copy"`;
+
+  it('runs the reproduction and mutation commands in the container, in the verify dir', () => {
+    resetup(`${sandboxed()}\n[verify]\nrepro = '${REPRO}'\nmutation = '${MUTATION}'\n`);
+    verifyFixture();
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'ready-to-merge');
+    const verify = join(root, '.werk', 'state', '7', 'verify');
+    assert.match(content('repro.calls'), /^repro:.*\/\.werk\/state\/7\/verify\/7:\[\]\n$/, 'the checkout is under the verify dir; no token');
+    assert.match(content('mutation.calls'), /^mutation:.*\/\.werk\/state\/7\/verify\/7\n$/);
+    assert.equal(content('ranges.copy'), 'src/app.ts:10-20\n');
+    assert.ok(existsSync(join(verify, 'mutation.json')), '{out} points into the verify dir');
+    const [repro] = execs().filter((c) => c.at(-1) === REPRO);
+    const [mut] = execs().filter((c) => c.at(-1)!.startsWith(`${IN_BOX} && echo "$WERK_VERIFY`));
+    assert.ok(repro!.includes('WERK_VERIFY=repro') && repro![repro!.indexOf('-w') + 1]!.startsWith(`${verify}/`));
+    assert.ok(mut!.includes('WERK_VERIFY=mutation') && mut![mut!.indexOf('-w') + 1]!.startsWith(`${verify}/`));
+    assert.ok(mut!.at(-1)!.includes(`${verify}/mutation.json`) && mut!.at(-1)!.includes(`${verify}/mutation-ranges.txt`));
+    assert.equal(execs().filter((c) => c[1] === name(7) && c[2] === 'test' && c[3] === '-d').length, 2, 'the checkout is probed before each command');
+    assert.deepEqual(journal().filter((e) => e.kind === 'repro').map((e) => e.kind === 'repro' && e.reproduced), [true]);
+    assert.ok(journal().some((e) => e.kind === 'mutation' && e.mutants === 3 && !e.error));
+  });
+
+  it('errors, and never reads a missing checkout as a reproduced failure, when the container predates the verify mount', () => {
+    resetup(`${sandboxed()}\n[verify]\nrepro = 'exit 1'\n`);
+    verifyFixture();
+    toGate(7);
+    mkdirSync(join(fixture, 'container', 'containers'), { recursive: true });
+    writeFileSync(join(fixture, 'container', 'containers', name(7)), JSON.stringify({ status: 'running', env: '', hide: true }));
+    const g = werk('--json', 'gate', '7');
+    assert.equal(g.code, 1);
+    assert.match((JSON.parse(g.out) as { error: string }).error, new RegExp(`container ${name(7)} cannot see .*container delete --force ${name(7)}.*run the gate again`));
+    assert.ok(!journal().some((e) => e.kind === 'repro'));
+    assert.deepEqual(readdirSync(join(root, '.werk', 'state', '7', 'verify')), [], 'the base checkout is removed');
+  });
+
+  it('starts the job container for `werk gate` when there is none, then runs the gate through exec', () => {
+    resetup(sandboxed());
+    toGate(7);
+    assert.equal(runD().length, 0);
+    const g = werk('--json', 'gate', '7');
+    assert.equal(g.code, 0, g.err);
+    assert.equal(runD().length, 1);
+    assert.equal(execs().filter((c) => c.at(-1)!.startsWith('echo setup')).length, 1, 'setup ran');
+    assert.ok(existsSync(state(7, 'verify')));
+    assert.equal(content('gate.calls'), '7:[]\n');
+    assert.equal(stage(7), 'review');
+    // A running container is used as is: no second start, the env file is left alone.
+    writeFileSync(state(7, 'container.env'), 'MARK=1\n');
+    assert.equal(werk('--json', 'gate', '7').code, 2, 'the job already left the gate');
+    assert.equal(runD().length, 1);
+    assert.equal(readFileSync(state(7, 'container.env'), 'utf8'), 'MARK=1\n');
+  });
+
+  it('refuses `werk gate` when the container cannot start: error, no journal entry, no attempt, gate never ran', () => {
+    resetup(sandboxed());
+    toGate(7);
+    extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+    const g = werk('--json', 'gate', '7');
+    assert.notEqual(g.code, 0);
+    assert.match((JSON.parse(g.out) as { error: string }).error, /^sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.ok(!journal().some((e) => e.kind === 'gate' || (e.kind === 'started' && e.stage === 'gate')));
+    assert.equal(stage(7), 'gate');
+    assert.equal((JSON.parse(werk('--json', 'status').out) as { counters: { gate_attempts: number } }[])[0]!.counters.gate_attempts, 0);
+    assert.ok(!existsSync(join(fixture, 'gate.calls')));
+    assert.deepEqual(calls().filter((c) => c[0] !== 'inspect'), [], 'nothing started, nothing ran');
+  });
+
+  it('refuses `werk check` the same way', () => {
+    resetup(`${sandboxed()}\n[[reviewers]]\nname = "size"\ncheck = 'echo hi'\nalways = true\n`);
+    toGate(7);
+    assert.equal(werk('gate', '7').code, 0);
+    extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+    rmSync(join(fixture, 'container'), { recursive: true, force: true });
+    const c = werk('check', '7', '--reviewer', 'size');
+    assert.equal(c.code, 1);
+    assert.match(c.err, /werk: sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.ok(!journal().some((e) => e.kind === 'check'));
+  });
+
+  it('times out a sandboxed gate like a host one', () => {
+    resetup(sandboxed());
+    const cfg = join(root, '.werk', 'config.toml');
+    writeFileSync(cfg, readFileSync(cfg, 'utf8').replace(`command = '${GATE}'\ntimeout = "10s"`, 'command = "sleep 30"\ntimeout = "1s"'));
+    toGate(7);
+    const g = werk('--json', 'gate', '7');
+    assert.equal(g.code, 1);
+    const gate = journal().find((e) => e.kind === 'gate');
+    assert.ok(gate && gate.kind === 'gate' && gate.timed_out === true && !gate.pass);
+    assert.match(readFileSync(state(7, 'gate.log'), 'utf8'), /\[werk\] gate timed out after 1s\n$/);
   });
 
   it('makes no container call for a profile without a sandbox', () => {

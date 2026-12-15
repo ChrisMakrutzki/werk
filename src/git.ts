@@ -1,7 +1,6 @@
 // Real git, worktree and pull-request adapters.
 
-import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { type ExecError, type RunOptions, run } from './exec.js';
@@ -117,17 +116,6 @@ async function guarded(dir: string, file: string, args: string[], opts: RunOptio
 const git = (cwd: string, ...args: string[]) => guarded(cwd, 'git', ['-C', cwd, ...args]);
 const gh = (cwd: string, args: string[], input?: string) => guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}) });
 const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
-
-/** A file's bytes at HEAD: `git show` as a buffer, so binary files survive. */
-async function showHead(cwd: string, file: string): Promise<Buffer> {
-  await assertSafe(cwd);
-  return new Promise((resolve, reject) => {
-    execFile('git', ['-C', cwd, 'show', `HEAD:${file}`], { encoding: 'buffer', maxBuffer: 256 * 1024 * 1024, env: gitEnv() }, (err, stdout, stderr) => {
-      if (err) reject(new Error(`git show HEAD:${file} failed: ${stderr.toString().trim() || err.message}`));
-      else resolve(stdout);
-    });
-  });
-}
 
 /** Pull requests via gh, branches via git. `root` is the main checkout. */
 export class GitHubForge implements Forge {
@@ -315,16 +303,14 @@ export class GitHubForge implements Forge {
     return files;
   }
 
-  async baseCheckout(worktree: string, base: string, overlay: { write: string[]; remove: string[] }): Promise<string> {
-    const path = mkdtempSync(join(tmpdir(), 'werk-base-'));
+  async baseCheckout(worktree: string, base: string, overlay: { write: string[]; remove: string[] }, parent?: string): Promise<string> {
+    const path = mkdtempSync(join(parent ?? tmpdir(), 'werk-base-'));
     try {
       await git(worktree, 'worktree', 'add', '--detach', '--quiet', path, base);
-      for (const file of overlay.write) {
-        const target = join(path, file);
-        mkdirSync(dirname(target), { recursive: true });
-        writeFileSync(target, await showHead(worktree, file));
-      }
-      for (const file of overlay.remove) rmSync(join(path, file), { force: true });
+      // The overlay goes through git, which refuses a path beyond a symlink: `parent` may be writable from a container,
+      // so nothing is written or removed by following a link someone planted there.
+      if (overlay.write.length) await git(path, 'checkout', (await git(worktree, 'rev-parse', 'HEAD')).trim(), '--', ...overlay.write);
+      if (overlay.remove.length) await git(path, 'rm', '-f', '-q', '--ignore-unmatch', '--', ...overlay.remove);
       return path;
     } catch (e) {
       await this.removeBaseCheckout(worktree, path).catch(() => undefined);

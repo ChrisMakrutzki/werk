@@ -71,6 +71,7 @@ auto = "never"                       # never: people merge; always: werk squash-
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
 
 # Container sandboxes (Apple `container`). A table only matters when a profile names it with sandbox = "...".
+# For a job whose [stages.build] profile is sandboxed, the gate command, verify.repro/mutation and check reviewers run in the job container too, without the host environment.
 # `werk sandbox build` builds `image` from `containerfile` (it starts FROM werk-base; the build context is the Containerfile's folder).
 # `werk run` runs build and review in one container per job and intake and spec in a short-lived one; the container gets
 # the job's files, its own Claude config dir and only CLAUDE_CODE_OAUTH_TOKEN, the host's git name and email and the `env` names.
