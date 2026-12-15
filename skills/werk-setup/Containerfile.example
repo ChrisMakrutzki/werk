@@ -1,0 +1,7 @@
+# Builds on werk's base image (node 22, git, ripgrep, Claude Code, user "agent"). The build context is this file's folder.
+FROM werk-base
+
+# Extra packages:
+# USER root
+# RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
+# USER agent

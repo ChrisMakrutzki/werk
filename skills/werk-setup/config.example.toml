@@ -70,6 +70,7 @@ auto = "never"                       # never: people merge; always: werk squash-
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
 
 # Container sandboxes (Apple `container`). A table only matters when a command profile names it with sandbox = "...".
+# `werk sandbox build` builds `image` from `containerfile` (it starts FROM werk-base; the build context is the Containerfile's folder).
 # Nothing runs in a container yet; `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
 # [sandboxes.agent]
 # runtime       = "apple"            # the only runtime
