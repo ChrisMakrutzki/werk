@@ -142,6 +142,8 @@ export interface Job {
     rebased?: boolean;
     /** Findings of the latest approve of each blocking reviewer; shown by status, never sent to the builder; the gate drops those a later build addressed. */
     findings?: (ReviewFinding & { reviewer: string })[];
+    /** Findings of the latest round of each blocking reviewer outside the branch's diff; shown by status, never sent to the builder, never judged. */
+    outside?: (ReviewFinding & { reviewer: string })[];
     /** Findings sent to the builder by the latest round, judged when the job next passes the gate into review; `head` is the branch head the reviewers saw. */
     answering?: { head?: string; findings: (ReviewFinding & { reviewer: string })[] };
     /** `must` findings of the previous round that the build did not address; set on the gate pass into review, cleared when the round completes. */

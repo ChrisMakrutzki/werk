@@ -51,6 +51,8 @@ case "$name" in
     if [ -e "$FIXTURE/changes-once" ]; then
       rm "$FIXTURE/changes-once"
       echo '{"verdict":"changes","findings":[{"file":"src/a.ts","line":4,"severity":"must","summary":"fix it"}]}' > "$result"
+    elif [ -e "$FIXTURE/outside-finding" ]; then
+      echo '{"verdict":"approve","findings":[{"file":"src/a.ts","line":4,"severity":"should","summary":"name it better"},{"file":"src/a.ts","line":40,"severity":"should","summary":"far away"}]}' > "$result"
     elif [ -e "$FIXTURE/should-finding" ]; then
       echo '{"verdict":"approve","findings":[{"file":"src/a.ts","line":4,"severity":"should","summary":"name it better"}]}' > "$result"
     else
@@ -365,6 +367,25 @@ describe('werk run', () => {
     assert.equal(lines.length, 2);
     const j = JSON.parse(werk('--json', 'status', '--all').out) as { findings: unknown[] }[];
     assert.deepEqual(j[0]!.findings, [{ reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 4, summary: 'name it better' }]);
+  });
+
+  it('prints a finding outside the diff under the job line, marked', () => {
+    addIssue(7);
+    writeFileSync(join(fixture, 'outside-finding'), '');
+    mkdirSync(join(fixture, 'diff-ranges'), { recursive: true });
+    writeFileSync(join(fixture, 'diff-ranges', '7.txt'), 'src/a.ts:3-5\n');
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    const lines = r.out.trimEnd().split('\n');
+    assert.match(lines[0]!, /^#7 ready-to-merge/);
+    assert.equal(lines[1], '  finding [should] src/a.ts:4 (code): name it better');
+    assert.equal(lines[2], '  finding [should] src/a.ts:40 (code, outside the diff): far away');
+    assert.equal(lines.length, 3);
+    const j = JSON.parse(werk('--json', 'status', '--all').out) as { findings: unknown[] }[];
+    assert.deepEqual(j[0]!.findings, [
+      { reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 4, summary: 'name it better' },
+      { reviewer: 'code', severity: 'should', file: 'src/a.ts', line: 40, summary: 'far away', outside_diff: true },
+    ]);
   });
 
   it('reruns a rejected result once, with the rejection in the prompt', () => {
