@@ -484,7 +484,8 @@ async function secure(o: { bin: string; name: string; root: string; issue: numbe
 /** A host process with TCP listeners on all interfaces. */
 export type Listener = { command: string; pid: number; ports: number[] };
 
-const ALL_INTERFACES = new Set(['*', '0.0.0.0', '[::]', '::']);
+// lsof prints the IPv6 wildcard as `*`, never as a bare `::`
+const ALL_INTERFACES = new Set(['*', '0.0.0.0', '[::]']);
 
 /** Parses `lsof -F pcn` output into the processes listening on all interfaces, by pid, leaving out `selfPid`. */
 export function parseListeners(out: string, selfPid: number): Listener[] {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -814,7 +814,7 @@ describe('sandboxes', () => {
       mkdirSync(join(dir, '.werk'));
       writeFileSync(join(dir, '.werk', 'Containerfile'), 'FROM werk-base\n');
       // `container` fails for a subcommand named in the FAIL file
-      tool(dir, 'lsof', 'exit 1');
+      tool(dir, 'lsof', `echo "$*" >> "${dir}/LSOF_CALLS"; exit 1`);
       tool(dir, 'container', `case "$(cat "${dir}/FAIL" 2>/dev/null)" in "$1 $2"*) echo "$*" >> "${dir}/CALLS"; exit 1;; esac; echo "$*" >> "${dir}/CALLS"; exit 0`);
       const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', ...over });
       return { dir, env };
@@ -876,7 +876,7 @@ describe('sandboxes', () => {
       });
     });
     it('parses the host interfaces lsof reports', () => {
-      const out = ['p10', 'cnode', 'f3', 'n*:80', 'n0.0.0.0:80', 'n[::]:80', 'n127.0.0.1:81', 'n[::1]:82', 'n192.168.1.5:83', 'p11', 'cself', 'n*:90', 'p12', 'cpg', 'n::5432', 'n*:443', 'n*:5432', 'junk', ''].join('\n');
+      const out = ['p10', 'cnode', 'f3', 'n*:80', 'n0.0.0.0:80', 'n[::]:80', 'n127.0.0.1:81', 'n[::1]:82', 'n192.168.1.5:83', 'p11', 'cself', 'n*:90', 'p12', 'cpg', 'n*:443', 'n*:5432', 'p13', 'cv6bare', 'n::5432', 'junk', ''].join('\n');
       assert.deepEqual(parseListeners(out, 11), [
         { command: 'node', pid: 10, ports: [80] },
         { command: 'pg', pid: 12, ports: [443, 5432] },
@@ -886,6 +886,7 @@ describe('sandboxes', () => {
     it('returns nothing when no profile uses a sandbox', async () => {
       await withDir(async ({ dir, env }) => {
         assert.deepEqual(await sandboxChecks(config({ sandboxes: { agent: {} } }), dir, env()), []);
+        assert.ok(!existsSync(join(dir, 'LSOF_CALLS')));
       });
     });
     it('passes when everything is in place', async () => {
