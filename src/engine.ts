@@ -7,7 +7,7 @@ import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { type Config, type Profile, profileFor } from './config.js';
 import { firstWord, run, which } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
-import { GitHubForge, GitWorktrees, PalWorktrees, WtWorktrees } from './git.js';
+import { GitHubForge, GitWorktrees, gitEnv, PalWorktrees, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { Journal, type JournalEvent } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition, unposted } from './machine.js';
@@ -103,7 +103,7 @@ export function resolveRunner(config: Config, root: string, path = process.env.P
 export async function excludeExchangeDir(worktree: string): Promise<void> {
   let common: string;
   try {
-    common = (await run('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    common = (await run('git', ['-C', worktree, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { env: gitEnv() })).trim();
   } catch {
     return; // not a git worktree (fixture)
   }
@@ -526,7 +526,26 @@ async function actionsFor(ctx: Ctx, job: Job): Promise<Action[]> {
 
 // ── commands ───────────────────────────────────────────────────────────────
 
+/** Runs f; when werk refused to run git under unsafe repo config, journals that on the job `issue()` names, then rethrows. */
+async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => Promise<T>): Promise<T> {
+  try {
+    return await f();
+  } catch (e) {
+    const n = issue();
+    if (e instanceof UnsafeGitConfigError && n !== undefined) {
+      ctx.journal.append(n, { kind: 'git-config', path: e.dir, keys: e.keys });
+    }
+    throw e;
+  }
+}
+
 export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
+  const at: { issue?: number } = {};
+  return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at));
+}
+
+/** `at.issue` is the job being worked on, for journaling a refusal to run git. */
+async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }): Promise<Action[]> {
   const { store, source, forge, config } = ctx;
   const mine = (n: number) => only === undefined || n === only;
 
@@ -536,6 +555,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   const behind: Job[] = [];
   // Reconcile waiting jobs with the board and with PR states.
   for (const job of store.all().filter((j) => mine(j.issue))) {
+    at.issue = job.issue;
     if (job.stage === 'spec-review') {
       if ((await source.get(job.issue)).status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
     } else if (job.stage === 'needs-human') {
@@ -589,6 +609,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   // The job waiting longest goes first, and none while another is in the gate after a behind return.
   const gating = store.all().some((j) => j.stage === 'gate' && (j.feedback?.kind === 'rebased' || j.feedback?.kind === 'behind'));
   const first = gating ? undefined : behind.sort((a, b) => (a.updated ?? '').localeCompare(b.updated ?? '') || a.issue - b.issue)[0];
+  at.issue = first?.issue;
   if (first) {
     await store.withLock(first.issue, async () => {
       const current = store.get(first.issue)!;
@@ -604,6 +625,7 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
   for (const issue of await source.ready()) {
     if (free <= 0) break;
     if (!mine(issue.number)) continue;
+    at.issue = issue.number;
     const existing = store.get(issue.number);
     const restart = !existing || existing.stage === 'done' || existing.stage === 'rejected';
     if (!restart && existing.stage !== 'needs-info') continue;
@@ -628,8 +650,12 @@ export async function next(ctx: Ctx, only?: number): Promise<Action[]> {
 
   const actions: Action[] = [];
   const jobs = store.all().filter((j) => mine(j.issue));
+  at.issue = undefined;
   if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await forge.fetchBase();
-  for (const job of jobs) actions.push(...(await actionsFor(ctx, job)));
+  for (const job of jobs) {
+    at.issue = job.issue;
+    actions.push(...(await actionsFor(ctx, job)));
+  }
   return actions;
 }
 
@@ -813,6 +839,10 @@ function reportCounted(ctx: Ctx, job: Job, opts: ReportOptions, reviewer: string
 }
 
 export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
+  return refusing(ctx, () => n, () => reportJob(ctx, n, opts));
+}
+
+async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     const { store } = ctx;
@@ -1009,6 +1039,10 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
 }
 
 export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
+  return refusing(ctx, () => n, () => gateJob(ctx, n));
+}
+
+async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
   const job = jobOrFail(ctx, n);
   if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
   if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
@@ -1123,6 +1157,10 @@ export const CHECK_PLACEHOLDERS = ['pr_url', 'pr_number', 'worktree', 'branch', 
 
 /** Runs a check reviewer's command in the job's worktree and reports its result as that reviewer's review. */
 export async function check(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
+  return refusing(ctx, () => n, () => checkJob(ctx, n, reviewerName));
+}
+
+async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
   const job = jobOrFail(ctx, n);
   if (job.stage !== 'review') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "review"`);
   if (!reviewerName) throw new UsageError('check needs --reviewer <name>');
@@ -1292,6 +1330,10 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
 }
 
 export async function resume(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
+  return refusing(ctx, () => n, () => resumeJob(ctx, n));
+}
+
+async function resumeJob(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage }> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     if (job.stage !== 'needs-human') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "needs-human"`);
@@ -1301,6 +1343,10 @@ export async function resume(ctx: Ctx, n: number): Promise<{ issue: number; stag
 }
 
 export async function drop(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: number; dry_run: boolean; steps: string[] }> {
+  return refusing(ctx, () => n, () => dropJob(ctx, n, dryRun));
+}
+
+async function dropJob(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: number; dry_run: boolean; steps: string[] }> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
     const steps: string[] = [];

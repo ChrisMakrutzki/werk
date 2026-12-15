@@ -1,12 +1,13 @@
 // GitHubForge's rebase and patch comparison against a temp repo with a local bare origin; gh is never called.
+// Also: werk's git never runs repo hooks, and refuses repo config that names a program.
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { GitHubForge } from '../src/git.js';
+import { GitHubForge, UnsafeGitConfigError, unsafeGitConfig } from '../src/git.js';
 
 let dir: string;
 let work: string;
@@ -346,5 +347,68 @@ describe('GitHubForge base checkout', () => {
     const before = git(wt, 'worktree', 'list');
     await assert.rejects(forge.baseCheckout(wt, 'deadbeefdeadbeef', { write: [], remove: [] }));
     assert.equal(git(wt, 'worktree', 'list'), before);
+  });
+});
+
+describe('repo hooks and repo config', () => {
+  /** An executable script that creates `marker` when something runs it. */
+  function script(path: string, marker: string): string {
+    writeFileSync(path, `#!/bin/sh\ntouch '${marker}'\n`);
+    chmodSync(path, 0o755);
+    return path;
+  }
+
+  it('never runs a hook planted in the shared .git', async () => {
+    const wt = scenario('hooks', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
+    const marker = join(dir, 'hook-ran');
+    for (const h of ['post-checkout', 'pre-rebase', 'post-rewrite', 'reference-transaction']) script(join(wt, '.git', 'hooks', h), marker);
+    git(wt, 'checkout', '-q', '-b', 'probe');
+    assert.ok(existsSync(marker), 'plain git runs the planted hook');
+    git(wt, 'checkout', '-q', 'feature');
+    rmSync(marker);
+
+    const path = await forge.baseCheckout(wt, 'origin/main', { write: ['feature.txt'], remove: [] });
+    await forge.removeBaseCheckout(wt, path);
+    assert.equal(await forge.containsBase(wt), false);
+    assert.ok(await forge.rebaseOntoBase(wt));
+    assert.equal(existsSync(marker), false, 'no hook ran');
+  });
+
+  it('refuses to run git, and runs nothing, while repo config sets core.fsmonitor', async () => {
+    const wt = scenario('fsmonitor', () => {});
+    const marker = join(dir, 'fsmonitor-ran');
+    git(wt, 'config', 'core.fsmonitor', script(join(dir, 'fsmonitor.sh'), marker));
+    git(wt, 'status', '--porcelain');
+    assert.ok(existsSync(marker), 'plain git runs the fsmonitor program');
+    rmSync(marker);
+
+    const refused = (e: unknown) => e instanceof UnsafeGitConfigError && e.dir === wt && /^core\.fsmonitor \(.*\/\.git\/config\)$/.test(e.keys[0]!);
+    await assert.rejects(forge.head(wt), refused);
+    await assert.rejects(forge.rebaseOntoBase(wt), refused);
+    await assert.rejects(forge.containsBase(wt), refused);
+    assert.equal(existsSync(marker), false, 'the program never ran');
+  });
+
+  it('finds program keys in included files and config.worktree, not in global config', async () => {
+    const wt = scenario('scopes', () => {});
+    assert.deepEqual(await unsafeGitConfig(wt), []);
+    const include = join(dir, 'scopes-include.cfg');
+    writeFileSync(include, '[diff "MyDriver"]\n\ttextconv = cat\n');
+    git(wt, 'config', 'include.path', include);
+    git(wt, 'config', 'extensions.worktreeConfig', 'true');
+    git(wt, 'config', '--worktree', 'filter.f.clean', 'cat');
+    const global = join(dir, 'scopes-global.cfg');
+    writeFileSync(global, '[core]\n\teditor = vi\n');
+    const saved = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = global;
+    try {
+      const keys = await unsafeGitConfig(wt);
+      assert.equal(keys.length, 2, keys.join(', '));
+      assert.match(keys[0]!, /^diff\.MyDriver\.textconv \(.*scopes-include\.cfg\)$/);
+      assert.match(keys[1]!, /^filter\.f\.clean \(.*config\.worktree\)$/);
+    } finally {
+      if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+      else process.env.GIT_CONFIG_GLOBAL = saved;
+    }
   });
 });

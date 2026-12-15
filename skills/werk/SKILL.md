@@ -43,7 +43,7 @@ Right after starting or continuing an agent action, run `werk started <issue>`, 
   - Exit 0: the job moved on, or for a review, waits for the other reviewers (`waiting_for`). A review report may return `"counted": true`: another reviewer's report already closed the round with this result and werk journaled this run; nothing more to do for that action.
   - Exit 2: the result is rejected (a missing or invalid file, or a build back from a conflict or a behind return whose branch is still behind the base), and the message says why. Send that message to the same agent once: "werk rejected your result: <message>. Fix the result file, then stop." Report again when it finishes. A second rejection goes to the user, and that action leaves the running set without a retry.
   - A review action with `"advisory": true` is an advisory reviewer: it only comments on the PR and never blocks the job. When its agent ends without a valid result, or its result is rejected a second time, run `werk report <issue> --reviewer <name> --failed` instead of handing it to the user; the round then no longer waits for it.
-  - Exit 1: a step failed (GitHub, git); tell the user the message.
+  - Exit 1: a step failed (GitHub, git); tell the user the message. A message starting `refusing to run git` means the repo's git config names a program (an agent may have planted it): stop the loop and tell the user which keys and files it names. Don't remove them yourself.
 
 ## Boundaries
 
