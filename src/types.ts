@@ -104,8 +104,13 @@ export type Feedback =
   | { kind: 'repro'; reason: string; log: string }
   /** The check passed, but mutants of the lines the branch changed survived the tests. */
   | { kind: 'mutation'; survived: { file: string; line: number; description: string }[]; log: string }
-  /** The builder stopped with a question (`blocked`) and a person answered it on `werk resume --answer`. */
-  | { kind: 'answer'; question: string; answer: string };
+  /** The builder stopped with a question (`blocked`) and a person answered it on `werk resume --answer`; `prior` is the feedback it was working from when it stopped. */
+  | { kind: 'answer'; question: string; answer: string; prior?: Exclude<Feedback, { kind: 'answer' }> };
+
+/** Why the build runs again, reading through an answer to the feedback the builder was working from. */
+export function returnKind(f: Feedback | undefined): Exclude<Feedback, { kind: 'answer' }>['kind'] | 'answer' | undefined {
+  return f?.kind === 'answer' ? (f.prior?.kind ?? 'answer') : f?.kind;
+}
 
 export interface Job {
   issue: number;

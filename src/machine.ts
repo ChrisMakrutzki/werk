@@ -3,7 +3,7 @@
 
 import { type Config, usesSandbox } from './config.js';
 import type { BuildResult, IntakeResult, ReviewFinding, ReviewResult, SpecResult } from './results.js';
-import type { Feedback, Job, Stage } from './types.js';
+import { type Feedback, type Job, returnKind, type Stage } from './types.js';
 
 export type Event =
   | { type: 'claim' }
@@ -273,7 +273,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.stage = 'ready-to-merge';
       } else if (event.pass) {
         // After resolving a conflict or rebasing onto a moved base, every blocking reviewer that reviewed the job checks the result.
-        const afterConflict = job.feedback?.kind === 'conflict' || job.feedback?.kind === 'behind' || job.feedback?.kind === 'rebased';
+        const afterConflict = ['conflict', 'behind', 'rebased'].includes(returnKind(job.feedback) ?? '');
         job.counters.gate_attempts = 0;
         if (job.feedback?.kind === 'rebased') job.review.rebased = true;
         else delete job.review.rebased;
@@ -434,7 +434,10 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       const to = job.left!;
       delete job.left;
       job.counters = { gate_attempts: 0, review_rounds: 0 };
-      if (to === 'build' && event.answer !== undefined) job.feedback = { kind: 'answer', question: prev.reason ?? '', answer: event.answer };
+      if (to === 'build' && event.answer !== undefined) {
+        const prior = job.feedback?.kind === 'answer' ? job.feedback.prior : job.feedback;
+        job.feedback = { kind: 'answer', question: prev.reason ?? '', answer: event.answer, ...(prior ? { prior } : {}) };
+      }
       if (to === 'build') enterBuild(job, effects);
       else job.stage = to;
       break;
