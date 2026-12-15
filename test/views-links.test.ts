@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { detailSections, fullGateLog, gateLogFile, jobRows } from '../src/views/model.js';
@@ -51,5 +51,15 @@ describe('views and planted links', () => {
     rmSync(gateLogFile(p.root, 13));
     assert.deepEqual(fullGateLog(p.root, 13), ['(no gate log yet)']);
     assert.ok(!detail().some((l) => /gate log/.test(l)));
+  });
+
+  it('an unreadable state folder shows the error instead of throwing', { skip: process.getuid?.() === 0 }, () => {
+    const dir = join(p.root, '.werk', 'state', '13');
+    chmodSync(dir, 0o000);
+    try {
+      for (const lines of [detail(), fullGateLog(p.root, 13)]) assert.ok(lines.some((l) => /EACCES|permission denied/i.test(l)), lines.join('\n'));
+    } finally {
+      chmodSync(dir, 0o755);
+    }
   });
 });
