@@ -1345,6 +1345,27 @@ describe('werk run, sandboxed profiles', () => {
     assert.ok(r.err.includes(`could not create network ${name(7)}: it exists but is not an internal (hostOnly) network (mode nat)`), r.err);
     assert.ok(!journal().some((e) => e.kind === 'started'));
     assert.equal(calls().filter((c) => c[0] === 'run').length, 0);
+    assert.deepEqual(verb('network', 'delete'), []);
+    assert.ok(networks().includes(name(7)));
+    assert.equal(readFileSync(join(fixture, 'container', 'networks', name(7)), 'utf8'), 'nat');
+  });
+
+  it('leaves a network that is not internal alone when the job container is refused', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(sandboxed().replace('[agents.stub]', '[agents.plain]\ncommand = "stub-agent {result_file} {prompt_file}"\n[agents.stub]').replace('[stages.intake]\nagent = "stub"', '[stages.intake]\nagent = "plain"').replace('[stages.spec]\nagent = "stub"', '[stages.spec]\nagent = "plain"'));
+    writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n\temail = ada@example.com\n');
+    extraEnv.GIT_CONFIG_GLOBAL = join(root, 'gitconfig');
+    mkdirSync(join(fixture, 'container', 'networks'), { recursive: true });
+    writeFileSync(join(fixture, 'container', 'networks', name(7)), 'nat');
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 1, r.err);
+    assert.ok(r.err.includes(`could not create network ${name(7)}: it exists but is not an internal (hostOnly) network (mode nat)`), r.err);
+    assert.equal(stubCalls('build'), 0);
+    assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
+    assert.deepEqual(verb('network', 'delete'), []);
+    assert.ok(networks().includes(name(7)));
+    assert.ok(!existsSync(state(7, 'container.env')));
   });
 
   it('refuses the action when the network cannot be created, before any volume or container', () => {
