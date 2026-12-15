@@ -258,6 +258,8 @@ function setup(cfg = config()) {
   writeFileSync(join(root, 'bin', 'container.js'), FAKE_CONTAINER);
   writeFileSync(join(root, 'bin', 'container'), `#!/bin/sh\nexec "${process.execPath}" "${join(root, 'bin', 'container.js')}" "$@"\n`);
   chmodSync(join(root, 'bin', 'container'), 0o755);
+  writeFileSync(join(root, 'bin', 'lsof'), `#!/bin/sh\nif [ -n "$FAKE_LSOF" ]; then printf '%b' "$FAKE_LSOF"; exit 0; fi\nexit 1\n`);
+  chmodSync(join(root, 'bin', 'lsof'), 0o755);
   chmodSync(join(root, 'bin', 'werk'), 0o755);
   chmodSync(join(root, 'bin', 'stub-agent'), 0o755);
 }
@@ -1053,6 +1055,17 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     const line = 'werk: warning: #7: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"';
+    assert.equal(r.err.split('\n').filter((l) => l === line).length, 1);
+    assert.ok(readFileSync(state(7, 'intake.run.log'), 'utf8').includes(`${line}\n`));
+  });
+
+  it('names the host listeners in the host-port warning', () => {
+    extraEnv.FAKE_PROBE = 'host-open';
+    extraEnv.FAKE_LSOF = 'p501\\ncnode\\nn*:5173\\np502\\ncpostgres\\nn*:5432\\nn[::]:5432\\np503\\ncredis-server\\nn127.0.0.1:6379\\n';
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    const line = 'werk: warning: #7: host ports are reachable from the sandbox; listening on all interfaces: node:5173, postgres:5432; bind them to 127.0.0.1, see README "Network"';
     assert.equal(r.err.split('\n').filter((l) => l === line).length, 1);
     assert.ok(readFileSync(state(7, 'intake.run.log'), 'utf8').includes(`${line}\n`));
   });

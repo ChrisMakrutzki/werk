@@ -9,7 +9,7 @@ import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
 import { reviewerFlags } from './routing.js';
-import { containerfileMissing } from './sandbox.js';
+import { containerfileMissing, hostListeners } from './sandbox.js';
 import { StateStore } from './state.js';
 
 export interface Check {
@@ -307,6 +307,14 @@ export async function sandboxChecks(config: Config, root: string, env: NodeJS.Pr
     checks.push(fileCountCheck(out.split('\0').filter(Boolean).length));
   } catch (e) {
     checks.push({ name: 'sandbox files', ok: false, detail: (e as Error).message.trim() });
+  }
+
+  const host = await hostListeners(env);
+  if (!host.ok) checks.push({ name: 'host ports', ok: true, warn: true, detail: `could not list host services listening on all interfaces: ${host.reason}` });
+  else {
+    for (const l of host.listeners) {
+      checks.push({ name: 'host port', ok: true, warn: true, detail: `${l.command} (pid ${l.pid}) listens on all interfaces on port ${l.ports.join(', ')}; a sandbox can reach it, bind it to 127.0.0.1` });
+    }
   }
   return checks;
 }

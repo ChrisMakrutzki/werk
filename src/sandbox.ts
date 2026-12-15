@@ -473,8 +473,61 @@ async function secure(o: { bin: string; name: string; root: string; issue: numbe
   return { hostOpen: verdict.hostOpen };
 }
 
-/** The line printed, and appended to the action's log, when host ports answered the probe. */
-export const hostPortsWarning = (issue: number): string => `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"`;
+/** A host process with TCP listeners on all interfaces. */
+export type Listener = { command: string; pid: number; ports: number[] };
+
+const ALL_INTERFACES = new Set(['*', '0.0.0.0', '[::]', '::']);
+
+/** Parses `lsof -F pcn` output into the processes listening on all interfaces, by pid, leaving out `selfPid`. */
+export function parseListeners(out: string, selfPid: number): Listener[] {
+  const procs = new Map<number, { command: string; ports: Set<number> }>();
+  let cur: { command: string; ports: Set<number> } | null = null;
+  let pid = 0;
+  for (const line of out.split('\n')) {
+    const rest = line.slice(1);
+    if (line.startsWith('p')) {
+      pid = Number(rest);
+      cur = null;
+      if (!Number.isInteger(pid) || pid === selfPid) pid = -1;
+      else {
+        cur = procs.get(pid) ?? { command: '', ports: new Set() };
+        procs.set(pid, cur);
+      }
+    } else if (line.startsWith('c') && cur) {
+      cur.command = rest;
+    } else if (line.startsWith('n') && cur) {
+      const i = rest.lastIndexOf(':');
+      if (i < 0 || !ALL_INTERFACES.has(rest.slice(0, i))) continue;
+      const port = Number(rest.slice(i + 1));
+      if (Number.isInteger(port)) cur.ports.add(port);
+    }
+  }
+  return [...procs]
+    .filter(([, p]) => p.ports.size)
+    .sort(([a], [b]) => a - b)
+    .map(([id, p]) => ({ command: p.command, pid: id, ports: [...p.ports].sort((a, b) => a - b) }));
+}
+
+/** The host processes listening on all interfaces, which a sandbox can reach, or why they could not be listed. */
+export async function hostListeners(env: NodeJS.ProcessEnv): Promise<{ ok: true; listeners: Listener[] } | { ok: false; reason: string }> {
+  const lsof = which('lsof', env.PATH);
+  if (!lsof) return { ok: false, reason: 'lsof is not on PATH' };
+  try {
+    return { ok: true, listeners: parseListeners(await run(lsof, ['-nP', '-iTCP', '-sTCP:LISTEN', '-Fpcn'], { env }), process.pid) };
+  } catch (e) {
+    if (e instanceof ExecError) {
+      if (e.code === 1 && !e.stdout && !e.stderr) return { ok: true, listeners: [] };
+      return { ok: false, reason: e.stderr.split('\n')[0]!.trim() || `exit ${e.code}` };
+    }
+    return { ok: false, reason: (e as Error).message };
+  }
+}
+
+/** The line printed, and appended to the action's log, when host ports answered the probe; it names the listeners when there are any. */
+export const hostPortsWarning = (issue: number, listeners: Listener[] = []): string =>
+  listeners.length
+    ? `werk: warning: #${issue}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see README "Network"`
+    : `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"`;
 
 
 export type State = 'running' | 'stopped' | 'none';
