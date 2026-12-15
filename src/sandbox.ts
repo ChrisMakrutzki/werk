@@ -32,12 +32,17 @@ export const containerfileMissing = (path: string) => `Containerfile ${path} is 
  * The build context of a sandbox is its Containerfile's own folder, not the repo root.
  */
 export function planSandboxBuild(config: Config, root: string, shippedDir: string, uid: number, gid: number, name?: string): SandboxPlan {
+  // Root is refused first, whatever the config says: the base Containerfile's `userdel` of an existing UID would remove root, and GID 0 would put `agent` in root's group.
+  if (uid === 0 || gid === 0) return { error: `werk sandbox build refuses to run as root (${uid === 0 ? 'uid' : 'gid'} 0); run it as your own user`, kind: 'usage' };
   const names = Object.keys(config.sandboxes);
   if (!names.length) return { error: 'no [sandboxes] in the config', kind: 'usage' };
   if (name !== undefined && !names.includes(name)) return { error: `no sandbox named "${name}"; configured: ${names.join(', ')}`, kind: 'usage' };
   const selected = name === undefined ? names : [name];
   const ids = ['--build-arg', `UID=${uid}`, '--build-arg', `GID=${gid}`];
   const steps: BuildStep[] = [{ image: BASE_IMAGE, argv: ['build', ...ids, '-t', BASE_IMAGE, '-f', join(shippedDir, 'Containerfile'), shippedDir] }];
+  // The project steps need the base step first, in this invocation: Apple `container build` (checked with 1.7.1) resolves
+  // `FROM werk-base` to the image the base step just tagged locally (BuildKit logs `oci-layout://docker.io/library/werk-base@sha256:<the base's digest>`)
+  // and does not pull it from a registry.
   for (const n of selected) {
     const sandbox = config.sandboxes[n]!;
     const file = resolve(root, sandbox.containerfile);
