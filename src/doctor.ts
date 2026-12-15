@@ -1,7 +1,7 @@
 // werk doctor: every precondition, each failure named.
 
 import { accessSync, constants, existsSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
@@ -9,6 +9,7 @@ import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
 import { reviewerFlags } from './routing.js';
+import { containerfileMissing } from './sandbox.js';
 
 export interface Check {
   name: string;
@@ -213,9 +214,11 @@ export async function sandboxChecks(config: Config, root: string, env: NodeJS.Pr
       try {
         await run(container!, ['image', 'inspect', image], { env });
       } catch {
-        problems.push(`image "${image}" not found; build it from ${sandbox.containerfile}`);
+        problems.push(`image "${image}" not found; build it with: werk sandbox build ${name}`);
       }
     }
+    const containerfile = resolve(root, sandbox.containerfile);
+    if (!existsSync(containerfile)) problems.push(containerfileMissing(containerfile));
     for (const m of sandbox.mounts) if (!existsSync(m.path)) problems.push(`mount ${m.path} does not exist`);
     for (const v of sandbox.env) {
       if (!env[v]) warnings.push(`env ${v} is not set on the host`);

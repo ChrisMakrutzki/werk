@@ -17,6 +17,7 @@
   "files": [
     "dist/src",
     "prompts",
+    "sandbox",
     "skills",
     "README.md",
     "LICENSE"

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
 
@@ -54,4 +54,13 @@ export function which(name: string, path = process.env.PATH ?? ''): string | nul
 export function firstWord(command: string): string {
   const m = /^\s*(?:'([^']*)'|"([^"]*)"|(\S+))/.exec(command);
   return m ? (m[1] ?? m[2] ?? m[3] ?? '') : '';
+}
+
+/** Runs a program with an argument array (no shell), its stdout and stderr both passed through to this process's stderr as they come; resolves the exit code (null when it could not start or was killed). */
+export function runStreamed(file: string, args: string[], opts: RunOptions = {}): Promise<number | null> {
+  return new Promise((resolve) => {
+    const child = spawn(file, args, { cwd: opts.cwd, env: opts.env, stdio: ['ignore', 2, 2] });
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => resolve(code));
+  });
 }
