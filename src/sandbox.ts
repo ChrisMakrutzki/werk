@@ -1,15 +1,15 @@
 import { spawn } from 'node:child_process';
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, readdirSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
-import { connect, createServer } from 'node:net';
+import { createServer } from 'node:net';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Config, repoSlug, type Sandbox, sandboxImage } from './config.js';
-import { ExecError, openAppendNoFollow, readFileNoFollow, run, runStreamed, which } from './exec.js';
+import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.js';
 import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
-import { withPidLock } from './state.js';
+import { pidAlive, withPidLock } from './state.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
 export const SHIPPED_SANDBOX = fileURLToPath(new URL('../../sandbox/', import.meta.url));
@@ -119,9 +119,9 @@ function cacheDir(env: NodeJS.ProcessEnv): string {
   return process.platform === 'darwin' ? join(homedir(), 'Library', 'Caches') : join(homedir(), '.cache');
 }
 
-/** The env file of the job container, or of a one-shot's stage; outside the main checkout, which every one-shot mounts. */
-export const envFilePath = (root: string, issue: number, stage?: string, env: NodeJS.ProcessEnv = process.env): string =>
-  join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : 'container.env');
+/** The env file of a one-shot's stage, or of the job container for the werk process `pid` (each process writes its own); outside the main checkout, which every one-shot mounts. */
+export const envFilePath = (root: string, issue: number, stage?: string, env: NodeJS.ProcessEnv = process.env, pid: number = process.pid): string =>
+  join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : `container.${pid}.env`);
 
 /** Marks the job container as possibly holding a swapped mount (its removal failed after a mount race); next to the env file, outside the main checkout that one-shots mount. */
 export const unsafeMarkerPath = (root: string, issue: number, env: NodeJS.ProcessEnv = process.env): string => join(dirname(envFilePath(root, issue, undefined, env)), 'container.unsafe');
@@ -432,13 +432,20 @@ async function withCanary<T>(fn: (port: number) => Promise<T>): Promise<T> {
 // ── the host proxy ─────────────────────────────────────────────────────────
 
 /** The proxies this process runs, by the name of the container each serves. */
-const proxies = new Map<string, Proxy>();
+const proxies = new Map<string, { proxy: Proxy; envFile: string }>();
 
-/** Closes the proxy of a container, if this process runs one. */
+/** Closes the proxy of a container, if this process runs one, and removes the env file this process wrote for it. */
 export async function closeProxy(name: string): Promise<void> {
   const p = proxies.get(name);
   proxies.delete(name);
-  await p?.close();
+  await p?.proxy.close();
+  if (p) {
+    try {
+      rmSync(p.envFile, { force: true });
+    } catch {
+      // the file holds no live proxy any more
+    }
+  }
 }
 
 /** Closes every proxy this process runs. */
@@ -466,7 +473,7 @@ async function secure(o: { bin: string; name: string; root: string; issue: numbe
     throw new SandboxRefusal(`could not start the network proxy on ${o.net.gateway}: ${(e as Error).message}`);
   }
   await closeProxy(o.name);
-  proxies.set(o.name, proxy);
+  proxies.set(o.name, { proxy, envFile: o.envFile });
   const stdout = await withCanary((port) => runProbe(o.bin, o.name, `${o.net.gateway}:${port}`, env));
   const verdict = parseProbe(stdout);
   if (!verdict.ok) throw new SandboxRefusal(verdict.reason);
@@ -600,7 +607,14 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
     for (const w of [gone, await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
   }
   const file = envFilePath(root, issue, undefined, env);
-  for (const f of [file, join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
+  const folder = dirname(file);
+  let siblings: string[] = [];
+  try {
+    siblings = readdirSync(folder).filter((f) => f === 'container.env' || /^container\.\d+\.env$/.test(f));
+  } catch {
+    // no folder
+  }
+  for (const f of [...siblings.map((f) => join(folder, f)), join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
     try {
       rmSync(f, { force: true });
     } catch (e) {
@@ -669,6 +683,7 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
   const envFile = envFilePath(o.root, o.issue, undefined, env);
+  pruneStaleEnvFiles(dirname(envFile));
   const name = containerName(o.root, o.issue);
   const volume = volumeName(o.root, o.issue);
   const marker = unsafeMarkerPath(o.root, o.issue, env);
@@ -755,34 +770,31 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
   return { hostOpen };
 }
 
-/** Whether the proxy the job's env file names accepts connections: one a live `werk run` started does, one of a finished process does not. */
-export async function proxyAlive(envFile: string): Promise<boolean> {
-  let url: URL;
+/** Removes the job's `container.<pid>.env` files of processes that no longer run (killed before they closed their proxy). */
+function pruneStaleEnvFiles(folder: string): void {
+  let files: string[];
   try {
-    url = new URL(/^HTTP_PROXY=(.+)$/m.exec(readFileNoFollow(envFile))![1]!);
+    files = readdirSync(folder);
   } catch {
-    return false;
+    return;
   }
-  return new Promise((resolve) => {
-    const socket = connect({ host: url.hostname, port: Number(url.port) });
-    const done = (ok: boolean) => {
-      socket.destroy();
-      resolve(ok);
-    };
-    socket.setTimeout(2000, () => done(false));
-    socket.once('connect', () => done(true));
-    socket.once('error', () => done(false));
-  });
+  for (const f of files) {
+    const m = /^container\.(\d+)\.env$/.exec(f);
+    if (!m || pidAlive(Number(m[1]))) continue;
+    try {
+      rmSync(join(folder, f), { force: true });
+    } catch {
+      // left for the job's removal
+    }
+  }
 }
 
 /**
- * What a command of a sandboxed job needs: the job container running behind a live proxy. Such a container is used as is
- * (other processes share its env file); else it is started like `startJobContainer` does, with a proxy of this process
- * that the caller closes with `closeAllProxies` once its commands are done. Throws SandboxRefusal.
+ * What a command of a sandboxed job needs: the job container running behind a proxy of this process, which the caller
+ * closes with `closeAllProxies` once its commands are done. A running container is reused, else it is started like
+ * `startJobContainer` does. Throws SandboxRefusal.
  */
 export async function readyJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const bin = containerBin(env);
-  if (!markerExists(unsafeMarkerPath(o.root, o.issue, env)) && (await containerState(bin, containerName(o.root, o.issue), env)) === 'running' && (await proxyAlive(envFilePath(o.root, o.issue, undefined, env)))) return;
   await startJobContainer(o, env);
 }
 
