@@ -1,10 +1,11 @@
 // StateStore.remove clears one issue's state, job dir and live-log folder, and leaves other issues alone.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readdirSync, symlinkSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { syncBuiltinESMExports } from 'node:module';
+import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 import { StateStore, withPidLock } from '../src/state.js';
 
 let root: string;
@@ -64,6 +65,56 @@ describe('live agent markers', () => {
     writeFileSync(file, '');
     assert.equal(store.claimLiveMarker(7, 'build'), undefined);
     assert.equal(readFileSync(file, 'utf8'), `${process.pid}\n`, 'an empty marker is taken over');
+  });
+
+  describe('losing the race', () => {
+    const real = fs.linkSync;
+    const fake = (impl: (tmp: string, file: string, calls: number) => void) => {
+      let calls = 0;
+      const m = mock.method(fs, 'linkSync', (tmp: string, file: string) => impl(tmp, file, ++calls));
+      syncBuiltinESMExports();
+      return m;
+    };
+    const eexist = () => Object.assign(new Error('exists'), { code: 'EEXIST' });
+    afterEach(() => {
+      mock.restoreAll();
+      fs.linkSync = real;
+      syncBuiltinESMExports();
+    });
+
+    it('takes over a marker that is stale on the re-read, then claims it', () => {
+      const store = new StateStore(root);
+      const file = store.liveMarker(7, 'build');
+      fake((tmp, f, n) => {
+        if (n > 2) return real(tmp, f);
+        writeFileSync(f, '2147483646\n');
+        throw eexist();
+      });
+      assert.equal(store.claimLiveMarker(7, 'build'), undefined);
+      assert.equal(readFileSync(file, 'utf8'), `${process.pid}\n`);
+      assert.deepEqual(readdirSync(dirname(file)), ['build.pid']);
+    });
+
+    it('returns the pid of a live winner and leaves its marker', () => {
+      const store = new StateStore(root);
+      const file = store.liveMarker(7, 'build');
+      fake((_t, f) => {
+        writeFileSync(f, `${process.ppid}\n`);
+        throw eexist();
+      });
+      assert.equal(store.claimLiveMarker(7, 'build'), process.ppid);
+      assert.equal(readFileSync(file, 'utf8'), `${process.ppid}\n`);
+    });
+
+    it('reports contended, without throwing, when the marker is always gone', () => {
+      const store = new StateStore(root);
+      const m = fake(() => {
+        throw eexist();
+      });
+      assert.doesNotThrow(() => assert.equal(store.claimLiveMarker(7, 'build'), 'contended'));
+      assert.equal(m.mock.callCount(), 5);
+      assert.deepEqual(readdirSync(dirname(store.liveMarker(7, 'build'))), []);
+    });
   });
 
   it('leaves no temp file behind and ignores files that are not markers', () => {
