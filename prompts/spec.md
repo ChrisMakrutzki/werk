@@ -20,6 +20,8 @@ Markdown, posted on the issue, with these sections:
 - **Out of scope**: what the builder leaves alone. Whatever the project's check `{{gate}}` requires (changelog entries, generated files, formatting) is always in scope; read the check to learn what it requires.
 - **Verify**: how a reviewer confirms it works; name the tests to add or change.
 
+In `files` of the result, list the repo-relative paths the build will most likely edit (source, tests, README, config examples); werk uses it to avoid building overlapping jobs at the same time.
+
 The spec is done when a builder who has never seen the issue could implement it and a reviewer could tell a correct change from a wrong one.
 
 ## Result

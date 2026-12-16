@@ -31,7 +31,7 @@ export const IntakeResult = z
   });
 export type IntakeResult = z.infer<typeof IntakeResult>;
 
-export const SpecResult = z.object({ session, spec_markdown: z.string().trim().min(1) });
+export const SpecResult = z.object({ session, spec_markdown: z.string().trim().min(1), files: z.array(z.string().trim().min(1)).optional() });
 export type SpecResult = z.infer<typeof SpecResult>;
 
 export const BuildResult = z

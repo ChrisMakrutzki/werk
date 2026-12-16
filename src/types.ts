@@ -124,6 +124,10 @@ export interface Job {
   intake?: IntakeResult;
   branch?: string;
   worktree?: string;
+  /** Repo-relative paths the spec expects the build to touch (trimmed, no leading `./`, unique); jobs sharing one are built one after the other. */
+  files?: string[];
+  /** Set only in `build`, before the first worktree: the job waits for overlapping jobs to merge. */
+  held?: true;
   pr?: { number: number; url: string };
   prText?: { pr_title: string; pr_body: string };
   counters: { gate_attempts: number; review_rounds: number };

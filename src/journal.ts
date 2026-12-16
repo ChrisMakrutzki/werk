@@ -28,7 +28,7 @@ export type JournalEvent =
   /** `werk run` stopped a model agent that stalled or looped; the job moved to needs-human. */
   | { kind: 'stopped'; stage: Stage; reviewer?: string; why: 'stall' | 'loop'; reason: string; session?: string }
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
-  | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number }
+  | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number; files?: string[] }
   | { kind: 'dropped' }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
   | { kind: 'git-config'; path: string; keys: string[] };
@@ -197,7 +197,7 @@ export function describe(e: JournalEntry): string {
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
       break;
     case 'waiting':
-      what = `waiting on ${e.on.map((n) => `#${n}`).join(', ')}${e.awaiting_review !== undefined ? `: limits.awaiting_review (${e.awaiting_review}) reached, PRs wait for a person` : e.error ? `: ${e.error}` : ''}`;
+      what = `waiting on ${e.on.map((n) => `#${n}`).join(', ')}${e.awaiting_review !== undefined ? `: limits.awaiting_review (${e.awaiting_review}) reached, PRs wait for a person` : e.files?.length ? `: overlapping files ${e.files.join(', ')}` : e.error ? `: ${e.error}` : ''}`;
       break;
     case 'dropped':
       what = 'dropped';

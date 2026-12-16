@@ -17,11 +17,17 @@ import { BASE_CONFIG, config } from './helpers.js';
 describe('config', () => {
   it('fills defaults', () => {
     const c = parseConfig({ ...BASE_CONFIG, limits: undefined });
-    assert.deepEqual(c.limits, { gate_attempts: 3, review_rounds: 2, stop_on_repeated_must: false });
+    assert.deepEqual(c.limits, { gate_attempts: 3, review_rounds: 2, stop_on_repeated_must: false, serialize_overlapping: true });
     assert.equal(c.spec.approval, 'none');
     assert.equal(c.merge.auto, 'never');
     assert.equal(c.gate.timeout, 20 * 60e3);
     assert.equal(c.runner, 'auto');
+  });
+
+  it('limits.serialize_overlapping defaults to true, accepts false, rejects a non-boolean', () => {
+    assert.equal(config().limits.serialize_overlapping, true);
+    assert.equal(config({ limits: { serialize_overlapping: false } }).limits.serialize_overlapping, false);
+    for (const bad of ['no', 0, null]) assert.throws(() => config({ limits: { serialize_overlapping: bad } }), ConfigError);
   });
 
   it('limits.awaiting_review is optional and a positive integer', () => {
@@ -236,6 +242,16 @@ describe('results', () => {
     const r = parseResult('spec', '{');
     assert.equal(r.ok, false);
     assert.match(!r.ok ? r.error : '', /not valid JSON/);
+  });
+});
+
+describe('spec result files', () => {
+  const spec = (extra: object) => parseResult('spec', JSON.stringify({ spec_markdown: '# S', ...extra })).ok;
+  it('is optional and a list of non-blank strings', () => {
+    assert.equal(spec({}), true);
+    assert.equal(spec({ files: [] }), true);
+    assert.equal(spec({ files: ['src/a.ts', 'README.md'] }), true);
+    for (const bad of ['src/a.ts', { a: 1 }, [1], ['src/a.ts', ''], ['  ']]) assert.equal(spec({ files: bad }), false, JSON.stringify(bad));
   });
 });
 

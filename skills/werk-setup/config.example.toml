@@ -55,6 +55,7 @@ timeout = "20m"                      # WERK_ISSUE is set while it runs
 gate_attempts = 3                    # failed gates before needs-human
 review_rounds = 2                    # review rounds asking for changes before needs-human
 stop_on_repeated_must = false       # true: a must finding repeated after a build that did not address it → needs-human at once
+serialize_overlapping = true         # true: a job whose spec `files` overlap a job that is building waits (held, no worktree) until that job is merged or ends
 # awaiting_review = 5  # PRs waiting for a person to merge before werk claims no more issues; unset = no cap
 
 [review]

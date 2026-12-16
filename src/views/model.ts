@@ -206,7 +206,7 @@ export function detailSections(s: Snapshot, row: JobRow): DetailSection[] {
   const out: string[] = [];
   out.push(`#${j.issue} ${row.title}`);
   out.push(`stage ${j.stage}${row.since ? ` for ${age(row.since, s.now)}` : ''} · gate ${row.gate} · review ${row.review}`);
-  const why = waitingFor(j, s.config);
+  const why = waitingFor(j, s.config, s.jobs);
   if (why) out.push(`waiting for ${why}`);
   if (j.pr) out.push(`PR ${j.pr.url}${row.checks ? ` · checks ${row.checks.state}: ${row.checks.detail}` : ''}`);
   if (j.branch) out.push(`branch ${j.branch}`);
