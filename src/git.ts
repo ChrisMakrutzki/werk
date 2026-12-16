@@ -325,6 +325,33 @@ export class GitHubForge implements Forge {
     await git(this.root, 'fetch', '--quiet', 'origin', await this.defaultBranch());
   }
 
+  async updateCheckout(): Promise<{ reason?: string; branch: string }> {
+    const branch = await this.defaultBranch();
+    const remote = `origin/${branch}`;
+    try {
+      await git(this.root, 'fetch', '--quiet', 'origin', branch);
+      let current: string;
+      try {
+        current = (await git(this.root, 'symbolic-ref', '--short', 'HEAD')).trim();
+      } catch (e) {
+        if ((e as ExecError).code === 128) return { branch, reason: 'HEAD is detached' };
+        throw e;
+      }
+      if (current !== branch) return { branch, reason: `on branch ${current}, not ${branch}` };
+      if ((await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim()) return { branch, reason: 'working tree has local changes' };
+      try {
+        await git(this.root, 'merge-base', '--is-ancestor', 'HEAD', remote);
+      } catch (e) {
+        if ((e as ExecError).code === 1) return { branch, reason: `${branch} has commits not on ${remote}` };
+        throw e;
+      }
+      await git(this.root, 'merge', '--ff-only', '--quiet', remote);
+      return { branch };
+    } catch (e) {
+      return { branch, reason: ((e as Error).message ?? String(e)).split('\n')[0] };
+    }
+  }
+
   async containsBase(worktree: string): Promise<boolean> {
     const branch = await this.defaultBranch();
     await git(worktree, 'fetch', '--quiet', 'origin', branch);

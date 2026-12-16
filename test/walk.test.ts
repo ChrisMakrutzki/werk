@@ -422,6 +422,7 @@ describe('walk from ready to done', () => {
       'review > ready-to-merge on review',
       'report review/ux valid',
       'effect remove-worktree',
+      'effect update-checkout',
       'ready-to-merge > done on merged',
     ]);
     // The fields each kind carries beyond its brief.
@@ -624,7 +625,7 @@ describe('waiting and limits', () => {
         ['pending', 'passing'],
         'a checks state is journaled once, when it changes',
       );
-      assert.deepEqual(ok('log', '20').filter((e: any) => e.kind === 'effect').map((e: any) => e.effect), ['merge', 'remove-worktree']);
+      assert.deepEqual(ok('log', '20').filter((e: any) => e.kind === 'effect').map((e: any) => e.effect), ['merge', 'remove-worktree', 'update-checkout']);
       assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2000.json'), 'utf8')).state, 'merged');
       assert.ok(!existsSync(join(fixture(), 'worktrees', 'w#20')));
       // The merge moved the base, so the other branches read as behind; these jobs test other things.
@@ -1060,6 +1061,53 @@ describe('waiting and limits', () => {
     assert.equal(j.stage, 'ready-to-merge');
     assert.equal(j.waiting_on, 'person');
     ok('drop', '61');
+  });
+
+  describe('update-checkout', () => {
+    const merged = (n: number) => {
+      const state = join(root, '.werk', 'state');
+      mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
+      write(join(state, `${n}.json`), {
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`),
+        intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+        pr: { number: 7000 + n, url: `fixture://pr/${7000 + n}` }, counters: { gate_attempts: 0, review_rounds: 0 },
+        review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+      });
+      addIssue(n, 'ready_to_merge');
+      write(join(fixture(), 'prs', `${7000 + n}.json`), { number: 7000 + n, branch: `fix/w-#${n}`, title: 't', body: 'b', draft: false, state: 'merged' });
+    };
+
+    it('a merged PR moves the main checkout to the base tip, without a warning', () => {
+      rmSync(join(fixture(), 'checkout'), { force: true });
+      merged(70);
+      const r = werk('next', '--only', '70');
+      assert.equal(r.code, 0, r.stderr);
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 70).stage, 'done');
+      assert.ok(existsSync(join(fixture(), 'checkout')));
+      assert.doesNotMatch(r.stderr, /main checkout not updated/);
+      const entry = ok('log', '70').findLast((e: any) => e.kind === 'effect' && e.effect === 'update-checkout');
+      assert.equal(entry.branch, 'main');
+      assert.equal(entry.reason, undefined);
+    });
+
+    it('a skipped update warns once, journals the reason, and still ends the job done', () => {
+      rmSync(join(fixture(), 'checkout'), { force: true });
+      writeFileSync(join(fixture(), 'checkout-skip'), 'working tree has local changes\n');
+      try {
+        merged(71);
+        const r = werk('next', '--only', '71');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 71).stage, 'done');
+        assert.equal(issue(71).status, 'done');
+        assert.ok(!existsSync(join(fixture(), 'checkout')));
+        const warnings = r.stderr.split('\n').filter((l: string) => l.includes('main checkout not updated'));
+        assert.deepEqual(warnings, ['werk: warning: #71: main checkout not updated: working tree has local changes']);
+        const entry = ok('log', '71').findLast((e: any) => e.kind === 'effect' && e.effect === 'update-checkout');
+        assert.equal(entry.reason, 'working tree has local changes');
+      } finally {
+        rmSync(join(fixture(), 'checkout-skip'), { force: true });
+      }
+    });
   });
 
   it('drop --dry-run changes nothing; drop clears state', () => {
