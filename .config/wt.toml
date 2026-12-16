@@ -1,0 +1,7 @@
+# Copy node_modules from the main checkout so builders skip a cold npm ci.
+[[pre-start]]
+copy = "wt step copy-ignored --require-include"
+
+# The copy matches the main checkout's lockfile; reinstall when the job's differs or nothing was copied.
+[[pre-start]]
+install = "cmp -s package-lock.json {{ primary_worktree_path }}/package-lock.json && [ -f node_modules/.package-lock.json ] || npm ci --silent"
