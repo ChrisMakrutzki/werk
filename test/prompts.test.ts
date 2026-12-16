@@ -46,6 +46,11 @@ describe('review prompt', () => {
     assert.match(text, /`file` and `line` must point at a line the branch changed \(within a few lines\)/);
     assert.match(text, /posted on the PR as a note and does not block, however severe/);
   });
+  it('tells reviewers to end background commands before writing the result file', () => {
+    const text = readFileSync(new URL('../../prompts/review.md', import.meta.url), 'utf8');
+    assert.match(text, /stop or wait for every background command you started in the worktree/);
+    assert.ok(text.trimEnd().endsWith('Write the result file, then stop.'));
+  });
 });
 
 describe('build prompt', () => {
@@ -53,6 +58,11 @@ describe('build prompt', () => {
   it('says not to guess: blocked with one question, and werk continues the session with the answer', () => {
     assert.match(text, /Do not guess\. When you cannot go on without a person's decision or access/);
     assert.match(text, /stop with `verdict` `blocked` and put one concrete question in `message`; werk continues this same session with the person's answer/);
+  });
+  it('tells builders to end background commands before writing the result file', () => {
+    assert.match(text, /every background command you started in the worktree .* has ended, either stopped or waited for until it exits, before you write the result file/);
+    assert.match(text, /This holds for `blocked` too: before writing the result file, stop or wait for every background command/);
+    assert.ok(text.trimEnd().endsWith('Write the result file, then stop.'));
   });
   it('lists the question tag as data', () => {
     assert.match(text, /`<commits>`, `<question>`\)/);
