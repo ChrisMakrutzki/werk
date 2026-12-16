@@ -1111,7 +1111,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       }
       const returned = returnKind(job.feedback);
       const back = returned === 'conflict' ? 'from a conflict' : returned === 'behind' ? 'because the base moved' : null;
-      if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? ''))) {
+      if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? '')) && !(await ctx.forge.rebaseOntoBase(job.worktree ?? ''))) {
         const base = await ctx.forge.diffBase();
         const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
         ctx.journal.append(n, { ...entry, valid: false, error });
