@@ -12,7 +12,7 @@ import { formatTokens, type Usage } from './usage.js';
 export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
-  | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number }
+  | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number; /** update-checkout: the outcome of `merge.after_update`, `ok` or why it failed; absent when it did not run. */ after_update?: string }
   | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string }
   | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
@@ -146,7 +146,7 @@ export function describe(e: JournalEntry): string {
       what = `${e.from} → ${e.to} [${e.event}]${e.reviewers ? ` reviewers: ${e.reviewers.join(', ')}` : ''}${e.reason ? `: ${e.reason}` : ''}`;
       break;
     case 'effect':
-      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? `#${e.filed}` : null, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '');
+      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? `#${e.filed}` : null, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '') + (e.after_update === undefined ? '' : e.after_update === 'ok' ? ' (after-update ok)' : ` (after-update failed: ${e.after_update})`);
       break;
     case 'started':
       what = `started ${who(e.stage, e.reviewer)}: ${[e.profile ? `profile ${e.profile}` : null, e.model ? `model ${e.model}` : `command ${e.command}`, e.session ? `session ${e.session}` : null].filter(Boolean).join(', ')}`;

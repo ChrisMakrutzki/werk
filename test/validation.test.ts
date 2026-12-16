@@ -76,6 +76,12 @@ describe('config', () => {
     assert.throws(() => config({ merge: { auto: 'sometimes' } }), ConfigError);
   });
 
+  it('merge.after_update is unset by default, takes a command, and is not empty', () => {
+    assert.equal(config({}).merge.after_update, undefined);
+    assert.equal(config({ merge: { after_update: 'npm run build' } }).merge.after_update, 'npm run build');
+    assert.throws(() => config({ merge: { after_update: '' } }), ConfigError);
+  });
+
   it('requires the code reviewer', () => {
     assert.throws(() => config({ reviewers: [{ name: 'ux', agent: 'fast' }] }), /reviewer named "code"/);
   });

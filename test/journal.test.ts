@@ -39,6 +39,10 @@ suite('describe: update-checkout', () => {
     assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main', reason: 'working tree has local changes' }), /update-checkout main: working tree has local changes$/);
     assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main' }), /update-checkout main$/);
   });
+  it('prints the after-update outcome after the effect', () => {
+    assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main', after_update: 'ok' }), /update-checkout main \(after-update ok\)$/);
+    assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main', after_update: 'boom' }), /update-checkout main \(after-update failed: boom\)$/);
+  });
 });
 
 suite('describe: entries of old journals', () => {
