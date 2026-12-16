@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { after, before, beforeEach, describe, it } from 'node:test';
+import { after, afterEach, before, beforeEach, describe, it } from 'node:test';
 import { shellQuote } from '../src/engine.js';
 import { CLI, sharedRoot, walkHelpers } from './walk-harness.js';
 
@@ -990,6 +990,7 @@ describe('waiting and limits', () => {
       const entry = ok('log', '70').findLast((e: any) => e.kind === 'effect' && e.effect === 'update-checkout');
       assert.equal(entry.branch, 'main');
       assert.equal(entry.reason, undefined);
+      assert.equal(entry.after_update, undefined);
     });
 
     it('a skipped update warns once, journals the reason, and still ends the job done', () => {
@@ -1006,9 +1007,85 @@ describe('waiting and limits', () => {
         assert.deepEqual(warnings, ['werk: warning: #71: main checkout not updated: working tree has local changes']);
         const entry = ok('log', '71').findLast((e: any) => e.kind === 'effect' && e.effect === 'update-checkout');
         assert.equal(entry.reason, 'working tree has local changes');
+        assert.equal(entry.after_update, undefined);
       } finally {
         rmSync(join(fixture(), 'checkout-skip'), { force: true });
       }
+    });
+
+    describe('with merge.after_update', () => {
+      const marker = () => join(fixture(), 'after-update-ran');
+      const entryOf = (n: number) => ok('log', String(n)).findLast((e: any) => e.kind === 'effect' && e.effect === 'update-checkout');
+      let original: string;
+      const withCommand = (command: string) => writeFileSync(join(root, '.werk', 'config.toml'), `${original}\n[merge]\nafter_update = ${JSON.stringify(command)}\n`);
+      beforeEach(() => {
+        original = readFileSync(join(root, '.werk', 'config.toml'), 'utf8');
+        rmSync(marker(), { force: true });
+        withCommand(`echo ran > "${marker()}"`);
+      });
+      afterEach(() => {
+        writeFileSync(join(root, '.werk', 'config.toml'), original);
+        rmSync(join(fixture(), 'checkout-skip'), { force: true });
+        rmSync(marker(), { force: true });
+      });
+
+      it('runs after the checkout moved, without a warning', () => {
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(72);
+        const r = werk('next', '--only', '72');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 72).stage, 'done');
+        assert.ok(existsSync(marker()));
+        assert.doesNotMatch(r.stderr, /after-update/);
+        assert.equal(entryOf(72).after_update, 'ok');
+        assert.match(readFileSync(join(root, '.werk', 'state', '72', 'after-update.log'), 'utf8'), /^$/);
+      });
+
+      it('does not run when the update is skipped', () => {
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        writeFileSync(join(fixture(), 'checkout-skip'), 'working tree has local changes\n');
+        merged(73);
+        const r = werk('next', '--only', '73');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 73).stage, 'done');
+        assert.ok(!existsSync(marker()));
+        assert.equal(entryOf(73).reason, 'working tree has local changes');
+        assert.equal(entryOf(73).after_update, undefined);
+      });
+
+      it('does not run when the checkout already holds the base tip', () => {
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(74);
+        assert.equal(werk('next', '--only', '74').code, 0);
+        assert.ok(existsSync(marker()));
+        rmSync(marker());
+        merged(75);
+        const r = werk('next', '--only', '75');
+        assert.equal(r.code, 0, r.stderr);
+        assert.ok(!existsSync(marker()));
+        assert.equal(entryOf(75).after_update, undefined);
+      });
+
+      it('a failing command warns once, journals the first line of its output, and the job still ends done', () => {
+        withCommand('echo boom >&2; exit 1');
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(76);
+        const r = werk('next', '--only', '76');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 76).stage, 'done');
+        assert.equal(issue(76).status, 'done');
+        assert.deepEqual(r.stderr.split('\n').filter((l: string) => l.includes('after-update')), ['werk: warning: #76: after-update command failed: boom']);
+        assert.equal(entryOf(76).after_update, 'boom');
+      });
+
+      it('a failing command without output is reported by its exit code', () => {
+        withCommand('exit 3');
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(77);
+        const r = werk('next', '--only', '77');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(entryOf(77).after_update, 'exit code 3');
+      });
     });
   });
 

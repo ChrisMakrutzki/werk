@@ -170,7 +170,7 @@ describe('GitHubForge updateCheckout', () => {
 
   it('fast-forwards a clean checkout on the default branch', async () => {
     const { clone, f } = checkout('uc-ff');
-    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main', moved: true });
     assert.equal(git(clone, 'rev-parse', 'HEAD'), git(clone, 'rev-parse', 'origin/main'));
     assert.ok(existsSync(join(clone, 'other.txt')));
   });
@@ -178,7 +178,7 @@ describe('GitHubForge updateCheckout', () => {
   it('does nothing when already up to date', async () => {
     const { clone, f } = checkout('uc-equal', false);
     const head = git(clone, 'rev-parse', 'HEAD');
-    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main', moved: false });
     assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   });
 
@@ -188,6 +188,7 @@ describe('GitHubForge updateCheckout', () => {
     writeFileSync(join(clone, 'feature.txt'), 'local\n');
     const r = await f.updateCheckout();
     assert.match(r.reason ?? '', /local changes/);
+    assert.equal(r.moved, false);
     assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
     assert.equal(readFileSync(join(clone, 'feature.txt'), 'utf8'), 'local\n');
   });
@@ -195,7 +196,7 @@ describe('GitHubForge updateCheckout', () => {
   it('fast-forwards despite an untracked file origin does not add', async () => {
     const { clone, f } = checkout('uc-untracked');
     writeFileSync(join(clone, 'scratch.txt'), 's\n');
-    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main', moved: true });
     assert.equal(git(clone, 'rev-parse', 'HEAD'), git(clone, 'rev-parse', 'origin/main'));
     assert.ok(existsSync(join(clone, 'scratch.txt')));
   });
@@ -206,13 +207,16 @@ describe('GitHubForge updateCheckout', () => {
     const head = git(clone, 'rev-parse', 'HEAD');
     const r = await f.updateCheckout();
     assert.equal(r.reason, 'on branch feature, not main');
+    assert.equal(r.moved, false);
     assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   });
 
   it('leaves a detached HEAD alone', async () => {
     const { clone, f } = checkout('uc-detached');
     git(clone, 'checkout', '-q', '--detach');
-    assert.equal((await f.updateCheckout()).reason, 'HEAD is detached');
+    const r = await f.updateCheckout();
+    assert.equal(r.reason, 'HEAD is detached');
+    assert.equal(r.moved, false);
   });
 
   it("reports git's error when HEAD cannot be read, not a detached HEAD", async () => {
@@ -229,6 +233,7 @@ describe('GitHubForge updateCheckout', () => {
     const head = git(clone, 'rev-parse', 'HEAD');
     const r = await f.updateCheckout();
     assert.equal(r.reason, 'main has commits not on origin/main');
+    assert.equal(r.moved, false);
     assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
   });
 });
