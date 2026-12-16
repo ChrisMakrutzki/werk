@@ -3069,3 +3069,125 @@ describe('symlinks planted by a container', () => {
     assert.match(readFileSync(state(91, 'check.size.log'), 'utf8'), /size ok/);
   });
 });
+
+describe('overlapping jobs are built one after the other', () => {
+  let outer: string;
+  const statusOf = (n: number) => ok('status', '--all').find((j: any) => j.issue === n);
+  const waiting = (n: number) => (ok('log', String(n)) as any[]).filter((e) => e.kind === 'waiting');
+
+  beforeEach(() => {
+    outer = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-overlap-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG.replace('concurrency = 2', 'concurrency = 3'));
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+  });
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = outer;
+  });
+
+  /** Takes issue `n` through intake and spec; `files` goes in the spec result. Returns the stage it ends in. */
+  function specced(n: number, files?: string[]): string {
+    addIssue(n, 'ready');
+    const [i] = ok('next', '--only', String(n));
+    write(i.result_file, { verdict: 'accept', type: 'feature', slug: `s${n}`, risk: 'low', flags: [] });
+    ok('report', String(n));
+    const [s] = ok('next', '--only', String(n));
+    write(s.result_file, { spec_markdown: `# Spec ${n}`, ...(files ? { files } : {}) });
+    return ok('report', String(n)).stage;
+  }
+
+  /** Ends job `n` the way a merged PR does. */
+  function merge(n: number) {
+    const state = join(root, '.werk', 'state', `${n}.json`);
+    write(state, { ...JSON.parse(readFileSync(state, 'utf8')), stage: 'ready-to-merge', pr: { number: 9000 + n, url: `fixture://pr/${9000 + n}` } });
+    write(join(fixture(), 'prs', `${9000 + n}.json`), { number: 9000 + n, branch: `feature/s${n}-#${n}`, title: 't', body: 'b', draft: false, state: 'merged', checks: 'passing' });
+    ok('next', '--only', String(n));
+    assert.equal(statusOf(n).stage, 'done');
+  }
+
+  const buildActions = () => (ok('next') as any[]).filter((a) => a.stage === 'build').map((a) => a.issue);
+
+  it('holds the later job until the earlier one is merged, while a job without overlap builds', () => {
+    mkdirSync(join(fixture(), 'prs'), { recursive: true });
+    specced(301, ['src/a.ts']);
+    specced(302, ['./src/a.ts', 'README.md']);
+    specced(303, ['src/c.ts']);
+    assert.deepEqual(ok('status').map((j: any) => [j.issue, j.stage]), [[301, 'build'], [302, 'build'], [303, 'build']]);
+    assert.ok(statusOf(301).worktree && statusOf(303).worktree);
+    assert.equal(statusOf(302).worktree, null);
+    assert.equal(issue(302).status, 'in_progress');
+    assert.deepEqual(buildActions(), [301, 303]);
+    assert.deepEqual(buildActions(), [301, 303]);
+    assert.equal(statusOf(302).waiting_on, 'slot');
+    assert.equal(statusOf(302).waiting_for, '#301 to merge first (overlapping files: src/a.ts)');
+    assert.match(issue(302).sticky, /Waiting for: #301 to merge first/);
+    assert.deepEqual(waiting(302).map((e) => [e.on, e.files]), [[[301], ['src/a.ts']]]);
+    assert.match(spawnSync(process.execPath, [CLI, '-C', root, 'log', '302'], { encoding: 'utf8' }).stdout, /#302 {2}waiting on #301: overlapping files src\/a\.ts\n/);
+    const before = readFileSync(join(root, '.werk', 'state', '302.json'), 'utf8');
+    for (const args of [['agent', '302'], ['report', '302']]) {
+      const r = werk(...args);
+      assert.equal(r.code, 2, args.join(' '));
+      assert.match(r.out.error, /build has not started.*#301/);
+    }
+    assert.equal(readFileSync(join(root, '.werk', 'state', '302.json'), 'utf8'), before);
+
+    merge(301);
+    const actions = ok('next').filter((a: any) => a.stage === 'build');
+    assert.deepEqual(actions.map((a: any) => a.issue), [302, 303]);
+    assert.ok(statusOf(302).worktree);
+    assert.equal(statusOf(302).waiting_for, 'the agent');
+    assert.equal(waiting(302).length, 1);
+  });
+
+  it('builds all of them at once with serialize_overlapping = false, and releases a job held before', () => {
+    specced(311, ['src/a.ts']);
+    specced(312, ['src/a.ts']);
+    assert.equal(statusOf(312).worktree, null);
+    writeFileSync(join(root, '.werk', 'config.local.toml'), '[limits]\nserialize_overlapping = false\n');
+    assert.deepEqual(buildActions(), [311, 312]);
+    assert.ok(statusOf(312).worktree);
+    assert.equal(specced(313, ['src/a.ts']), 'build');
+    assert.ok(statusOf(313).worktree);
+  });
+
+  it('a held job takes no slot', () => {
+    writeFileSync(join(root, '.werk', 'config.local.toml'), 'concurrency = 2\n');
+    specced(321, ['src/a.ts']);
+    specced(322, ['src/a.ts']);
+    addIssue(323, 'ready');
+    const actions = ok('next');
+    assert.deepEqual(actions.map((a: any) => [a.issue, a.stage]), [[321, 'build'], [323, 'intake']]);
+  });
+
+  it('releases overlapping held jobs one at a time, lowest issue first', () => {
+    specced(331, ['src/a.ts']);
+    specced(332, ['src/a.ts', 'x']);
+    specced(333, ['src/a.ts', 'x']);
+    assert.deepEqual(buildActions(), [331]);
+    assert.equal(statusOf(333).waiting_for, '#331 to merge first (overlapping files: src/a.ts)');
+    mkdirSync(join(fixture(), 'prs'), { recursive: true });
+    merge(331);
+    assert.deepEqual(buildActions(), [332]);
+    assert.equal(statusOf(333).waiting_for, '#332 to merge first (overlapping files: src/a.ts, x)');
+    assert.deepEqual(waiting(333).map((e) => e.on), [[331], [332]]);
+    merge(332);
+    assert.deepEqual(buildActions(), [333]);
+  });
+
+  it('a held job without blockers waits for a free slot', () => {
+    writeFileSync(join(root, '.werk', 'config.local.toml'), 'concurrency = 2\n');
+    mkdirSync(join(fixture(), 'prs'), { recursive: true });
+    specced(341, ['src/a.ts']);
+    specced(342, ['src/a.ts']);
+    specced(343);
+    merge(341);
+    assert.equal(specced(344), 'build');
+    ok('next', '--only', '342');
+    assert.equal(statusOf(342).worktree, null);
+    assert.equal(statusOf(342).waiting_for, 'a free slot');
+    merge(343);
+    assert.deepEqual(buildActions(), [342, 344]);
+  });
+});

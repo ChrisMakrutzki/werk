@@ -8,8 +8,10 @@ import { type Feedback, type Job, returnKind, type Stage } from './types.js';
 export type Event =
   | { type: 'claim' }
   | { type: 'intake'; result: IntakeResult }
-  | { type: 'spec'; result: SpecResult }
-  | { type: 'approved' }
+  | { type: 'spec'; result: SpecResult; /** The job overlaps one that is building: enter build held, without a worktree. */ hold?: true }
+  | { type: 'approved'; hold?: true }
+  /** A held job's blockers are gone and a slot is free: create its worktree. */
+  | { type: 'release' }
   | { type: 'build'; result: BuildResult }
   | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[]; /** Reviewers with at least one finding of the answered round that the build did not leave unaddressed. */ addressedReviewers?: string[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string; /** Findings of blocking reviewers outside the branch's diff: on the PR only, never blocking. */ outside?: Record<string, ReviewFinding[]> }
@@ -102,6 +104,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   intake: ['intake'],
   spec: ['spec'],
   approved: ['spec-review'],
+  release: ['build'],
   build: ['build'],
   gate: ['gate'],
   review: ['review'],
@@ -127,9 +130,15 @@ function clone(job: Job): Job {
   return structuredClone(job);
 }
 
-function enterBuild(job: Job, effects: Effect[]): void {
+function enterBuild(job: Job, effects: Effect[], hold = false): void {
   job.stage = 'build';
-  if (!job.worktree) effects.push({ type: 'create-worktree' });
+  if (hold && !job.worktree) job.held = true;
+  else if (!job.worktree) effects.push({ type: 'create-worktree' });
+}
+
+/** Spec file paths as compared for overlap: trimmed, a leading `./` removed, duplicates removed. */
+export function normaliseFiles(files: string[]): string[] {
+  return [...new Set(files.map((f) => f.trim().replace(/^(\.\/)+/, '')))];
 }
 
 function needsHuman(job: Job, left: Stage, reason: string): void {
@@ -216,12 +225,19 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
 
     case 'spec':
       effects.push({ type: 'write-spec', markdown: event.result.spec_markdown }, { type: 'comment', body: event.result.spec_markdown });
+      if (event.result.files?.length) job.files = normaliseFiles(event.result.files);
       if (config.spec.approval === 'human') job.stage = 'spec-review';
-      else enterBuild(job, effects);
+      else enterBuild(job, effects, event.hold);
       break;
 
     case 'approved':
-      enterBuild(job, effects);
+      enterBuild(job, effects, event.hold);
+      break;
+
+    case 'release':
+      if (!job.held) throw new TransitionError(`issue #${job.issue} is not held; it does not take a "release" event`);
+      delete job.held;
+      effects.push({ type: 'create-worktree' });
       break;
 
     case 'build':

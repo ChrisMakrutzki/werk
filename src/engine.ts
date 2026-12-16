@@ -10,7 +10,7 @@ import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { GitHubSource } from './github.js';
 import { actionKey, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
-import { type Effect, type Event, FINDING_WINDOW, isAdvisory, transition, unposted } from './machine.js';
+import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, transition, unposted } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
@@ -125,12 +125,12 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
   }
 }
 
-export function stickyBody(config: Config, job: Job): string {
+export function stickyBody(config: Config, job: Job, jobs: Job[] = []): string {
   const parts = [`stage: \`${job.stage}\``];
   parts.push(`gate attempts ${job.counters.gate_attempts}/${config.limits.gate_attempts}`);
   parts.push(`review rounds ${job.counters.review_rounds}/${config.limits.review_rounds}`);
   if (job.pr) parts.push(`PR: ${job.pr.url}`);
-  const waits = waitingFor(job, config);
+  const waits = waitingFor(job, config, jobs);
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
@@ -157,6 +157,47 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect, filed?: number): Extract<Jou
     case 'remove-sandbox':
       return { kind: 'effect', effect: e.type };
   }
+}
+
+/** A job that blocks another: its number and the files of the other job it overlaps. */
+export interface Blocker {
+  issue: number;
+  files: string[];
+}
+
+/**
+ * The jobs that keep `job` from starting its build: other jobs that entered build (have a worktree), are not done or rejected, are not held
+ * themselves, and share a file with `job`. Ascending by issue; a job without files has none.
+ */
+export function blockersOf(job: Pick<Job, 'issue' | 'files'>, jobs: Job[]): Blocker[] {
+  const mine = job.files ?? [];
+  if (!mine.length) return [];
+  return jobs
+    .filter((j) => j.issue !== job.issue && j.worktree && !j.held && j.stage !== 'done' && j.stage !== 'rejected')
+    .map((j) => ({ issue: j.issue, files: (j.files ?? []).filter((f) => mine.includes(f)).sort() }))
+    .filter((b) => b.files.length > 0)
+    .sort((a, b) => a.issue - b.issue);
+}
+
+/** Whether a job about to enter build for the first time with these files must be held. */
+function mustHold(ctx: Ctx, job: Pick<Job, 'issue' | 'files'>): boolean {
+  return ctx.config.limits.serialize_overlapping && blockersOf(job, ctx.store.all()).length > 0;
+}
+
+/** Journals a `waiting` entry for a held job when its blockers differ from its last journal entry. */
+function noteHeld(ctx: Ctx, job: Job): void {
+  const blockers = blockersOf(job, ctx.store.all());
+  if (!blockers.length) return;
+  const on = blockers.map((b) => b.issue);
+  const files = [...new Set(blockers.flatMap((b) => b.files))].sort();
+  const last = ctx.journal.read().findLast((e) => e.issue === job.issue);
+  const same = last?.kind === 'waiting' && last.on.join() === on.join() && (last.files ?? []).join() === files.join() && last.error === undefined && last.awaiting_review === undefined;
+  if (!same) ctx.journal.append(job.issue, { kind: 'waiting', on, files });
+}
+
+/** The usage error for a command that needs a build that has not started. */
+function heldMessage(ctx: Ctx, job: Job, what: string): string {
+  return `issue #${job.issue} is held: its build has not started and ${what}; ${waitingFor(job, ctx.config, ctx.store.all())}`;
 }
 
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
@@ -187,7 +228,7 @@ export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
     ...(next.stage === 'review' && next.review.pending ? { reviewers: next.review.pending } : {}),
   });
   await ctx.source.setStatus(next.issue, statusFor(next.stage));
-  await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next));
+  await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next, ctx.store.all()));
   return next;
 }
 
@@ -544,6 +585,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
 }
 
 async function actionsFor(ctx: Ctx, job: Job, running: Running): Promise<Action[]> {
+  if (job.held) return [];
   if (STAGE_KIND[job.stage] === 'agent') return agentActions(ctx, job, running);
   if (job.stage === 'gate') {
     return [
@@ -611,7 +653,11 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
           }
         });
       } else if (job.stage === 'spec-review') {
-        if (issue.status === 'approved') await store.withLock(job.issue, async () => advance(ctx, store.get(job.issue)!, { type: 'approved' }));
+        if (issue.status === 'approved') await store.withLock(job.issue, async () => {
+          const current = store.get(job.issue)!;
+          const after = await advance(ctx, current, mustHold(ctx, current) ? { type: 'approved', hold: true } : { type: 'approved' });
+          if (after.held) noteHeld(ctx, after);
+        });
       } else if (job.stage === 'needs-human' && issue.status === 'ready') {
         await store.withLock(job.issue, async () => {
           const current = store.get(job.issue);
@@ -673,8 +719,23 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
     });
   }
 
+  // A held job does not take a slot. Release those whose blockers are gone, lowest issue first, while slots are free.
+  let free = config.concurrency - store.all().filter((j) => isActive(j.stage) && !j.held).length;
+  for (const held of store.all().filter((j) => j.held && mine(j.issue)).sort((a, b) => a.issue - b.issue)) {
+    at.issue = held.issue;
+    if (config.limits.serialize_overlapping && blockersOf(held, store.all()).length) {
+      noteHeld(ctx, held);
+      continue;
+    }
+    if (free <= 0) continue;
+    await store.withLock(held.issue, async () => {
+      const current = store.get(held.issue)!;
+      if (current.held) await advance(ctx, current, { type: 'release' });
+    });
+    free--;
+  }
+
   // Claim ready issues up to the free slots. A finished job whose issue is ready again starts over.
-  let free = config.concurrency - store.all().filter((j) => isActive(j.stage)).length;
   for (const issue of await source.ready()) {
     if (free <= 0) break;
     if (!mine(issue.number)) continue;
@@ -767,6 +828,7 @@ export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promi
   return refusing(ctx, () => n, async () => {
     const job = jobOrFail(ctx, n);
     if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+    if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no agent to run yet'));
     let profileName: string;
     if (job.stage === 'review') {
       const pending = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name));
@@ -1033,6 +1095,8 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       if (!isAdvisory(ctx.config, opts.reviewer)) throw new UsageError(`reviewer "${opts.reviewer}" is blocking; only an advisory reviewer can be reported failed`);
     }
 
+    if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no result to report yet'));
+
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
       refuseNonRegularPrompt(ctx, job, job.stage);
@@ -1057,7 +1121,9 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       if (session) job.sessions[job.stage] = session;
       const { session: _session, ...result } = r.value;
       const event = { type: job.stage, result } as Event;
+      if (event.type === 'spec' && ctx.config.spec.approval !== 'human' && mustHold(ctx, { issue: n, files: normaliseFiles(event.result.files ?? []) })) event.hold = true;
       const after = await advance(ctx, job, event);
+      if (after.held) noteHeld(ctx, after);
       return { issue: n, stage: after.stage };
     }
 
@@ -1490,6 +1556,7 @@ export function awaitingReview(ctx: Ctx): number[] {
 export type WaitingOn = 'agent' | 'gate' | 'checks' | 'person' | 'slot' | null;
 
 export function waitingOn(job: Job, config: Config): WaitingOn {
+  if (job.held) return 'slot';
   switch (job.stage) {
     case 'ready':
       return 'slot';
@@ -1506,7 +1573,13 @@ export function waitingOn(job: Job, config: Config): WaitingOn {
   }
 }
 
-export function waitingFor(job: Job, config: Config): string | null {
+export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null {
+  if (job.held) {
+    const blockers = config.limits.serialize_overlapping ? blockersOf(job, jobs) : [];
+    if (!blockers.length) return 'a free slot';
+    const files = [...new Set(blockers.flatMap((b) => b.files))].sort();
+    return `${blockers.map((b) => `#${b.issue}`).join(', ')} to merge first (overlapping files: ${files.join(', ')})`;
+  }
   switch (job.stage) {
     case 'ready':
       return 'a free slot';
@@ -1541,7 +1614,7 @@ export function status(ctx: Ctx, all = false, since?: number) {
     worktree: j.worktree ?? null,
     pr: j.pr ?? null,
     waiting_on: waitingOn(j, ctx.config),
-    waiting_for: waitingFor(j, ctx.config),
+    waiting_for: waitingFor(j, ctx.config, ctx.store.all()),
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
     findings: [
       ...(j.review.findings ?? []).map(({ reviewer, severity, file, line, summary }): StatusFinding => ({ reviewer, severity, file, line, summary })),
@@ -1574,6 +1647,7 @@ export function findingLines(findings: StatusFinding[]): string[] {
 /** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
 export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
   const job = jobOrFail(ctx, n);
+  if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no agent to start yet'));
   if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
   let profile: string;
   if (job.stage === 'review') {

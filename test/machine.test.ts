@@ -75,6 +75,57 @@ const rows: Row[] = [
     to: 'spec-review',
     effects: ['write-spec', 'comment'],
   },
+  {
+    name: 'spec with hold → build held, no worktree, files normalised',
+    from: job('spec'),
+    event: { type: 'spec', result: { spec_markdown: '# Spec', files: [' ./src/a.ts ', 'src/a.ts', 'README.md'] }, hold: true },
+    to: 'build',
+    effects: ['write-spec', 'comment'],
+    check: (j) => {
+      assert.equal(j.held, true);
+      assert.equal(j.worktree, undefined);
+      assert.deepEqual(j.files, ['src/a.ts', 'README.md']);
+    },
+  },
+  {
+    name: 'spec without hold stores files and creates the worktree',
+    from: job('spec'),
+    event: { type: 'spec', result: { spec_markdown: '# Spec', files: ['src/a.ts'] } },
+    to: 'build',
+    effects: ['write-spec', 'comment', 'create-worktree'],
+    check: (j) => {
+      assert.equal(j.held, undefined);
+      assert.deepEqual(j.files, ['src/a.ts']);
+    },
+  },
+  {
+    name: 'spec with hold, approval human → spec-review, not held',
+    config: config({ spec: { approval: 'human' } }),
+    from: job('spec'),
+    event: { type: 'spec', result: { spec_markdown: '# Spec', files: ['src/a.ts'] }, hold: true },
+    to: 'spec-review',
+    effects: ['write-spec', 'comment'],
+    check: (j) => {
+      assert.equal(j.held, undefined);
+      assert.deepEqual(j.files, ['src/a.ts']);
+    },
+  },
+  {
+    name: 'spec-review approved with hold → build held, no worktree',
+    from: job('spec-review', { files: ['src/a.ts'] }),
+    event: { type: 'approved', hold: true },
+    to: 'build',
+    effects: [],
+    check: (j) => assert.equal(j.held, true),
+  },
+  {
+    name: 'release of a held build → worktree created, no longer held',
+    from: job('build', { held: true, files: ['src/a.ts'] }),
+    event: { type: 'release' },
+    to: 'build',
+    effects: ['create-worktree'],
+    check: (j) => assert.equal(j.held, undefined),
+  },
   { name: 'spec-review approved → build', from: job('spec-review'), event: { type: 'approved' }, to: 'build', effects: ['create-worktree'] },
   {
     name: 'build done → gate, PR text kept',
@@ -1338,6 +1389,8 @@ describe('transition', () => {
     assert.throws(() => transition(job('build'), { type: 'merged' }, cfg), TransitionError);
     assert.throws(() => transition(job('build'), { type: 'behind' }, cfg), TransitionError);
     assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
+    assert.throws(() => transition(job('build', { worktree: '/w' }), { type: 'release' }, cfg), TransitionError, 'a build that is not held');
+    for (const stage of ['spec', 'spec-review', 'gate', 'review', 'ready-to-merge'] as const) assert.throws(() => transition(job(stage, { held: true }), { type: 'release' }, cfg), TransitionError, stage);
   });
 
   it('rejects issue-closed outside the waits before a PR', () => {
