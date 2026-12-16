@@ -17,6 +17,7 @@ import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, res
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
+import { clean } from './stream.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { type Feedback, isActive, type Issue, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
@@ -157,12 +158,18 @@ async function runAfterUpdate(ctx: Ctx, n: number, command: string): Promise<str
     const logFile = join(dir, 'after-update.log');
     const { code, signal, timedOut } = await runShell(command, ctx.root, AFTER_UPDATE_TIMEOUT_MS, logFile, { WERK_ISSUE: String(n) }, 'after-update command');
     if (code === 0 && !timedOut) return 'ok';
-    if (timedOut) return `timed out after ${AFTER_UPDATE_TIMEOUT_MS / 1000}s`;
-    const first = readFileSync(logFile, 'utf8').split('\n').map((l) => l.trim()).find((l) => l);
-    return first ?? (signal ? `killed by ${signal}` : `exit code ${code}`);
+    if (timedOut) return afterUpdateReason(`timed out after ${AFTER_UPDATE_TIMEOUT_MS / 1000}s`);
+    const first = readFileNoFollow(logFile).split('\n').map((l) => clean(l).trim()).find((l) => l);
+    return afterUpdateReason(first ?? (signal ? `killed by ${signal}` : `exit code ${code}`));
   } catch (e) {
-    return (((e as Error).message ?? String(e)).split('\n')[0] ?? '').trim() || 'error';
+    return afterUpdateReason(((e as Error).message ?? String(e)).split('\n')[0] ?? '') || 'error';
   }
+}
+
+/** A failure reason for stderr and the journal: control characters removed, at most 200 characters. */
+function afterUpdateReason(text: string): string {
+  const t = clean(text).trim();
+  return t.length > 200 ? `${t.slice(0, 199)}…` : t;
 }
 
 function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | CheckoutOutcome | void): Extract<JournalEvent, { kind: 'effect' }> {
