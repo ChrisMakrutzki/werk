@@ -325,7 +325,7 @@ export class GitHubForge implements Forge {
     await git(this.root, 'fetch', '--quiet', 'origin', await this.defaultBranch());
   }
 
-  async updateCheckout(): Promise<{ reason?: string; branch: string }> {
+  async updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }> {
     const branch = await this.defaultBranch();
     const remote = `origin/${branch}`;
     try {
@@ -334,21 +334,22 @@ export class GitHubForge implements Forge {
       try {
         current = (await git(this.root, 'symbolic-ref', '-q', '--short', 'HEAD')).trim();
       } catch (e) {
-        if ((e as ExecError).code === 1) return { branch, reason: 'HEAD is detached' };
+        if ((e as ExecError).code === 1) return { branch, reason: 'HEAD is detached', moved: false };
         throw e;
       }
-      if (current !== branch) return { branch, reason: `on branch ${current}, not ${branch}` };
-      if ((await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim()) return { branch, reason: 'working tree has local changes' };
+      if (current !== branch) return { branch, reason: `on branch ${current}, not ${branch}`, moved: false };
+      if ((await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim()) return { branch, reason: 'working tree has local changes', moved: false };
       try {
         await git(this.root, 'merge-base', '--is-ancestor', 'HEAD', remote);
       } catch (e) {
-        if ((e as ExecError).code === 1) return { branch, reason: `${branch} has commits not on ${remote}` };
+        if ((e as ExecError).code === 1) return { branch, reason: `${branch} has commits not on ${remote}`, moved: false };
         throw e;
       }
+      const before = (await git(this.root, 'rev-parse', 'HEAD')).trim();
       await git(this.root, 'merge', '--ff-only', '--quiet', remote);
-      return { branch };
+      return { branch, moved: (await git(this.root, 'rev-parse', 'HEAD')).trim() !== before };
     } catch (e) {
-      return { branch, reason: ((e as Error).message ?? String(e)).split('\n')[0] };
+      return { branch, reason: ((e as Error).message ?? String(e)).split('\n')[0], moved: false };
     }
   }
 

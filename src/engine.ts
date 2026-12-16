@@ -86,8 +86,14 @@ function prBody(job: Job): string {
   return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
 }
 
+/** What `update-checkout` came to: the forge's answer, and `after_update` when `merge.after_update` ran (`ok` or why it failed). */
+type CheckoutOutcome = { reason?: string; branch: string; after_update?: string };
+
+/** How long `merge.after_update` may run. */
+const AFTER_UPDATE_TIMEOUT_MS = 10 * 60e3;
+
 /** Runs one effect; `file-issue` returns the number of the issue it opened, `update-checkout` its outcome. */
-async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | { reason?: string; branch: string } | void> {
+async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | CheckoutOutcome | void> {
   const n = job.issue;
   switch (e.type) {
     case 'comment':
@@ -125,7 +131,11 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | { reason
     case 'update-checkout': {
       const r = await ctx.forge.updateCheckout();
       if (r.reason) console.error(`werk: warning: #${n}: main checkout not updated: ${r.reason}`);
-      return r;
+      const command = ctx.config.merge.after_update;
+      if (r.reason || !r.moved || !command) return { branch: r.branch, ...(r.reason ? { reason: r.reason } : {}) };
+      const after_update = await runAfterUpdate(ctx, n, command);
+      if (after_update !== 'ok') console.error(`werk: warning: #${n}: after-update command failed: ${after_update}`);
+      return { branch: r.branch, after_update };
     }
   }
 }
@@ -139,7 +149,23 @@ export function stickyBody(config: Config, job: Job, jobs: Job[] = []): string {
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
-function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | { reason?: string; branch: string } | void): Extract<JournalEvent, { kind: 'effect' }> {
+/** Runs `merge.after_update` on the host in the main checkout; `ok`, or the reason it failed. Never throws. */
+async function runAfterUpdate(ctx: Ctx, n: number, command: string): Promise<string> {
+  try {
+    const dir = ctx.store.jobDir(n);
+    mkdirSync(dir, { recursive: true });
+    const logFile = join(dir, 'after-update.log');
+    const { code, signal, timedOut } = await runShell(command, ctx.root, AFTER_UPDATE_TIMEOUT_MS, logFile, { WERK_ISSUE: String(n) }, 'after-update command');
+    if (code === 0 && !timedOut) return 'ok';
+    if (timedOut) return `timed out after ${AFTER_UPDATE_TIMEOUT_MS / 1000}s`;
+    const first = readFileSync(logFile, 'utf8').split('\n').map((l) => l.trim()).find((l) => l);
+    return first ?? (signal ? `killed by ${signal}` : `exit code ${code}`);
+  } catch (e) {
+    return (((e as Error).message ?? String(e)).split('\n')[0] ?? '').trim() || 'error';
+  }
+}
+
+function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | CheckoutOutcome | void): Extract<JournalEvent, { kind: 'effect' }> {
   switch (e.type) {
     case 'create-worktree':
       return { kind: 'effect', effect: e.type, path: job.worktree!, branch: job.branch! };
@@ -160,7 +186,7 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | { reason?: s
       return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(typeof done === 'number' ? { filed: done } : {}) };
     case 'update-checkout': {
       const r = done && typeof done === 'object' ? done : undefined;
-      return { kind: 'effect', effect: e.type, ...(r ? { branch: r.branch } : {}), ...(r?.reason ? { reason: r.reason } : {}) };
+      return { kind: 'effect', effect: e.type, ...(r ? { branch: r.branch } : {}), ...(r?.reason ? { reason: r.reason } : {}), ...(r?.after_update !== undefined ? { after_update: r.after_update } : {}) };
     }
     case 'comment':
     case 'remove-sandbox':

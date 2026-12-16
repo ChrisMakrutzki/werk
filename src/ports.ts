@@ -80,7 +80,7 @@ export interface Forge {
   /** Fetches `origin/<default>` into the main checkout; touches no local branch or working tree. Git failing throws. */
   fetchBase(): Promise<void>;
   /** Fetches `origin/<default>` into the main checkout and fast-forwards it when it is on the default branch, has no changes to tracked files and is behind or equal; otherwise leaves it and returns why. Never throws. */
-  updateCheckout(): Promise<{ reason?: string; branch: string }>;
+  updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }>;
   /** Files the branch changed against `base`, with their status (`git diff --name-status --no-renames <base>...HEAD`). Git failing throws. */
   changedStatus(worktree: string, base: string): Promise<{ status: 'A' | 'M' | 'D'; file: string }[]>;
   /** A detached checkout of `base` in a fresh directory under `parent` (default: the system temp directory) outside the job's worktree, with the branch's `HEAD` content of the `write` files written over it and the `remove` files deleted. Returns its path; on failure it removes what it made and throws. */

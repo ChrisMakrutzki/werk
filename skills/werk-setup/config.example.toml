@@ -70,6 +70,7 @@ approval = "none"                    # none | human: wait for the card in approv
 auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve, CI passes and the gate passed on the branch's HEAD at the current origin/<base> (else it rebases and gates again), one PR per `werk next` pass;
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
+# after_update = "npm run build"   # run in the main checkout after werk fast-forwarded it; failure only warns
 
 # Container sandboxes (Apple `container`). A table only matters when a profile names it with sandbox = "...".
 # For a job whose [stages.build] profile is sandboxed, the gate command, verify.repro/mutation and check reviewers run in the job container too, without the host environment.

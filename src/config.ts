@@ -233,6 +233,11 @@ export const Config = z
           .default('never'),
         /** How long werk waits for a ready PR's pending CI checks before handing it to a person. */
         checks_timeout: Duration.default(2 * 3600e3),
+        /**
+         * A command werk runs on the host in the main checkout after it fast-forwarded it (HEAD moved), e.g. `npm run build`; git hooks do not
+         * run there. A failure only warns. Output goes to `.werk/state/<n>/after-update.log`.
+         */
+        after_update: z.string().min(1).optional(),
       })
       .strict()
       .prefault({}),

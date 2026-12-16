@@ -24,7 +24,7 @@
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
 //   checkout-skip  marker: updateCheckout skips with its trimmed content as the reason and changes nothing
-//   checkout  written by updateCheckout with the base tip when it is not skipped
+//   checkout  written by updateCheckout with the base tip when it is not skipped; the update reports `moved` when the file was missing or held another tip
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -162,12 +162,15 @@ export class FixtureForge implements Forge {
   async fetchBase(): Promise<void> {
     appendFileSync(join(this.dir, 'fetches.log'), `${await this.defaultBranch()}\n`);
   }
-  async updateCheckout(): Promise<{ reason?: string; branch: string }> {
+  async updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }> {
     const branch = await this.defaultBranch();
     const skip = join(this.dir, 'checkout-skip');
-    if (existsSync(skip)) return { branch, reason: readFileSync(skip, 'utf8').trim() };
-    writeFileSync(join(this.dir, 'checkout'), `${this.tip()}\n`);
-    return { branch };
+    if (existsSync(skip)) return { branch, reason: readFileSync(skip, 'utf8').trim(), moved: false };
+    const file = join(this.dir, 'checkout');
+    const tip = `${this.tip()}\n`;
+    const moved = !existsSync(file) || readFileSync(file, 'utf8') !== tip;
+    writeFileSync(file, tip);
+    return { branch, moved };
   }
   async push(_worktree: string, branch: string): Promise<void> {
     appendFileSync(join(this.dir, 'pushes.log'), `${branch}\n`);

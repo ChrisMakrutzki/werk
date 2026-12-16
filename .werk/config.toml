@@ -51,6 +51,7 @@ approval = "none"                    # none | human: wait for the card in approv
 auto = "always"                      # never: people merge; always: werk squash-merges once reviewers approve and CI passes;
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
+after_update = "npm run build"       # run in the main checkout after werk fast-forwarded it; failure only warns
 
 [stages.intake]
 agent = "strong"
