@@ -544,8 +544,15 @@ const rows: Row[] = [
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' } }),
     event: { type: 'merged' },
     to: 'done',
-    effects: ['remove-worktree'],
+    effects: ['remove-worktree', 'update-checkout'],
     check: (j, e) => (assert.equal(j.worktree, undefined), assert.deepEqual(e[0], { type: 'remove-worktree', path: '/w', branch: 'fix/fix-login-#7' })),
+  },
+  {
+    name: 'ready-to-merge merged without a worktree → update the checkout, done',
+    from: job('ready-to-merge', { pr: { number: 1, url: 'u' } }),
+    event: { type: 'merged' },
+    to: 'done',
+    effects: ['update-checkout'],
   },
   {
     name: 'ready-to-merge conflict → build with conflict feedback, keeps worktree',
@@ -740,7 +747,7 @@ const rows: Row[] = [
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
     event: { type: 'auto-merge' },
     to: 'done',
-    effects: ['merge', 'remove-worktree'],
+    effects: ['merge', 'remove-worktree', 'update-checkout'],
   },
   {
     name: 'ready-to-merge checks failed → needs-human with the checks named',
@@ -1010,7 +1017,7 @@ rows.push(
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' }, review: { verdicts: {}, pending: null, findings: [keptCode] } }),
     event: { type: 'merged' },
     to: 'done',
-    effects: ['remove-worktree'],
+    effects: ['remove-worktree', 'update-checkout'],
     check: (j) => assert.deepEqual(j.review.findings, [keptCode]),
   },
 );
@@ -1411,14 +1418,23 @@ describe('transition', () => {
   });
 });
 
+describe('update-checkout', () => {
+  const ready = () => job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' } });
+
+  it('is not emitted when the PR was closed or its checks failed', () => {
+    assert.ok(!types(transition(ready(), { type: 'closed' }, cfg).effects).includes('update-checkout'));
+    assert.ok(!types(transition(ready(), { type: 'checks-failed', detail: 'ci' }, cfg).effects).includes('update-checkout'));
+  });
+});
+
 describe('remove-sandbox', () => {
   const boxed = config({ agents: { fast: { model: 'm-fast' }, strong: { model: 'm-strong' }, balanced: { model: 'm-balanced' }, boxed: { command: 'agent', sandbox: 'box' } }, sandboxes: { box: {} } });
   const merged = () => job('ready-to-merge', { worktree: '/w', pr: { number: 1, url: 'u' } });
   const rejected = { type: 'intake', result: { verdict: 'reject', message: 'Duplicate of #3' } } as const;
 
   it('comes before remove-worktree on merged and auto-merge when a profile has a sandbox', () => {
-    assert.deepEqual(types(transition(merged(), { type: 'merged' }, boxed).effects), ['remove-sandbox', 'remove-worktree']);
-    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, boxed).effects), ['merge', 'remove-sandbox', 'remove-worktree']);
+    assert.deepEqual(types(transition(merged(), { type: 'merged' }, boxed).effects), ['remove-sandbox', 'remove-worktree', 'update-checkout']);
+    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, boxed).effects), ['merge', 'remove-sandbox', 'remove-worktree', 'update-checkout']);
   });
 
   it('follows the comment on an intake reject', () => {
@@ -1432,8 +1448,8 @@ describe('remove-sandbox', () => {
   });
 
   it('is never emitted when no profile has a sandbox', () => {
-    assert.deepEqual(types(transition(merged(), { type: 'merged' }, cfg).effects), ['remove-worktree']);
-    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, cfg).effects), ['merge', 'remove-worktree']);
+    assert.deepEqual(types(transition(merged(), { type: 'merged' }, cfg).effects), ['remove-worktree', 'update-checkout']);
+    assert.deepEqual(types(transition(merged(), { type: 'auto-merge' }, cfg).effects), ['merge', 'remove-worktree', 'update-checkout']);
     assert.deepEqual(types(transition(job('intake'), rejected, cfg).effects), ['comment']);
   });
 

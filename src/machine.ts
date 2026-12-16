@@ -89,7 +89,8 @@ export type Effect =
   | { type: 'merge' }
   /** The job's sandbox container, its volume and env file; only when some profile has a sandbox. */
   | { type: 'remove-sandbox' }
-  | { type: 'remove-worktree'; path: string; branch: string | undefined };
+  | { type: 'remove-worktree'; path: string; branch: string | undefined }
+  | { type: 'update-checkout' };
 
 export interface Transition {
   job: Job;
@@ -449,6 +450,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
     case 'merged':
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
+      effects.push({ type: 'update-checkout' });
       delete job.worktree;
       job.stage = 'done';
       break;
