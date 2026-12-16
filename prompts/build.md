@@ -24,6 +24,7 @@ The work is done when:
 - the check `{{gate}}` passes when run from the worktree (install dependencies first if it needs them);
 - `git diff {{base}}...HEAD` shows only what the spec asks for: after each insert, read the block around it again, so a new block does not land inside another one (a test inside another test, text between a comment and what it describes, a sentence that splits a parenthetical), no unchanged line moved, and no stray file committed (a `sed -i` backup, a scratch file);
 - everything is committed on `{{branch}}`, and `git status` in the worktree is clean.
+- every background command you started in the worktree (a test run, build, watcher or dev server started in the background) has ended, either stopped or waited for until it exits, before you write the result file: werk runs the check in this same worktree as soon as you hand back.
 
 Then set `verdict` to `done`, with `pr_title` (imperative, under 70 characters) and `pr_body` (what changed and why, for a reviewer; Markdown).
 
@@ -32,6 +33,8 @@ Do not guess. When you cannot go on without a person's decision or access (missi
 ## Result
 
 Write `{{result_file}}`: one JSON object matching this schema, written as a file with your file-writing tool.
+
+This holds for `blocked` too: before writing the result file, stop or wait for every background command you started in the worktree.
 
 ```json
 {{schema}}

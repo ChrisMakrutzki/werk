@@ -37,6 +37,8 @@ The verdict is `changes` when there is at least one `must` finding, else `approv
 
 Write `{{result_file}}`: one JSON object matching this schema, written as a file with your file-writing tool.
 
+Before writing the result file, stop or wait for every background command you started in the worktree.
+
 If you reviewed this branch before, werk removed that result file: write it again in full, even when your verdict is unchanged.
 
 ```json
