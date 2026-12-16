@@ -1642,8 +1642,9 @@ export function findingAddressed(finding: { file: string; line: number }, ranges
   return inFile.some((r) => r.start - FINDING_WINDOW <= finding.line && finding.line <= r.end + FINDING_WINDOW);
 }
 
-function findingEntry(reviewer: string, f: { severity: 'must' | 'should'; file: string; line: number; summary: string }, to: 'builder' | 'pr') {
-  return { kind: 'finding' as const, reviewer, severity: f.severity, file: f.file, line: f.line, summary: (f.summary.split('\n')[0] ?? '').slice(0, 200), to };
+export function findingEntry(reviewer: string, f: { severity: 'must' | 'should'; file: string; line: number; summary: string }, to: 'builder' | 'pr') {
+  const first = f.summary.split('\n')[0] ?? '';
+  return { kind: 'finding' as const, reviewer, severity: f.severity, file: f.file, line: f.line, summary: first.length > 200 ? `${first.slice(0, 199)}…` : first, to };
 }
 
 type StatusFinding = { reviewer: string; severity: string; file: string; line: number; summary: string; outside_diff?: boolean };

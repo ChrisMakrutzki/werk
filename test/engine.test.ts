@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, findingAddressed, makeCtx, next, sandboxedAsExec, type Ctx } from '../src/engine.js';
+import { type Action, advance, findingAddressed, findingEntry, makeCtx, next, sandboxedAsExec, type Ctx } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
@@ -89,6 +89,27 @@ describe('findingAddressed', () => {
   it('is unknown without a file or without ranges', () => {
     assert.equal(findingAddressed(f('', 0), ranges), undefined);
     assert.equal(findingAddressed(f('a.ts', 11), null), undefined);
+  });
+});
+
+describe('findingEntry', () => {
+  const entry = (summary: string) => findingEntry('code', { severity: 'must', file: 'a.ts', line: 4, summary }, 'pr');
+  it('cuts a long first line to 199 characters plus an ellipsis, keeping the other fields', () => {
+    const e = entry('x'.repeat(250));
+    assert.equal(e.summary.length, 200);
+    assert.ok(e.summary.endsWith('…'));
+    assert.equal(e.summary.slice(0, 199), 'x'.repeat(199));
+    assert.deepEqual(e, { kind: 'finding', reviewer: 'code', severity: 'must', file: 'a.ts', line: 4, summary: e.summary, to: 'pr' });
+  });
+  it('stores a short summary and one of exactly 200 characters unchanged', () => {
+    assert.equal(entry('rename this').summary, 'rename this');
+    assert.equal(entry('y'.repeat(200)).summary, 'y'.repeat(200));
+  });
+  it('cuts a long first line followed by more lines', () => {
+    assert.equal(entry(`${'x'.repeat(250)}\nmore`).summary, `${'x'.repeat(199)}…`);
+  });
+  it('stores only a short first line, without an ellipsis', () => {
+    assert.equal(entry('short\nmore detail').summary, 'short');
   });
 });
 
