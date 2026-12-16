@@ -8,6 +8,9 @@ import type { Job } from './types.js';
 /** The folder inside a worktree for werk's prompt and result files; kept out of git by info/exclude. */
 export const EXCHANGE_DIR = '.werk-job';
 
+/** How many times `claimLiveMarker` tries to link its marker before it gives up. */
+const CLAIM_ATTEMPTS = 5;
+
 export class StateStore {
   readonly dir: string;
 
@@ -118,15 +121,16 @@ export class StateStore {
 
   /**
    * Claims the action `key` for this process: the marker is written to a temp file and linked into place, so it is created
-   * exclusively and no reader sees it empty. Returns undefined once claimed, or the pid of another live `werk agent` that holds it.
+   * exclusively and no reader sees it empty. Returns undefined once this process holds it, the pid of another live `werk agent`
+   * that holds it, or 'contended' when it could not be claimed within a few attempts and no live holder was seen.
    */
-  claimLiveMarker(issue: number, key: string): number | undefined {
+  claimLiveMarker(issue: number, key: string): number | 'contended' | undefined {
     const file = this.liveMarker(issue, key);
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, `${process.pid}\n`);
     try {
-      for (let attempt = 0; ; attempt++) {
+      for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt++) {
         try {
           linkSync(tmp, file);
           return undefined;
@@ -135,16 +139,11 @@ export class StateStore {
         }
         const pid = readMarkerPid(file);
         if (pid === process.pid) return undefined;
-        if (pid !== 'gone' && pidAlive(pid)) return pid;
-        if (attempt > 0) {
-          // Lost the race for a stale marker: whoever won holds it now.
-          const other = readMarkerPid(file);
-          if (other !== 'gone' && other !== process.pid && pidAlive(other)) return other;
-          if (other === process.pid) return undefined;
-          throw new Error(`cannot claim ${file}`);
-        }
+        if (pid === 'gone') continue;
+        if (pidAlive(pid)) return pid;
         rmSync(file, { force: true });
       }
+      return 'contended';
     } finally {
       rmSync(tmp, { force: true });
     }
