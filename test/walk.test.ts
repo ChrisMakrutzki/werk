@@ -311,6 +311,8 @@ describe('walk from ready to done', () => {
     const before = pushed();
     mkdirSync(dirname(behind), { recursive: true });
     writeFileSync(behind, '');
+    mkdirSync(join(fixture(), 'rebase-conflict'), { recursive: true });
+    writeFileSync(join(fixture(), 'rebase-conflict', '7'), '');
     const rejected = werk('report', '7');
     assert.equal(rejected.code, 2);
     assert.match(rejected.out.error, /behind main[\s\S]*rebase onto main/);
@@ -1867,12 +1869,50 @@ describe('behind check', () => {
     writeFileSync(join(behind, '92'), '');
     const stateFile = join(root, '.werk', 'state', '92.json');
     write(stateFile, { ...JSON.parse(readFileSync(stateFile, 'utf8')), feedback: { kind: 'answer', question: 'q', answer: 'a', prior: { kind: 'conflict' } } });
+    mkdirSync(join(fixture(), 'rebase-conflict'), { recursive: true });
+    writeFileSync(join(fixture(), 'rebase-conflict', '92'), '');
     write(c.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
     const r = werk('report', '92');
     assert.equal(r.code, 2);
     assert.match(r.out.error, /branch is behind/);
     assert.equal(stage(92), 'build');
   });
+
+  for (const [n, kind] of [[93, 'conflict'], [94, 'behind']] as const) {
+    const returned = (issue: number) => {
+      // The earlier cases hold the slots.
+      for (const k of [90, 91, 92, 93, 94, 103, 104]) if (k !== issue && existsSync(join(root, '.werk', 'state', `${k}.json`))) ok('drop', String(k));
+      const c = toBuild(issue, `moved-${issue}`);
+      writeFileSync(join(fixture(), 'behind', String(issue)), '');
+      const stateFile = join(root, '.werk', 'state', `${issue}.json`);
+      write(stateFile, { ...JSON.parse(readFileSync(stateFile, 'utf8')), feedback: { kind } });
+      write(c.result_file, { verdict: 'done', pr_title: 'T', pr_body: 'B.' });
+    };
+    const lastReport = (issue: number) => ok('log', String(issue)).filter((e: any) => e.kind === 'report').at(-1);
+
+    it(`a ${kind} return that only lags the moved base is rebased by the report and accepted`, () => {
+      returned(n);
+      ok('report', String(n));
+      assert.equal(stage(n), 'gate');
+      assert.ok(!existsSync(join(fixture(), 'behind', String(n))));
+      assert.match(readFileSync(join(fixture(), 'heads', String(n)), 'utf8'), /^fixture-head-\d+-rebased-/);
+      assert.equal(lastReport(n).valid, true);
+      assert.equal(ok('gate', String(n)).stage, 'review');
+    });
+
+    it(`a ${kind} return whose rebase conflicts is rejected`, () => {
+      const m = n + 10;
+      mkdirSync(join(fixture(), 'rebase-conflict'), { recursive: true });
+      writeFileSync(join(fixture(), 'rebase-conflict', String(m)), '');
+      returned(m);
+      const r = werk('report', String(m));
+      assert.equal(r.code, 2);
+      assert.match(r.out.error, /branch is behind/);
+      assert.equal(stage(m), 'build');
+      assert.ok(existsSync(join(fixture(), 'behind', String(m))));
+      assert.equal(lastReport(m).valid, false);
+    });
+  }
 });
 
 describe('answered build prompt', () => {
