@@ -1086,6 +1086,46 @@ describe('waiting and limits', () => {
         assert.equal(r.code, 0, r.stderr);
         assert.equal(entryOf(77).after_update, 'exit code 3');
       });
+
+      it('a log replaced by a symlink is not read: the target stays out of stderr and the journal', () => {
+        writeFileSync(join(root, 'secret.txt'), 'SECRET-TOKEN-246\n');
+        withCommand('rm -f .werk/state/$WERK_ISSUE/after-update.log; ln -s "$PWD/secret.txt" .werk/state/$WERK_ISSUE/after-update.log; exit 1');
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(78);
+        const r = werk('next', '--only', '78');
+        assert.equal(r.code, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 78).stage, 'done');
+        assert.match(entryOf(78).after_update, /not a regular file/);
+        assert.doesNotMatch(r.stderr, /SECRET-TOKEN-246/);
+        assert.doesNotMatch(JSON.stringify(entryOf(78)), /SECRET-TOKEN-246/);
+        assert.doesNotMatch(JSON.stringify(ok('log', '78')), /SECRET-TOKEN-246/);
+      });
+
+      it('a log replaced by a FIFO does not hang werk next', () => {
+        withCommand('rm -f .werk/state/$WERK_ISSUE/after-update.log; mkfifo .werk/state/$WERK_ISSUE/after-update.log; exit 1');
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(79);
+        const r = spawnSync(process.execPath, [CLI, '-C', root, '--json', 'next', '--only', '79'], { encoding: 'utf8', timeout: 30_000, env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude') } });
+        assert.equal(r.signal, null, 'werk next hung');
+        assert.equal(r.status, 0, r.stderr);
+        assert.equal(ok('status', '--all').find((j: any) => j.issue === 79).stage, 'done');
+        assert.match(entryOf(79).after_update, /not a regular file/);
+      });
+
+      it('a long, escape-laden output line is journaled without control characters, cut to 200 characters', () => {
+        withCommand("printf '\\033[31m%0300d\\n' 0; exit 1");
+        rmSync(join(fixture(), 'checkout'), { force: true });
+        merged(80);
+        const r = werk('next', '--only', '80');
+        assert.equal(r.code, 0, r.stderr);
+        const reason = entryOf(80).after_update;
+        assert.doesNotMatch(reason, /[\u0000-\u001f\u007f-\u009f]/);
+        assert.equal(reason.length, 200);
+        assert.ok(reason.endsWith('…'));
+        const warning = r.stderr.split('\n').find((l: string) => l.includes('after-update'));
+        assert.ok(warning);
+        assert.ok(!warning.includes('\u001b'));
+      });
     });
   });
 
