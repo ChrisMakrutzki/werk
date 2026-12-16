@@ -215,6 +215,14 @@ describe('GitHubForge updateCheckout', () => {
     assert.equal((await f.updateCheckout()).reason, 'HEAD is detached');
   });
 
+  it("reports git's error when HEAD cannot be read, not a detached HEAD", async () => {
+    const { clone, f } = checkout('uc-badhead');
+    writeFileSync(join(clone, '.git', 'HEAD'), 'ref: refs/heads/..bad\n');
+    const reason = (await f.updateCheckout()).reason ?? '';
+    assert.notEqual(reason, 'HEAD is detached');
+    assert.match(reason, /No such ref: HEAD/);
+  });
+
   it('leaves a local main with commits origin lacks alone', async () => {
     const { clone, f } = checkout('uc-ahead');
     commit(clone, 'local.txt', 'l\n', 'local commit');

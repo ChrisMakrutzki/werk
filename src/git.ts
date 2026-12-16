@@ -332,9 +332,9 @@ export class GitHubForge implements Forge {
       await git(this.root, 'fetch', '--quiet', 'origin', branch);
       let current: string;
       try {
-        current = (await git(this.root, 'symbolic-ref', '--short', 'HEAD')).trim();
+        current = (await git(this.root, 'symbolic-ref', '-q', '--short', 'HEAD')).trim();
       } catch (e) {
-        if ((e as ExecError).code === 128) return { branch, reason: 'HEAD is detached' };
+        if ((e as ExecError).code === 1) return { branch, reason: 'HEAD is detached' };
         throw e;
       }
       if (current !== branch) return { branch, reason: `on branch ${current}, not ${branch}` };
