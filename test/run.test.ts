@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { connect, createServer, type Server } from 'node:net';
+import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -1304,6 +1304,22 @@ describe('werk run, sandboxed profiles', () => {
       child.kill('SIGTERM');
       assert.equal((await exited).code, 143);
       assert.ok(!existsSync(markerFile(7, 'build')));
+    });
+
+    it('exits 2 naming the action when the marker cannot be claimed, and starts nothing', () => {
+      setup(claudeSandboxed());
+      toBuild();
+      const a = only(7, 'build');
+      mkdirSync(dirname(markerFile(7, 'build')), { recursive: true });
+      symlinkSync(join(root, 'missing'), markerFile(7, 'build'));
+      const calls = claudeCalls('build').length;
+      const started = journal().filter((e) => e.kind === 'started').length;
+      const r = sh(a);
+      assert.equal(r.code, 2, r.err);
+      const { error } = JSON.parse(r.out) as { error: string };
+      assert.match(error, /^#7 build is being claimed by another werk agent at the same moment; nothing started/);
+      assert.equal(claudeCalls('build').length, calls);
+      assert.equal(journal().filter((e) => e.kind === 'started').length, started);
     });
 
     it('ignores a marker whose process is gone', () => {

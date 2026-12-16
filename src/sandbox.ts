@@ -589,7 +589,23 @@ async function deleteVolume(bin: string, name: string, env: NodeJS.ProcessEnv): 
   }
 }
 
-/** Removes a job's container, its volume, its network and its env file, and closes its proxy; warnings for what failed, never a throw. */
+/** A job's per-process env files (`container.<pid>.env`) in `folder`, with their pids; none when the folder is missing or unreadable. */
+function jobEnvFiles(folder: string): { file: string; pid: number }[] {
+  let files: string[];
+  try {
+    files = readdirSync(folder);
+  } catch {
+    return [];
+  }
+  const out: { file: string; pid: number }[] = [];
+  for (const f of files) {
+    const m = /^container\.(\d+)\.env$/.exec(f);
+    if (m) out.push({ file: join(folder, f), pid: Number(m[1]) });
+  }
+  return out;
+}
+
+/** Removes a job's container, its volume, its network and its env files (every werk process's `container.<pid>.env`, and the legacy `container.env`), and closes its proxy; warnings for what failed, never a throw. */
 export async function removeJobSandbox(root: string, issue: number, env: NodeJS.ProcessEnv = process.env, keepNetwork = false): Promise<string[]> {
   const name = containerName(root, issue);
   const warnings: string[] = [];
@@ -609,13 +625,7 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
   }
   const file = envFilePath(root, issue, undefined, env);
   const folder = dirname(file);
-  let siblings: string[] = [];
-  try {
-    siblings = readdirSync(folder).filter((f) => f === 'container.env' || /^container\.\d+\.env$/.test(f));
-  } catch {
-    // no folder
-  }
-  for (const f of [...siblings.map((f) => join(folder, f)), join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
+  for (const f of [...jobEnvFiles(folder).map((e) => e.file), join(folder, 'container.env'), join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
     try {
       rmSync(f, { force: true });
     } catch (e) {
@@ -671,7 +681,7 @@ export class MovedOn extends Error {
 
 /**
  * Makes the job container ready: reuses a running one, else (re)creates it and runs `setup` once. Either way the container
- * gets a proxy of this run, a probe and a rewritten env file before anything runs in it. Throws SandboxRefusal; a failed
+ * gets a proxy of this run, a probe and this process's own env file (`container.<pid>.env`) before anything runs in it. Throws SandboxRefusal; a failed
  * start leaves no container, volume, network or env file behind. Resolves whether host ports answered the probe. Starts of one
  * job by several werk processes take turns (a lock under `.werk/state`).
  */
@@ -786,17 +796,10 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
 
 /** Removes the job's `container.<pid>.env` files of processes that no longer run (killed before they closed their proxy). */
 function pruneStaleEnvFiles(folder: string): void {
-  let files: string[];
-  try {
-    files = readdirSync(folder);
-  } catch {
-    return;
-  }
-  for (const f of files) {
-    const m = /^container\.(\d+)\.env$/.exec(f);
-    if (!m || pidAlive(Number(m[1]))) continue;
+  for (const e of jobEnvFiles(folder)) {
+    if (pidAlive(e.pid)) continue;
     try {
-      rmSync(join(folder, f), { force: true });
+      rmSync(e.file, { force: true });
     } catch {
       // left for the job's removal
     }

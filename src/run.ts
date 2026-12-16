@@ -783,11 +783,6 @@ export interface AgentOutcome {
 export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.EventEmitter } = {}): Promise<AgentOutcome> {
   const signals = opts.signals ?? process;
   const marker = logKey(a.stage, a.reviewer);
-  // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs. Claimed before anything has effects.
-  const other = ctx.store.claimLiveMarker(a.issue, marker);
-  if (other !== undefined) {
-    return { code: 2, error: `#${a.issue} ${a.stage}${a.reviewer ? ` (${a.reviewer})` : ''} already runs in werk agent (pid ${other})` };
-  }
   let signal: NodeJS.Signals | null = null;
   let hard = false;
   let current: Running | undefined;
@@ -795,8 +790,8 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
   let hardStop = (): void => {};
   const hardStopped = new Promise<'hard'>((r) => (hardStop = () => r('hard')));
   const lockedMoved = (x: Action) => ctx.store.withLock(x.issue, async () => engine.movedOn(ctx, x));
-  const rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {}, movedOn: lockedMoved });
-  const container = containerName(ctx.root, a.issue);
+  let rt: ReturnType<typeof createRunner>;
+  let container: string;
 
   const onSignal = (sig: NodeJS.Signals) => {
     if (signal === null) {
@@ -814,8 +809,6 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
       hardStop();
     }
   };
-  signals.on('SIGINT', onSignal);
-  signals.on('SIGTERM', onSignal);
 
   const moved = () => engine.movedOn(ctx, a);
   const reportOut = (out: NonNullable<AgentOutcome['out']>): AgentOutcome => ({ code: 0, out });
@@ -879,6 +872,15 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
   }
 
   try {
+    // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs. Claimed first in the try, so the finally releases it.
+    const other = ctx.store.claimLiveMarker(a.issue, marker);
+    const name = `#${a.issue} ${a.stage}${a.reviewer ? ` (${a.reviewer})` : ''}`;
+    if (other === 'contended') return { code: 2, error: `${name} is being claimed by another werk agent at the same moment; nothing started` };
+    if (other !== undefined) return { code: 2, error: `${name} already runs in werk agent (pid ${other})` };
+    rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {}, movedOn: lockedMoved });
+    container = containerName(ctx.root, a.issue);
+    signals.on('SIGINT', onSignal);
+    signals.on('SIGTERM', onSignal);
     let result: AgentOutcome | 'hard';
     try {
       result = await Promise.race([body(), hardStopped]);
