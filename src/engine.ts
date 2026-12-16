@@ -86,8 +86,8 @@ function prBody(job: Job): string {
   return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
 }
 
-/** Runs one effect; `file-issue` returns the number of the issue it opened. */
-async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
+/** Runs one effect; `file-issue` returns the number of the issue it opened, `update-checkout` its outcome. */
+async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | { reason?: string; branch: string } | void> {
   const n = job.issue;
   switch (e.type) {
     case 'comment':
@@ -122,6 +122,11 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | void> {
     case 'remove-worktree':
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
+    case 'update-checkout': {
+      const r = await ctx.forge.updateCheckout();
+      if (r.reason) console.error(`werk: warning: #${n}: main checkout not updated: ${r.reason}`);
+      return r;
+    }
   }
 }
 
@@ -134,7 +139,7 @@ export function stickyBody(config: Config, job: Job, jobs: Job[] = []): string {
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
-function effectEntry(ctx: Ctx, job: Job, e: Effect, filed?: number): Extract<JournalEvent, { kind: 'effect' }> {
+function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | { reason?: string; branch: string } | void): Extract<JournalEvent, { kind: 'effect' }> {
   switch (e.type) {
     case 'create-worktree':
       return { kind: 'effect', effect: e.type, path: job.worktree!, branch: job.branch! };
@@ -152,7 +157,11 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect, filed?: number): Extract<Jou
     case 'pr-comment':
       return { kind: 'effect', effect: e.type, pr: job.pr!, reviewer: e.reviewer, verdict: e.verdict, findings: e.findings };
     case 'file-issue':
-      return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(filed !== undefined ? { filed } : {}) };
+      return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(typeof done === 'number' ? { filed: done } : {}) };
+    case 'update-checkout': {
+      const r = done && typeof done === 'object' ? done : undefined;
+      return { kind: 'effect', effect: e.type, ...(r ? { branch: r.branch } : {}), ...(r?.reason ? { reason: r.reason } : {}) };
+    }
     case 'comment':
     case 'remove-sandbox':
       return { kind: 'effect', effect: e.type };
@@ -203,8 +212,8 @@ function heldMessage(ctx: Ctx, job: Job, what: string): string {
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   const { job: next, effects } = transition(job, event, ctx.config);
   for (const e of effects) {
-    const filed = await perform(ctx, next, e);
-    ctx.journal.append(next.issue, effectEntry(ctx, next, e, filed ?? undefined));
+    const done = await perform(ctx, next, e);
+    ctx.journal.append(next.issue, effectEntry(ctx, next, e, done));
   }
   if (next.stage !== job.stage) {
     // A resume keeps a result written after the job entered needs-human.

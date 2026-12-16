@@ -156,6 +156,75 @@ describe('GitHubForge fetchBase', () => {
   });
 });
 
+describe('GitHubForge updateCheckout', () => {
+  /** A clone of a bare origin on main, with origin/main moved on by `other.txt`. */
+  function checkout(name: string, move = true): { clone: string; f: GitHubForge } {
+    const clone = scenario(name, (o) => {
+      if (move) commit(o, 'other.txt', 'x\n', 'moved');
+    });
+    git(clone, 'checkout', '-q', 'main');
+    const f = new GitHubForge(clone);
+    (f as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
+    return { clone, f };
+  }
+
+  it('fast-forwards a clean checkout on the default branch', async () => {
+    const { clone, f } = checkout('uc-ff');
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), git(clone, 'rev-parse', 'origin/main'));
+    assert.ok(existsSync(join(clone, 'other.txt')));
+  });
+
+  it('does nothing when already up to date', async () => {
+    const { clone, f } = checkout('uc-equal', false);
+    const head = git(clone, 'rev-parse', 'HEAD');
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
+  });
+
+  it('leaves a checkout with a modified tracked file alone', async () => {
+    const { clone, f } = checkout('uc-dirty');
+    const head = git(clone, 'rev-parse', 'HEAD');
+    writeFileSync(join(clone, 'feature.txt'), 'local\n');
+    const r = await f.updateCheckout();
+    assert.match(r.reason ?? '', /local changes/);
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
+    assert.equal(readFileSync(join(clone, 'feature.txt'), 'utf8'), 'local\n');
+  });
+
+  it('fast-forwards despite an untracked file origin does not add', async () => {
+    const { clone, f } = checkout('uc-untracked');
+    writeFileSync(join(clone, 'scratch.txt'), 's\n');
+    assert.deepEqual(await f.updateCheckout(), { branch: 'main' });
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), git(clone, 'rev-parse', 'origin/main'));
+    assert.ok(existsSync(join(clone, 'scratch.txt')));
+  });
+
+  it('leaves a checkout on another branch alone', async () => {
+    const { clone, f } = checkout('uc-branch');
+    git(clone, 'checkout', '-q', 'feature');
+    const head = git(clone, 'rev-parse', 'HEAD');
+    const r = await f.updateCheckout();
+    assert.equal(r.reason, 'on branch feature, not main');
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
+  });
+
+  it('leaves a detached HEAD alone', async () => {
+    const { clone, f } = checkout('uc-detached');
+    git(clone, 'checkout', '-q', '--detach');
+    assert.equal((await f.updateCheckout()).reason, 'HEAD is detached');
+  });
+
+  it('leaves a local main with commits origin lacks alone', async () => {
+    const { clone, f } = checkout('uc-ahead');
+    commit(clone, 'local.txt', 'l\n', 'local commit');
+    const head = git(clone, 'rev-parse', 'HEAD');
+    const r = await f.updateCheckout();
+    assert.equal(r.reason, 'main has commits not on origin/main');
+    assert.equal(git(clone, 'rev-parse', 'HEAD'), head);
+  });
+});
+
 describe('GitHubForge changedRanges and head', () => {
   it('returns the old-side hunk ranges, an insertion as [a, a], a deleted file whole, skipping added files', async () => {
     const wt = scenario('ranges', () => {});

@@ -33,6 +33,14 @@ suite('describe: stopped', () => {
   });
 });
 
+suite('describe: update-checkout', () => {
+  const at = '2026-01-01T10:00:00Z';
+  it('prints the reason after the effect', () => {
+    assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main', reason: 'working tree has local changes' }), /update-checkout main: working tree has local changes$/);
+    assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'update-checkout', branch: 'main' }), /update-checkout main$/);
+  });
+});
+
 suite('describe: entries of old journals', () => {
   const at = '2026-01-01T10:00:00Z';
   it('describes a needs-you entry', () => {
