@@ -1,6 +1,6 @@
 # werk
 
-How werk works and what each command does is in `README.md`; read it before changing behaviour. This file holds what the README and the code don't say.
+`README.md` is the short introduction; how werk works in full and what each command does is in `docs/reference.md`; read it before changing behaviour. This file holds what the README and the code don't say.
 
 ## Invariants
 
@@ -18,7 +18,7 @@ How werk works and what each command does is in `README.md`; read it before chan
 
 ## When behaviour changes
 
-Keep in step in the same change: the README (stage table, command table, the sample factory drawing), `skills/werk/SKILL.md` for the driver, `skills/werk-setup/config.example.toml` for config keys, and `src/doctor.ts` when a key can be misconfigured.
+Keep in step in the same change: `docs/reference.md` (stage table, command table, the sample factory drawing), the README when a core concept or the install changes, `skills/werk/SKILL.md` for the driver, `skills/werk-setup/config.example.toml` for config keys, and `src/doctor.ts` when a key can be misconfigured.
 
 ## werk on werk
 
