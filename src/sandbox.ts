@@ -535,8 +535,8 @@ export async function hostListeners(env: NodeJS.ProcessEnv): Promise<{ ok: true;
 /** The line printed, and appended to the action's log, when host ports answered the probe; it names the listeners when there are any. */
 export const hostPortsWarning = (issue: number, listeners: Listener[] = []): string =>
   listeners.length
-    ? `werk: warning: #${issue}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see README "Network"`
-    : `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see README "Network"`;
+    ? `werk: warning: #${issue}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see docs/reference.md "Network"`
+    : `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"`;
 
 
 export type State = 'running' | 'stopped' | 'none';

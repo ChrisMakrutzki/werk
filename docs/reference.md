@@ -1,0 +1,503 @@
+# werk reference
+
+werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and, unless a project lets werk merge, what leaves it.
+
+```
+driver (the werk skill in an agent session, or werk run)
+   │  werk next --json        → actions: one stage of one job, ready to run
+   │  runs each agent action; the agent writes a result file
+   │  werk report <issue>     → the CLI validates the result and transitions
+   ▼
+werk CLI ── board     (GitHub Project, through gh)
+         ├─ worktrees (wt or git worktree)
+         ├─ gate      (the project's check command)
+         └─ state     (.werk/state/<issue>.json)
+```
+
+The CLI never calls a model, and an agent never changes state: it writes a JSON result, which `werk report` checks against the stage's schema before anything moves.
+
+## How a job runs
+
+A **job** is one issue on its way through the pipeline: one worktree, one branch, one pull request that closes the issue.
+
+| Stage | Who | Then |
+|---|---|---|
+| `intake` | agent | `accept` → `spec` · `needs-info` → question posted on the issue, wait (when the issue is closed meanwhile: closed as completed → `done`, otherwise → `rejected`; worktree kept, sandbox removed) · `reject` (spam, out of scope, or a duplicate of a listed open issue or werk job, message `Duplicate of #N`) → reason posted, end |
+| `spec` | agent | spec posted on the issue → `spec-review` when `spec.approval = "human"`, else `build` (held, without a worktree, while a job that entered build overlaps the spec's `files`; released once those jobs are merged or ended) |
+| `spec-review` | person | card moved to the approved status → `build` (held while overlapping jobs build, as after `spec`) · issue closed → `done` when closed as completed, otherwise `rejected` (sandbox removed) |
+| `build` | agent, in the worktree | `done` → `gate` · `blocked` → `needs-human` |
+| `gate` | CLI | first, when the branch does not contain `origin/<base>` (the base moved while it was built), werk fetches it and runs `git rebase origin/<base>` itself, with no agent turn, so the gate runs on the current base and records it; when that rebase conflicts or fails, werk aborts it and the gate runs on the branch as built (the feedback is not set to `rebased`, so the pass below still goes to `review`) · pass → push, draft PR, `review` · pass, but the branch carries commits of another unfinished job's branch → `build` to rebase without them, counted as a gate attempt · pass, but with `verify.repro` set and an intake type of `fix` or `feature`, no test file the branch added or changed fails on the base commit (the reproduction check, see Verify) → `build`, counted as a gate attempt, `return: repro` · pass, but with `verify.mutation` set and an intake type of `fix` or `feature`, mutants of the changed lines survive the tests (mutation testing, see Verify) → `build`, counted as a gate attempt, `return: mutation`; if the mutation run itself fails (timeout, no valid result file) → `needs-human`, no attempt counted · fail → `build` with the log, until `limits.gate_attempts`, then `needs-human` · pass after werk's own rebase onto a moved base (`ready-to-merge`), and the branch's added and removed lines are unchanged (context lines ignored) → push and straight back to `ready-to-merge`, with no re-review; if the patch changed, push, `review` as after any behind return |
+| `review` | agents and check commands, in parallel | every blocking reviewer approves → PR ready for review, `ready-to-merge`; with `review.should = "fix"` and at least one `should` finding left by the approving reviewers, the job instead goes back to `build` once (`return: review`, the PR stays draft, counted as a review round), and the next approving round goes to `ready-to-merge`; with `review.should = "file"`, each `should` finding not yet filed for the job becomes a follow-up issue on the board when the PR is marked ready, before the merge · any blocking `changes` with a `must` on a changed line → `build` with the findings (a `must` outside the diff does not count), until `limits.review_rounds`, then `needs-human` (or, with `limits.stop_on_repeated_must`, at once when a `must` finding repeats one the last build did not address); advisory reviewers (`mode = "advisory"`) report in the same round but never decide it · after a build that answered a round, the reviewers that asked for changes run again, plus approving blocking reviewers whose findings the build touched (or may have touched) |
+| `ready-to-merge` | person, or werk with `merge.auto` | PR merged → worktree removed, the main checkout fast-forwarded to `origin/<base>` when it is on `<base>`, has no changes to tracked files and can fast-forward (otherwise left alone, with a one-line warning saying why; this never fails the merge), then, only when that moved the checkout's HEAD and `merge.after_update` is set, werk runs that command on the host in the main checkout (10 minute limit, output in `.werk/state/<n>/after-update.log`; a failure only prints `werk: warning: #<n>: after-update command failed: <reason>`, never fails the merge), `done` · PR conflicts with its base → `build` to rebase (a `done` result whose branch does not contain `origin/<base>` is rebased onto it by werk first, and rejected only when that rebase conflicts), then every blocking reviewer that reviewed the job checks the resolution · when werk merges (`merge.auto = "always"`, or `"low-risk"` and intake rated the issue low risk): branch does not contain `origin/<base>` → werk runs `git rebase origin/<base>` itself, with no agent turn, and goes to `gate` (the gate row says what follows); when the rebase conflicts, werk aborts it and the job goes to `build` to rebase (`return: behind`: "the base branch moved since your branch last passed the check; rebase onto it and run the check again"), then every blocking reviewer that reviewed the job checks the result; branch contains it and CI passed → werk fetches `origin/<base>` once more and merges only when the gate passed on the branch's current `HEAD` rebased onto that tip (the gate records the `HEAD` it ran on and the base it contained); otherwise it rebases the same way and goes to `gate`, as for a branch behind the base (a job without that record, such as one resumed into `ready-to-merge`, counts as a mismatch); behind jobs are rebased and gated one at a time, the one waiting longest in `ready-to-merge` first, after the pass's merge, and none while another job is in `gate` after a behind return, so no gate runs against a base that a merge in the queue is about to move · gate matches → werk squash-merges, `done`, and at most one PR per `werk next` pass, so the next job sees the base this merge produced; CI failed, or still pending after `merge.checks_timeout` → `needs-human` |
+| `needs-human` | person | `werk resume <issue>`, or the card moved back to `ready` · issue closed, with no PR yet → `done` when closed as completed, otherwise `rejected`; the worktree and branch stay (`werk drop` removes them), the sandbox is removed |
+
+Every build prompt is self-contained (spec, and on a return the gate log or the findings plus the branch's commits), so a fresh agent can pick up any job. A reviewer other than `code` runs when any of its triggers matches: `always`, `risk = "high"`, an intake `flags` entry, a `paths` glob on the diff, an issue label from `labels`, or a diff of at least `min_diff_lines` changed lines. After a build that answered a review round, the blocking reviewers whose last verdict was `changes` run again, plus approving blocking reviewers whose findings the build touched (or may have touched); after a `conflict`, `behind` or `rebased` return, every blocking reviewer the job has a verdict from runs again (only `code` when there is none). When no blocking reviewer asked for changes (the `review.should = "fix"` return), reviewers are routed afresh, and an advisory reviewer runs again only then. Every transition updates the card's status and one sticky comment on the issue.
+
+## Install
+
+werk is not on the npm registry; install it from this checkout.
+
+```sh
+git clone <this repo> ~/projects/werk
+cd ~/projects/werk && npm install && npm install -g .   # werk on PATH (builds on install)
+```
+
+Needs Node 26 or later, `git`, and `gh` logged in with the `project` scope (`gh auth refresh -s project`).
+
+The skills are plain Agent Skills in `skills/`. Link them into your agent's skills folder, for Claude Code:
+
+```sh
+ln -s ~/projects/werk/skills/werk ~/.claude/skills/werk
+ln -s ~/projects/werk/skills/werk-setup ~/.claude/skills/werk-setup
+```
+
+They are then `/werk` and `/werk-setup`.
+
+## Set up a project
+
+Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills, convention files, reviewers suggested from the repo), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
+
+## Drivers
+
+Two drivers run the same loop: ask `werk next`, start each action, report each result. Both work against the same state, so a project can switch between them, and a job one started is picked up where it stands by the other.
+
+**`/werk`** is the `werk` skill in an agent session (Claude Code today). It runs `model` profiles as the session's own subagents, and `command` profiles as shell commands. A profile with `sandbox` runs through `werk agent` (`werk next` hands the action out as `exec`; see Sandboxes), so the session never starts it on the host; without `[run] model_command` a sandboxed `model` profile runs under neither driver, and the skill leaves its action alone. A person is at hand, so a second rejected result, an error or a blocked job is shown to them in the session. Use it when you are at the keyboard or want to watch and steer.
+
+**`werk run`** is werk's own code (`src/run.ts`), with no session. It runs `command` profiles, and `model` profiles through `[run] model_command` (see [`[run]`](#run-model-profiles-under-werk-run) under Agent profiles). Every `model` profile, builds included, runs through `model_command` (or `model_resume` when there is a session to continue); a profile with `sandbox` runs it in the job container. werk reads the agent's stdout as Claude Code's `--output-format stream-json --verbose`: each event becomes a readable line in `.werk/state/live/<n>/<stage>.log` (`review.<reviewer>.log` for a reviewer; a host-only folder no container can write, so an agent cannot forge it), which `werk logs [-f] <issue>` prints and follows and the dashboard's agents pane shows as its last tool; the `result` event gives the run's token usage (`usage.source` `stream`); the run's session id (`{session}`, or the first `session_id` of the stream) is recorded with the report. A build sent back by the gate, the reviewers or a branch-contents return, and a build after `werk resume`, continues that session with `model_resume` and a brief saying why its prompt file changed; so does the one rerun of an agent whose result file was rejected, with the rejection in its brief. Without a recorded session or `model_resume` the agent starts fresh. A builder that cannot go on without a person stops with `verdict` `blocked` and a question: the job goes to `needs-human` with that question as its reason (a host session watching `werk run` with Monitor on `werk log --since`, or `werk status --json`, sees it), and `werk resume <n> --answer "…"` continues the same builder session with the answer. werk also stops an agent on its own when its stream shows no event for `run.stall_minutes` (default 15), or the same tool call with the same arguments `run.loop_repeats` times in a row (default 5): it kills the agent (and its job container), journals `stopped` with the reason, and moves the job to `needs-human`; `werk resume <n>` then continues it. A `command` profile gets neither a live log nor these stops. A rejected result is rerun once; a second rejection leaves the action for a person (journaled as `abandoned`), except for an advisory reviewer, which `werk run` reports `--failed` so the round completes on the blocking reviewers. Use it unattended: cron, a server, CI, a machine without an agent session. Agents that run unattended need a permission mode that lets them run shell commands (see the `bypassPermissions` note under `[run]`), so they belong in a sandbox, container or CI runner. A profile with `sandbox = "<name>"` runs in an Apple `container` under `werk run` (a `model` profile needs `[run] model_command`; see [Sandboxes](#sandboxes)); `werk agent` runs one such action the same way for `/werk`, with the same code.
+
+Each child's output goes to `<stage>.run.log` in the job's state folder; progress lines go to stderr, the summary to stdout.
+
+### When `werk run` exits
+
+- Without `--once` it loops until `werk next` returns nothing, nothing it started still runs, and no job of its own waits on CI checks. While one does (`waiting_on = "checks"`), it asks `next` again every five minutes, since `next` is what merges. Jobs waiting on a person (spec approval, a merge, `needs-human`, `needs-info`) do not keep it running. It then prints one line per job it touched, each followed by its open findings, and exits.
+- With `--once` it makes one pass: one `next`, starts everything returned, waits for those to finish (including one rerun after a rejected result), prints the summary and exits. It does not wait for CI checks.
+
+Exit codes: 0 normal end; 1 an action was given up (second rejection, except an advisory reviewer) or a step failed; 2 usage or config error (a `model` profile without `[run] model_command`, say); 130 or 143 after SIGINT or SIGTERM, which stop its agents. A later run picks up from werk's state.
+
+`werk run` is not a daemon. To keep a project moving, schedule it.
+
+### One driver at a time
+
+Run one driver per project at a time. Each driver keeps its running set in its own process, so two overlapping `werk run`s, or `/werk` beside `werk run`, start the same agent action twice. Nothing in werk prevents it; the schedules below cannot overlap.
+
+### From cron
+
+```cron
+*/15 * * * * flock -n /tmp/myproject-werk.lock werk run -C /srv/myproject >> /var/log/myproject-werk.log 2>&1
+```
+
+`flock -n` skips the tick while the last run still holds the lock. `flock` is util-linux; on macOS it is a Homebrew package, or use launchd. Cron's environment is bare: `werk`, `node`, `gh`, `git` and the agent CLIs must be on cron's `PATH` (set `PATH=` at the top of the crontab), and `gh` needs auth available to that user, e.g. `GH_TOKEN`.
+
+### As a service
+
+A systemd `oneshot` service and a timer whose interval counts from the end of the last run, so runs never overlap:
+
+```ini
+# /etc/systemd/system/myproject-werk.service
+[Unit]
+Description=werk run for myproject
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/myproject
+EnvironmentFile=/etc/myproject-werk.env
+ExecStart=/usr/local/bin/werk run
+
+# /etc/systemd/system/myproject-werk.timer
+[Unit]
+Description=werk run for myproject, 15 minutes after the last run ended
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+The environment file sets `PATH=...` and `GH_TOKEN=...`. `systemctl stop` sends SIGTERM, which `werk run` handles: its agents stop, it exits 143, and the next run picks up. On macOS, a launchd agent with `StartInterval` does not start a second copy while one runs.
+
+### `--once`
+
+Use `--once` in a CI job or any scheduler with a time limit, and to try a config by hand. Without it, the run also waits for CI checks of PRs werk merges itself (`merge.auto`), which can take a while.
+
+## Run
+
+Move issues to the board's ready column, then run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do; jobs waiting on a person (spec approval, a merge, `needs-human`) wait in werk's state, and the next run picks up every job where it stands, also after the driver was killed.
+
+To run without a session, use `werk run` (`werk run --only 42` for one issue); see [Drivers](#drivers).
+
+| Command | Does |
+|---|---|
+| `werk doctor` | Checks config, profiles, check command, prompts, runner, gitignore, repo git config (see Git and the agents), `gh` auth, repo and board; names every failure. Warns (`!`, exit code unchanged) about a reviewer flag with no meaning, and about a `conventions` file missing from the main checkout. For each sandbox a profile uses (see Sandboxes), it also checks the `container` CLI and system, the image, `CLAUDE_CODE_OAUTH_TOKEN` and the mount paths, and warns about an `env` name that is unset or a credential, and about more than 50,000 tracked files. It lists each host process listening on all interfaces (a `host port` warning with its command, pid and port, to bind to `127.0.0.1`; none when none listen) and warns with `host ports` when it cannot list them (`lsof` missing or failing). It also warns about a sandboxed `model` profile with no `[run] model_command` (it cannot run sandboxed), and, when `model_command` is set, about one without `stream-json` (`run model_command stream`: no live log, stall or loop detection) and one without `{session}` (`run model_command session`: returns start fresh). It lists orphaned sandbox containers (a one-shot left behind, or a job container whose job has no state or is `done` or `rejected`) and the job networks of such jobs as a warning with the `container delete --force` and `container network delete` fixes. |
+| `werk next [--only <issue>]` | An agent action whose profile has `sandbox` comes out as `kind: "exec"` with `command` `werk -C <root> agent <n>` (`--reviewer <name>` for a review) and `cwd` the main checkout, without an `agent` field, so a session driver runs it like a gate: always for a `command` profile, for a `model` profile only with `[run] model_command` (without it the action stays `kind: "agent"` with `agent.sandbox`, which a driver must not start on the host; `werk doctor` warns). It leaves the prompt file of an action a live `werk agent` runs alone, and that of an action the journal says runs unless it is no longer a regular file: then it gives the job up (`needs-human`). Reconciles with the board and PR states (a `needs-human` card moved back to `ready` is resumed like `werk resume`; a job in `needs-info`, `spec-review` or `needs-human` without a PR whose issue is closed is ended: `done` when closed as completed, otherwise `rejected`), claims ready issues up to free slots, fetches `origin/<base>` (once) before it hands out an intake or spec action, prints the ready actions. Reconciling a merged PR (one werk merged or a person did) fast-forwards the main checkout as described under `ready-to-merge`. It merges at most one PR per pass (`merge.auto`), and only one the gate passed on at the current base (see `ready-to-merge`). After that merge it rebases and gates at most one behind job, the one waiting longest, and none while another job is in `gate` after a behind return. An issue whose body says `Depends on #N` (several numbers may follow one phrase) is not claimed while any such issue is open or cannot be fetched; it stays `ready`, holds no slot, and `werk log` shows `waiting on #N`. With `limits.awaiting_review` set, no issue is claimed (fresh, restarted or back from `needs-info`) while that many jobs wait in `ready-to-merge` for a person to merge (those werk merges itself under `merge.auto` do not count; a PR merged or closed in the same pass frees its place); the issue stays `ready`, and `werk log` shows one `waiting on #12, #15: limits.awaiting_review (2) reached, PRs wait for a person`. Every action carries `return`, why the stage runs again (`gate`, `review`, `conflict`, `behind`, `carried`, `repro`, `mutation`, `answer`, `round`, `rebased`) or `null` (`review`: reviewers asked for changes, or for their `should` findings to be fixed); a driver that continues an earlier agent adds a sentence naming it to the brief, so the agent re-reads its prompt file. |
+| `werk sandbox build [<name>]` | Builds werk's base image (`werk-base`) and then the image of each `[sandboxes.<name>]` (or only `<name>`) with Apple `container`, passing the host's UID and GID; stops the BuildKit VM afterwards, also when a build failed. Build output goes to stderr as it comes. Exit 1 when `container` is missing, a Containerfile is missing or a build fails (nothing after the failing build runs); 2 for no `[sandboxes]`, an unknown name, or when run as root (uid or gid 0). See [Sandboxes](#sandboxes). |
+| `werk run [--only <issue>] [--once]` | Runs the driver loop without an agent session (see Drivers); `model` profiles, builds included, need `[run] model_command`; a sandboxed profile (`command`, or `model` with `model_command`) runs in its container; a model agent that stalls or loops is stopped and its job goes to `needs-human`; on SIGINT or SIGTERM the containers it used are removed before it exits. Prints one line per job it touched, followed by its open findings. |
+| `werk agent <issue> [--reviewer <name>]` | Runs the one sandboxed agent action of the job (the stage's, or `--reviewer`'s) the way `werk run` does, with the same code, then journals `started` and reports it itself (`werk report` semantics): `build` and `review` in the job container, `intake` and `spec` in a one-shot container; a `model` profile needs `[run] model_command`; a stall or loop stop (`run.stall_minutes`, `run.loop_repeats`) moves the job to `needs-human` before the container is removed; a rejected result is rerun once and a second rejection is left for a person (an advisory reviewer is reported `--failed`). `werk next` hands it out as an `exec` action; run it from there, not with `werk started` or `werk report`. Prints what `werk report` prints for that report (`issue`, `stage`, `waiting_for`, `counted`), or `{ issue, stage }` when the job moved on (stopped, dropped, resumed by someone else; it checks this again, under the job's lock, right before it starts or reruns the agent and after waiting for another process's container start, and starts nothing then, with no refusal); progress goes to stderr. Exit 0: reported (also a review that waits for others, a counted one, an advisory reviewer reported failed), stopped, or the job moved on; 1: a sandbox refusal (`sandbox <name>: <reason>`, nothing journaled as `started`), a step failed (GitHub, git, the prompt append) or the agent's prompt was swapped for a link; 2: a usage error (no job, not in `intake`, `spec`, `build` or `review`, `--reviewer` missing, unknown or outside review, a check reviewer, a profile without `sandbox`, a model profile without `model_command`; a usage error leaves the prompt file alone), a result rejected twice and left for a person, a valid result whose report was refused (another reviewer's file is invalid), or the action is already run by another live `werk agent`, or another `werk agent` is claiming it at the same moment (nothing started). SIGINT or SIGTERM kills the agent, reports nothing and exits 130 or 143. |
+| `werk started <issue> [--reviewer <name>] [--session <handle>]` | The driver says it started an agent action; journals it, and `werk next` leaves that agent's prompt file alone until it is reported. |
+| `werk logs [-f\|--follow] <issue> [--stage <key>]` | Prints the readable live log `werk run` or `werk agent` wrote for a model agent. `<key>` is `intake`, `spec`, `build` or `review.<reviewer>`; without `--stage`, the stage and reviewer of the issue's latest `started` entry. Exit 2 when no agent has run, the key is not valid, or there is no log and the action is not running. With `-f` it keeps printing new lines until the action is no longer running (SIGINT ends it with 0). No `--json`. |
+| `werk report <issue> [--reviewer <name> [--failed]] [--session <handle>] [--tokens <n>]` | Validates the stage's result file and transitions; an invalid result exits 2 and changes nothing, and so does a `done` build back from a conflict or a behind return while the branch does not contain `origin/<base>` and werk's own `git rebase origin/<base>` of it conflicts or fails (werk fetches the base first and rebases cleanly when it can, then accepts the report; otherwise the message tells the builder to rebase). In `review`, `--reviewer <name>` also exits 2 when that reviewer's own result file is missing (other reviewers' missing files are waited for). `--reviewer <name> --failed` records that an advisory reviewer could not deliver a result this round (crash, no result file, a second invalid one): the round no longer waits for it, nothing is posted for it; it exits 2 for a blocking reviewer, a reviewer not in the round, or outside `review`. A `session` in the result file (a command's handle for `resume`) is stored like `--session`, which wins. A `--reviewer` report whose result the closing round already used (another reviewer's report closed the round first) exits 0 with `counted: true` and journals the run; nothing else changes. If the action's prompt file is not a regular file (the agent replaced it), `werk report` exits 1 without reading the result: it journals `abandoned` and the job stays in its stage, for `werk next` to move to `needs-human`; this does not apply to `--failed`, check reviewers or a report for the whole review round. A review report (any `--reviewer`, the whole round, or a check's) also gives up every other agent reviewer whose prompt file is not a regular file: `abandoned` journaled, its result not read, and the round waits for it; then `werk next` moves the job to `needs-human`. Journals the run's token usage (see Token usage). |
+| `werk gate <issue>` | First rebases the branch onto `origin/<base>` when it does not contain it (when the rebase conflicts it is aborted and the check runs on the branch as built), then runs the check in the job's worktree (for a sandboxed job: in the job container, started first if need be) and transitions. When the check passed and `verify.repro` applies (see Verify), it then runs the reproduction check; with `--json`, `pass` is false and `repro` holds the reason when that failed, and the job is already back in `build`. When the check and the reproduction check passed and `verify.mutation` applies, it then runs mutation testing; with `--json`, `pass` is false and `mutation` holds a one-line string when mutants survived (the job is back in `build`) or the run failed (the job is in `needs-human`). |
+| `werk check <issue> --reviewer <name>` | Runs a check reviewer's command in the job's worktree (for a sandboxed job: in the job container, without host tools or credentials; timeout, journaled with its time, log in `.werk/state/<issue>/check.<name>.log`) and reports its review: exit 0 approves, anything else is a `changes` review whose finding is the command's trimmed output. Exit 0 when the check passed, 1 when it failed, 2 for a usage error (not in review, not a check reviewer, not in this round). `werk next` hands it out as an `exec` action, so it works the same under `/werk` and `werk run`. |
+| `werk status [--all] [--since <duration\|time>]` | Jobs in progress (`--all`: finished ones too; `--since`: only jobs with a journal entry at or after that time, a duration like `1h`, a date like `2026-12-12`, a date-time like `2026-12-12T21:04` or `2026-12-12 21:04:05`, or one with `Z` or an offset like `2026-12-12T09:30:00Z`; without an offset it is local time): stage, since when (`since`), counters (the text row of a done job leaves them out; they stay in `--json`), worktree, PR, and what each waits for, as text (`waiting_for`; a held job names the jobs it waits for and the overlapping files) and as one of `agent`, `gate`, `checks`, `person`, `slot` (`waiting_on`), and the `should` findings of approving blocking reviewers (`findings`; one a later build addressed, as the gate judges it, is dropped), followed by the blocking reviewers' findings outside the diff, marked `outside_diff: true` (a reviewer's next round replaces them; a build does not drop them). When `limits.awaiting_review` is reached, the text output ends with `claiming paused: 2 PRs wait for a person (#12, #15), limits.awaiting_review = 2` (`--json` stays an array of jobs). |
+| `werk resume <issue> [--answer <text>]` | Takes a job out of `needs-human`, counters reset. `--answer` (only for a job that left `build`) is the person's answer to the question the builder stopped with: the build prompt carries the question, the answer and the feedback the builder was working from (findings, gate log, conflict or behind return), and `werk run` continues the builder's session with it. A result file the agent wrote while the job waited is kept, so the next `werk next` hands the action out with it present and the driver reports it instead of rerunning the agent; older result files are removed. |
+| `werk drop <issue> [--dry-run]` | Removes the job's sandbox container, volume and env files (when a profile has a sandbox; `--dry-run` lists `remove container werk-<repo>-<n>`), then the worktree and state; leaves the issue, PR and branch alone. |
+| `werk log [<issue>] [--since <duration\|time>] [--stats]` | The journal, oldest first: claims, issues held back by a dependency or by `limits.awaiting_review`, and jobs held back by overlapping files (`waiting`), transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, reproduction checks (`repro`), mutation runs (`mutation`), CI checks seen while waiting to merge, every review finding (`finding`: sent to the builder, or left on the PR), refusals to run git (`git-config`), and agents werk stopped for stalling or looping (`stopped`). `--stats`: time per stage, builds, gate runs, review rounds and tokens per job, tokens per stage and per model, review findings per reviewer and severity (addressed, not addressed, unknown, outside diff), merged jobs by review rounds and by gate runs with how many needed a later fix (`fixed later`: a `Revert` commit on `origin/<default>` names the job's PR as `#<pr>`, or an issue or PR created after the merge, other than the job's own PR, says `Fixes #N` or `Follow-up to #N` for the job's issue or PR; `--json` lists each with why under `outcomes.fixed`), merges per day. `--since` takes a duration (`90s`, `20m`, `1h`), a date (`2026-12-12`, local midnight), a date-time with `T` or a space as printed here (`2026-12-12T21:04`, `2026-12-12 22:15:13`), or one with `Z` or an offset (`2026-12-12T09:30:00Z`); without an offset it is local time. `werk status --since` takes the same forms. |
+| `werk dashboard [<dir>...]` | Live in the terminal: in a terminal 40 rows or taller, tiles on top (jobs in progress, merged today, lead time, tokens today, gate pass rate, each in big digits with its change and history); jobs (row colour says who acts next: an agent, werk or a person; a row lights up when its job moves), the board's stages, the last day's moves (two hours a bar), running agents with their model, run time against the stage's usual time and last tool call, and the journal. Enter or a click shows a job's detail with its spec rendered, `o` opens its PR, `l` its gate log, `/` filters jobs and log, `s` shows stats (time per stage, activity, merges), `f` finished jobs, `?` the keys; the wheel scrolls. With folders (`werk dashboard ~/projects/*`), a tab for each that has `.werk/config.toml`, switched with `[` `]` or `1`–`9`. Read-only. |
+| `werk factory [<dir>...] [--print [--width <cols>]]` | The pipeline drawn from the config: board → intake → spec (→ spec review) → build → gate → a box per reviewer with its routing (an advisory reviewer's box says `advisory`) → merge, with one side lane for jobs waiting on you (needs-info: answer the question; needs-human: fix, then `werk resume`), each agent box showing its profile and model or command, in one colour per profile. On top, live: jobs in their stage's box, running agents with time (a builder with a bar against its stage's usual time), this round's reviewers lit, the gate's last runs, a status line and the latest journal lines. A job that changes stage travels along the connectors, and boxes with an agent at work pulse. A click on a box shows its setup and record (profile, usual time, tokens a run, who is in it); a click on a job shows its detail, where `t` traces its way through the pipeline with the time it spent in each box. From 40 rows, the dashboard's tiles sit on top. `--print` writes it once as plain text. With folders, like the dashboard, a tab for each that has `.werk/config.toml` (with `--print`, a section each). Read-only. |
+
+All take `--json` and `-C <dir>`. werk finds the project from `-C <dir>` or the working directory: the nearest folder upwards with `.werk/config.toml`, and from inside a job's worktree (a linked git worktree), the main checkout. The journal is `.werk/state/journal.jsonl`, one JSON object per line, only ever appended. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
+
+### Watching it work
+
+`werk dashboard` and `werk factory` show a run while `/werk` or `werk run` works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with a command-profile reviewer, during a run: one builder waits on a person, two reviewers run, a PR waits for its checks. `werk factory --print --width 100` gives the same as text:
+
+```text
+╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 3 ─────────────────────────────────╮
+│                                                                                                  │
+│ ╭─ board ──────────╮   ╭─ intake ─────────╮   ╭─ spec ───────────╮                               │
+│ │ ChrisMakrutzki/… │──▶│ strong · sonnet  │──▶│ strong · sonnet  │                               │
+│ │ "Ready" → claim… │   │ #10 ◌ queued     │   │ #11 ◌ queued     │                               │
+│ ╰──────────────────╯   ╰──────────────────╯   ╰──────────────────╯                               │
+│                                                         │                                        │
+│   ┌─────────────────────────────────────────────────────┘                                        │
+│   ▼                                                                                              │
+│ ╭─ build ──────────╮   ╭─ gate ───────────╮     ╭─ review code ────╮     ╭─ merge ──────────╮    │
+│ │ strong · sonnet  │──▶│ gate.sh          │───┬▶│ fast · haiku     │─┬──▶│ werk merges      │    │
+│ │ #13 7m ● running │   │ pass 0 fail 0    │   │ │ high risk: bala… │ │   │ once checks pass │    │
+│ ╰──────────────────╯   │ #14 ◌ queued     │   │ │ always           │ │   │ #16 1h10m        │    │
+│                        ╰──────────────────╯   │ │ #15 3m ● running │ │   ╰──────────────────╯    │
+│                                               │ ╰──────────────────╯ │     │                     │
+│                                               │ ╭─ review tests ───╮ │     ▼                     │
+│                                               └▶│ stub · stub-rev… │─┘   ╭─ done ─────╮          │
+│                                                 │ paths **/*.test… │     │ done 1     │          │
+│                                                 │ #15 2m ● running │     │ rejected 1 │          │
+│                                                 ╰──────────────────╯     ╰────────────╯          │
+│                                                                                                  │
+│ side lane, a person acts:                                                                        │
+│ ╭─ waiting on you ─────────────────────────────────────────────────────────────────────────╮     │
+│ │ a question to answer, or a fix then werk resume                                          │     │
+│ │ #17 answer, card to ready                                                                │     │
+│ │ #18 werk resume 18 · gate failed 3 times                                                 │     │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────╯     │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+ ■ strong sonnet   ■ fast haiku   ■ balanced sonnet   ■ stub stub-review.sh
+ builders [1/3]  reviewers [2]  gate [0]  waiting on checks [1]
+╭─ log ────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 11:10:00  #20  ready → rejected [claim]                                                          │
+│ 11:48:00  #13  started build: profile strong, model sonnet, session block:abc                    │
+│ 11:57:00  #15  started review (code): profile fast, model haiku                                  │
+│ 11:58:00  #15  started review (tests): profile stub, command stub-review.sh                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+A check reviewer's box shows its command in werk's own colour (cyan) instead of a profile's; it adds nothing to the legend. In the terminal each profile has its colour, on its boxes, legend and log lines, and the reviewers of the current round are drawn bold. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard.
+
+## Config
+
+`.werk/config.toml` is committed; `.werk/config.local.toml` (gitignored) overrides any key for one person, typically the agent profiles. The full reference with every key and its default, commented, is [`skills/werk-setup/config.example.toml`](../skills/werk-setup/config.example.toml).
+
+### Status mapping
+
+werk keeps its own statuses and maps each to an option of the board's single-select status field under `[source.status]`:
+
+| werk status | Set when |
+|---|---|
+| `ready` | read: a person moved the card here; werk claims it once every `Depends on #N` issue is closed and fewer than `limits.awaiting_review` PRs wait for a person |
+| `in_progress` | a job is working (intake to review) |
+| `needs_info` | intake asked a question; moving the card back to `ready` restarts intake |
+| `spec_review` | the spec waits for approval |
+| `approved` | read: a person approved the spec |
+| `needs_human` | a limit is spent or the builder is blocked; moving the card back to `ready` resumes the job |
+| `ready_to_merge` | the PR is ready for review |
+| `done` | the PR was merged |
+| `rejected` | intake rejected the issue |
+
+`ready` and `approved` are read as input, so each needs its own option; the others may share one. Only someone with write access to the board can move a card to `ready`: that is the pipeline's trust boundary.
+
+### Review: should findings
+
+`[review] should` chooses what happens to the `should` findings of approving blocking reviewers (see Reviewer lanes): `"comment"` (default) posts them on the PR only; `"fix"` sends the job back to `build` once to fix them before it can reach `ready-to-merge`; `"file"` opens one follow-up issue per finding on the board. Any other value, or an unknown key under `[review]`, is a config error (`werk doctor`'s `config` check fails on it).
+
+`"file"` needs `source.backlog` on a `github-project` source: the name of the status-field option that filed issues get, e.g. `backlog = "Backlog"`. It must differ from the `ready` and `approved` options, or werk would claim its own follow-ups or treat them as approved specs; the `config` check fails otherwise. With `"file"`, `werk doctor` also checks that the option exists: `backlog maps to "<name>", which is not an option of "<field>" (options: …)`. A `fixture` source needs no `backlog`; its follow-ups are `issues/<n>.json` files with `status: null` and `backlog: true`.
+
+### Agent profiles
+
+Stages and reviewers name a profile; a profile says how to run an agent. Which agent and model a project uses lives only in its config. A profile has exactly one of:
+
+- `model`: the driver starts one of its own subagents with this model. The value is passed untouched: it means whatever the driver's harness makes of it.
+- `command`: the driver runs this command line in the worktree (the main checkout for stages without one) and waits for it to exit. Placeholders: `{prompt_file}`, `{result_file}`, `{worktree}`, `{job_dir}` (the folder holding the prompt and result files), `{usage_file}` (where the command may leave its token usage). Once a job has a worktree, its prompt and result files live inside it, in `.werk-job/` (kept out of git through the repo's `info/exclude`), so an agent working there needs no access outside it. An optional `resume` line with `{session}` continues an earlier run.
+
+A command hands its session back as `"session": "<handle>"` in its result file (any stage, any driver); `werk report` stores it as it does `--session`, so the next run of that stage or reviewer gets the `resume` line, with `{session}` filled in. `--session`, when given, wins over the file. The prompt's result schema does not mention `session`: it is for the command, usually a wrapper that merges it into the result after the model exits. With Claude Code, `claude -p --output-format json` prints a JSON object with `session_id` (and the usage werk reads from `{usage_file}`). Commands run through a shell, so a wrapper is a chain of commands:
+
+```toml
+[agents.claude-cli]
+command = '''claude -p --output-format json --permission-mode bypassPermissions < {prompt_file} > {usage_file}; jq --arg s "$(jq -r .session_id {usage_file})" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+resume = '''claude -p --resume {session} --output-format json --permission-mode bypassPermissions < {prompt_file} > {usage_file}; jq --arg s "$(jq -r .session_id {usage_file})" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+```
+
+`bypassPermissions` lets the agent run shell commands such as the check; see the note under [`[run]`](#run-model-profiles-under-werk-run) (sandbox or CI only).
+
+The Codex counterpart (untested here): `codex exec --json` prints JSON lines, the first a `thread.started` event with `thread_id`, and `codex exec resume <id>` continues it. Keep the events in a file of your own and merge the id the same way:
+
+```toml
+[agents.codex]
+command = '''codex exec --json --cd {worktree} - < {prompt_file} > {job_dir}/codex.jsonl; jq --arg s "$(jq -r "select(.type==\"thread.started\") | .thread_id" {job_dir}/codex.jsonl | head -n1)" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+resume = '''codex exec resume {session} --json - < {prompt_file} > {job_dir}/codex.jsonl; jq --arg s "{session}" ". + {session: $s}" {result_file} > {result_file}.tmp && mv {result_file}.tmp {result_file}'''
+```
+
+The driver's own subagents, here with Claude Code model aliases:
+
+```toml
+[agents.fast]
+model = "haiku"
+[agents.balanced]
+model = "sonnet"
+[agents.strong]
+model = "opus"
+```
+
+Other harnesses as commands. The Claude Code line is tested; check the others against your CLI version's `--help` before relying on them:
+
+```toml
+[agents.claude-cli]                  # Claude Code, headless
+command = "claude -p --model sonnet --permission-mode bypassPermissions < {prompt_file}"
+
+[agents.codex]                       # OpenAI Codex CLI (untested here)
+command = "codex exec --model gpt-5-codex --cd {worktree} - < {prompt_file}"
+
+[agents.gemini]                      # Gemini CLI (untested here)
+command = "gemini --model gemini-2.5-pro --yolo < {prompt_file}"
+```
+
+Any script that reads the prompt and writes a valid result file is a profile too; that is also how to plug in a harness not listed here.
+
+#### `[run]`: model profiles under `werk run`
+
+`werk run` has no subagents, so it cannot start a `model` profile by itself. An optional `[run]` table gives it a command line for them, so one config serves both a Claude driver and `werk run`:
+
+- `model_command`: run for every `model` profile. Placeholders are those of a `command` profile plus `{model}`, the profile's `model` value, `{session}`, the session id werk generated for this run, and `{brief}`, the prompt sent as the agent's first message (`Read <prompt_file> and follow it. Work in <cwd>.`); all are shell-quoted. Without it, `werk run` stops at a model profile with a usage error.
+- `model_resume`: used instead when a session is recorded for the stage (or werk run's own rerun of a rejected result); the same placeholders, `{session}` being the session to continue and `{brief}` saying why the prompt file changed (and, after `werk resume --answer`, the answer). It needs `model_command`.
+- `stall_minutes` (default 15, a positive number, fractions allowed): minutes without a stream event from a model agent before `werk run` stops it and moves the job to `needs-human`.
+- `loop_repeats` (default 5, an integer of at least 2): identical tool calls in a row before `werk run` stops the agent the same way.
+
+Both can be overridden in `config.local.toml`. The key changes nothing for a Claude driver or for `werk next`. `werk run` records the session of each run (the `{session}` it passed, or the stream's `session_id`), so a build that returns continues it; a driver may also record one (`werk report --session`). A session recorded by a Claude driver's subagent is not a `claude -p` session, so use `model_resume` only where the recorded session is one the command can resume. `werk doctor` checks that the first word of each is on `PATH`.
+
+Claude Code:
+
+```toml
+[run]
+model_command = "claude -p --model {model} --session-id {session} --permission-mode bypassPermissions --output-format stream-json --verbose {brief}"
+model_resume  = "claude -p --resume {session} --model {model} --permission-mode bypassPermissions --output-format stream-json --verbose {brief}"
+```
+
+`bypassPermissions` is what lets a builder run shell commands such as the check unattended; `acceptEdits` only allows file edits. Run it only where that is acceptable, e.g. a sandbox or CI. `stream-json --verbose` gives werk the live log, the session id, the run's token usage and the stall and loop checks.
+
+Codex (untested here):
+
+```toml
+[run]
+model_command = "codex exec --model {model} --full-auto --cd {worktree} - < {prompt_file}"
+```
+
+### Sandboxes
+
+`[sandboxes.<name>]` tables configure container sandboxes (Apple `container`); a profile names one with `sandbox = "<name>"`. Under `werk run` such a profile runs inside a container (see Running in the container), and `/werk` runs it through `werk agent`, which does the same for one action; `werk sandbox build` builds the images (see Building the image). The one case neither driver runs is a sandboxed `model` profile without `[run] model_command`: `next` returns it as an `agent` action with `agent.sandbox`, and the `/werk` skill leaves it alone and tells you to set `[run] model_command`.
+
+```toml
+[sandboxes.agent]
+cpus = 4
+memory = "4G"
+env = ["NPM_TOKEN"]
+mounts = [{ path = "/opt/cache", readonly = true }]
+allow = ["registry.yarnpkg.com"]
+
+[agents.builder]
+command = "claude -p ..."
+sandbox = "agent"
+```
+
+A sandbox table is strict (an unknown key is a config error); its name is lowercase letters, digits and dashes. Keys:
+
+| key | default | rule |
+|---|---|---|
+| `runtime` | `"apple"` | only `"apple"` |
+| `image` | `werk-<repo>` | non-empty, must not start with `-`; `<repo>` is the basename of the project root (the main checkout), lowercased, each run of characters outside `a-z0-9._-` replaced by `-` |
+| `containerfile` | `".werk/Containerfile"` | a path inside the repo, relative to its root, as for `conventions`; `werk sandbox build` builds `image` from it, and doctor fails a used sandbox whose file is missing |
+| `setup` | unset | non-empty; a command to run once per job container with `sh -c`, in the worktree, e.g. `npm ci`; its output goes to the action's `.run.log`, and a non-zero exit refuses the action |
+| `cpus` | unset (runtime default) | positive integer |
+| `memory` | unset (runtime default) | like `"4G"` or `"2048M"` |
+| `env` | `[]` | variable names, no duplicates. Names only: values never go in config; each name set on the host is written to the container's env file (never `-e`, which puts secrets on argv or passes an empty value) |
+| `mounts` | `[]` | tables `{ path, readonly }`: `path` absolute, no two the same; `readonly` defaults to `true` |
+| `allow` | `[]` | host names the container may reach over HTTPS, on top of `DEFAULT_ALLOW` (`api.anthropic.com`, `statsig.anthropic.com`, `sentry.io`, `registry.npmjs.org`; `allow` only adds, the defaults stay). Each entry is a lowercase DNS name (`registry.yarnpkg.com`) or `*.` plus one (`*.githubusercontent.com`: subdomains only, not the bare name). An IP literal, a port, a scheme or path, uppercase, a bare `*`, a wildcard over one label (`*.com`) and a duplicate are config errors. See [Network](#network) |
+
+Any profile takes `sandbox`, `command` or `model`. A `model` profile runs sandboxed only with `[run] model_command`, under `werk run` or `werk agent`; without it nothing runs it (never on the host): `werk run` and `werk agent` give a usage error (exit 2), and `/werk` leaves its action alone. A name with no `[sandboxes.<name>]` table is a config error. `sandbox = ""` means none, so `.werk/config.local.toml` can switch sandboxing off for one person (TOML has no null); local config can also set `sandbox` and override any sandbox key, and arrays (`env`, `mounts`, `allow`) replace.
+
+`werk doctor` checks each sandbox a profile uses (an unused table is not checked): `container` is on `PATH` and `container system status` succeeds; the image exists (`container image inspect`; if not, `werk sandbox build` is the fix); its Containerfile exists; every mount path exists; `CLAUDE_CODE_OAUTH_TOKEN` is set (its value is never printed). It warns when an `env` name is unset on the host, when `env` lists `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` or `SSH_AUTH_SOCK` (werk pushes from the host, so the agent needs none), and when the repo has more than 50,000 tracked files: a container holds a host file descriptor per file it reads until it is removed (apple/container#1097), so run few sandboxed jobs at once. It also lists the host processes listening on all interfaces, which a sandbox can reach (see Network, "Host ports"): one `host port` warning per process, naming its command, pid and ports, or one `host ports` warning when `lsof` is missing or fails.
+
+#### Running in the container
+
+`werk run` and `werk agent` run a sandboxed profile (`command`, or `model` through `model_command`) with Apple `container`. Everything is mounted at its host path, so the placeholders (`{worktree}`, `{prompt_file}`, `{result_file}`, `{job_dir}`, `{usage_file}`) are valid inside. `<repo>` is the slug `image` uses, `<n>` the issue number.
+
+- **Build and review** (an action with a worktree) run in one long-lived container per job, `werk-<repo>-<n>`, started on the job's first sandboxed launch: `container run -d ... <image> sleep infinity`, then the proxy and the start probe (see [Network](#network)), then `setup` once, then each action as `container exec --env-file <file> -w <worktree> werk-<repo>-<n> sh -c <command>`. Concurrent reviewers share one start, also across processes: a start of a job's container holds a lock (`.werk/state/<n>.start.lock`, apart from the job's own lock, so a `report` never waits for a `setup`), so `werk agent` and `werk check` processes started together make exactly one `container run -d`, the others find it running; a lock of a process that is gone is taken over. A container that already runs (also from an earlier `werk run`) is reused without `setup`, except one marked after a mount race (see Refusals), which is deleted first; one that exists but does not run is deleted and started again. Mounts: the worktree (read-write); the git common dir (read-write) with `hooks/` and `info/` read-only over it (left out when the worktree is not a git worktree); a named volume `werk-<repo>-<n>-node_modules` over `<worktree>/node_modules`, so Linux binaries never land in the host tree; the job's Claude config dir `.werk/state/<n>/claude` (own `CLAUDE_CONFIG_DIR`, so concurrent sessions never share a `.claude.json`); the job's verify dir `.werk/state/<n>/verify` (read-write, see Gate); and the sandbox's `mounts`. `cpus` and `memory` apply.
+- **Intake and spec** (no worktree) run in a short-lived container named `werk-<repo>-<n>-intake` or `-spec`: `container run -d --rm ... <image> sleep infinity` with the main checkout read-only, `.werk/state/<n>/` read-write (the live logs in `.werk/state/live/` are outside it) and `mounts`, then the proxy and probe, then the command as `container exec --env-file <file> -w <root> <name> sh -c <command>`; when the exec ends (or `werk run` is interrupted) the container is deleted with `container delete --force`. No `setup`, no volume.
+- **No symlinks.** werk never writes or reads through a symlink in `.werk/state/<n>/` or `.werk-job/`: it replaces the entry with a regular file, and a non-regular file there is an error. An agent action the journal says is running (`werk started` without a valid `report` since, or one `werk run` runs) keeps its prompt file: `werk next` does not rewrite it, unless it is no longer a regular file (then `werk next` gives the job up, also while the journal says the agent runs; an action a live `werk agent` or `werk run` runs keeps it whatever it is). An agent that swaps it for a link is given up: `werk report` refuses its result (exit 1, journals `abandoned`), and `werk next` moves the job to `needs-human` instead of replacing a non-regular prompt of an action that ran before.
+- **Environment.** The container gets exactly: `CLAUDE_CODE_OAUTH_TOKEN` from werk's environment, `GIT_AUTHOR_NAME`/`GIT_COMMITTER_NAME` and `GIT_AUTHOR_EMAIL`/`GIT_COMMITTER_EMAIL` from the host's `git config user.name`/`user.email`, `CLAUDE_CONFIG_DIR`, and each `env` name of the sandbox that is set on the host. Nothing else from the host: no `GH_TOKEN`, no ssh agent. Werk adds the proxy keys (see [Network](#network)); a sandbox `env` entry of the same name is ignored. They go in a `0600` env file in a `0700` folder of the user's cache dir, outside the main checkout that every one-shot mounts (`<cache>/werk/<repo>/<n>/container.<pid>.env` for the job container, where `<pid>` is the werk process that wrote it, and `container.<stage>.env` for a one-shot; `<cache>` is `$XDG_CACHE_HOME` when absolute, else `~/Library/Caches` on macOS, else `~/.cache`), passed with `--env-file` to every `container exec` (`setup` and the agent command included), never to `container run -d`, which only sleeps; each werk process writes its own job env file, under the start lock, once its proxy listens, and removes it when it closes that proxy, so a sibling process never swaps the proxy a process execs with; a file left by a killed process is removed by the next start. No secret is ever on an argv. Push and PR creation stay on the host.
+- **Refusals.** With no `CLAUDE_CODE_OAUTH_TOKEN`, no git `user.name` or `user.email`, a newline in a value, `container` not on `PATH`, a network that cannot be created, a proxy that cannot listen, a failing start probe (see [Network](#network)), a failing `setup` (the container, volume, network and env file are removed again), a `.werk/state/<n>/claude` or `.werk/state/<n>/verify` dir, or a git common dir `hooks/` or `info/`, that is not a real directory owned by you (a planted symlink is never followed or mounted; checked before `container run`, and again right after it: one that changed in between, with another inode or no longer a real directory, removes the container and refuses the action; when that removal fails, the refusal names it and werk writes a `container.unsafe` marker next to the env file, so the container is never reused: the next start deletes it first, or refuses with `container delete --force <name>` as the fix; the marker is only written into a real env folder owned by you, a planted symlink is not followed, and a marker that cannot be removed after the delete refuses the start naming it), or a failing `container run`, the action does not start and nothing is journaled as `started`. `werk run` prints `#<n> <stage>: sandbox <name>: <reason>`, leaves the action alone for this run and exits 1; `werk agent` prints `sandbox <name>: <reason>` and exits 1.
+- **Cleanup.** The job container is not removed when `werk run` or `werk agent` ends normally, so the next build or review round, also in a later run, reuses it. It is removed, with its volume, its network, its env files (and the env folder once empty) and its proxy, when the job ends (merged by a person or by `merge.auto`, rejected at intake, or ended by a closed issue), by `werk drop`, and when `werk run` gets SIGINT or SIGTERM (together with the one-shots it started; `werk run` waits a few seconds for this). `werk agent` on SIGINT or SIGTERM removes the one-shot it started, and the job container only when no other live `werk agent` of the job runs (each leaves a pid marker in `.werk/state/live/<n>/`, a host-only folder; a marker is removed only by the process it names); otherwise it leaves the container to them. A stall or loop stop removes the job container after the job is in `needs-human`, so a sibling `werk agent` whose agent dies with it finds the job moved on and neither reruns nor reports (a `werk agent` that waited on the start lock, or is about to rerun, checks the job again and starts nothing). A failing removal only warns. A job in `needs-human`, `needs-info` or waiting to merge keeps its container. A job container left running after `werk run` ends has no proxy until the next run, so it has no network, which is the safe default. Each container holds host file descriptors until removed (apple/container#1097), so run few sandboxed jobs at once.
+- **Token usage.** For a sandboxed profile under werk's own container the transcript fallback reads the job's own `.werk/state/<n>/claude`, not `~/.claude`.
+- **Gate.** A job is sandboxed when the profile of `[stages.build] agent` has `sandbox`; its table is the one used (a sandbox only a reviewer profile names does not count). For such a job every repo command werk runs itself, the gate command, the reproduction check, the mutation run and check reviewers, runs in the job container, never on the host and never with werk's environment: `container exec --env-file <file> -e CLAUDE_CODE_OAUTH_TOKEN= -e WERK_ISSUE=<n> [-e WERK_VERIFY=...] [-e WERK_REVIEWER=...] -w <cwd> werk-<repo>-<n> timeout -k 10 <secs> sh -c <command>`. The job's env file gives it the proxy, the git identity and the sandbox's `env` names, the token is blanked for the command, and only the `WERK_*` variables are added. `timeout` (in `werk-base`) stops the command's whole process group inside the container, which killing the `container exec` client alone does not. Exit codes, logs, journal entries and timeouts look the same as on the host (the host timer decides `timedOut`). `werk gate` and `werk check` first make sure the job container runs (a running one is reused without `setup`, else it is started like above; either way they start a proxy of their own that lives as long as the command, with the start probe and their own env file, setup output in `.werk/state/<n>/container-setup.log`); when that is refused they exit non-zero with `sandbox <name>: <reason>`, journal nothing, count no attempt and leave the job in its stage. Each standalone process starts its own proxy and closes it when it ends, so a start by several processes is safe (container starts of one job take turns, see Build and review: exactly one `container run -d`, and no process removes a container another just started), and a process that ends never takes the network of another. `werk run` holds one proxy for its own agents and commands; the `werk gate` process it starts for a gate has a proxy of its own (and so one more probe). Under `werk run` the gate and check actions ensure the container before they start (the `werk gate` process itself runs on the host); a refusal is printed as above. Check reviewers lose the host's tools and credentials (no `gh` auth). The reproduction and mutation runs need paths the container sees: base checkouts are made in the job's verify dir `.werk/state/<n>/verify/` (mounted read-write), and `mutation-ranges.txt` and `mutation.json` live there too, so `{ranges}` and `{out}` point into it. Anything planted there is not followed: werk replaces the ranges file and reads the result only when it is a regular file. Before such a command werk checks the checkout is visible in the container; a container started before the verify mount existed is not, and the gate stops with an error naming the container and the fix (`container delete --force <name>`, then run the gate again). The container sees `node_modules` as the volume, so a check like `[ -d node_modules ] || npm ci` works as in the build. When only a reviewer profile is sandboxed, the gate stays on the host, which does not see the container's `node_modules` (it is a volume): `container` leaves an empty `<worktree>/node_modules` mount point on the host (the real `node_modules` is the volume), so `[ -d node_modules ]` is always true there and a check like `[ -d node_modules ] || npm ci` skips the install; test a file npm writes instead, `[ -f node_modules/.package-lock.json ]`, as werk's own gate does.
+
+#### Network
+
+A sandboxed container reaches the network only through an allowlisting HTTP(S) proxy that runs on the host inside the werk process that uses the container: `werk run` or `werk agent` for an agent, and also `werk gate` or `werk check` for a job container.
+
+- **Network.** Each job has its own `container network create --internal werk-<repo>-<n>` (the same name as its container), created when the job's first container starts and shared by its intake, spec, build and review containers. Every container is started with `--network werk-<repo>-<n> --no-dns`: nothing in the container resolves a name, so the proxy, on the host, does. If the network cannot be created, or `container network inspect` shows no `ipv4Gateway` or `ipv4Subnet`, the action is refused (`could not create network <name>: <reason>`).
+- **Proxy.** After a container is up, the werk process that uses it (`werk run`, `werk agent`, `werk gate` or `werk check`) listens on the network's gateway IP (an ephemeral port; the gateway exists on the host only while a container is attached, so a busy start retries for up to 5 s). It serves only peers inside the network's subnet. It allows `CONNECT <host>:443` when the host (lowercased, trailing dot dropped) is a `DEFAULT_ALLOW` or `allow` entry, exactly or as a `*.` wildcard (which matches subdomains, not the bare name), and answers `403` to anything else: other ports, IP literals, plain `http://` requests. An allowed request is tunnelled to the host's own DNS answer (`502` when the upstream connection fails). Every decision is appended to `.werk/state/<n>/proxy.log` as `<ISO time> allow|deny <host>:<port>`, so the denied lines show what to add to `allow`. A job container gets a proxy in each `werk run`, `werk agent`, `werk gate` or `werk check` process that uses it, and a one-shot its own; they are closed when the container is removed and when that process returns.
+- **Environment.** Werk sets `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy` and `https_proxy` to `http://<gateway>:<port>` and `NO_PROXY`/`no_proxy` to `localhost,127.0.0.1,::1`, in the env file of every `exec`. A sandbox `env` entry of those names is ignored. Claude Code has no SOCKS support, hence an HTTP proxy.
+- **Start probe (fails closed).** Before `setup` and before any agent runs in a container, once per container per werk process that uses it, werk runs `node -e <script>` in it without the proxy variables. The script makes raw TCP connects, 3 s timeout each, to `1.1.1.1:443` and `[2606:4700:4700::1111]:443` (an IP, because a hostname would fail on DNS and pass falsely). If either connects, the action is refused with `network probe connected to 1.1.1.1:443 directly; the network is not isolated (apple/container#2062)` (that issue: TCP leaking out of an `--internal` network under a host NAT rule). The container, volume, network and env file are removed, as for a failing `setup`. A probe that exits non-zero, takes over 10 s or prints something unparsable also refuses it (`network probe failed: <reason>`), for example an image without `node`. Nothing is journaled as `started`.
+- **Host ports.** `--internal` still lets a container reach the host's gateway (apple/container#1320). In a test with `container` 1.7.1 on macOS 27.2, a host service listening on `0.0.0.0` was reachable from the container, both through the gateway IP and through the host's LAN IP, and werk cannot close that without root. The probe therefore also connects to a throwaway listener werk opens on `0.0.0.0`. If that connects, `werk run` and `werk agent` print a warning on stderr, once per job per process, and append it to the action's `.run.log`, then carry on (`werk gate` and `werk check` run the probe but print no warning). It names the processes listening on all interfaces, found with `lsof`: `werk: warning: #<n>: host ports are reachable from the sandbox; listening on all interfaces: node:5173, postgres:5432; bind them to 127.0.0.1, see docs/reference.md "Network"`. When none is found or `lsof` fails, it is `werk: warning: #<n>: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"`. `werk doctor` lists the same processes with their pids. `lsof` without `sudo` sees only your own processes, so another user's service can be reachable but unlisted. Bind host services to `127.0.0.1` to keep them out of reach. Werk never changes pf or runs anything with `sudo`; whether pf filters vmnet traffic at all is untested.
+
+#### Building the image
+
+`werk sandbox build [<name>]` builds the images with Apple `container` 1.7.1 or newer: first werk's base image from the `sandbox/` folder shipped with werk (`werk-base`: `node:22`, git, ripgrep, Claude Code, and the non-root user `agent`), then each sandbox's `image` (every sandbox, in config order, or just `<name>`) from its `containerfile`. The base is built once per invocation, and each project build's `FROM werk-base` resolves to that local image, never a registry. Root (uid or gid 0) is refused: the image's `agent` must not be root.
+
+A project's Containerfile starts with `FROM werk-base` and adds its toolchain; to install packages it switches to `USER root` and back to `USER agent` at the end. `/werk-setup` writes a starter (`skills/werk-setup/Containerfile.example`). The build context is the Containerfile's own folder (`.werk/` by default), not the repo root, so a large repo is not sent to the builder and the Containerfile cannot `COPY` repo files.
+
+`agent` gets the host's UID and GID (build args), so files it writes into a mount belong to the host user. A host GID that already exists in the image (macOS's 20 is `dialout` in Debian) is reused, not recreated. The image has no `gh`, no ssh and no credentials, and nothing is read from the host's `~/.claude`: the Claude Code settings it needs (`bypassPermissions`, because the container is the sandbox, and no auto-updater, because the image is rebuilt to update) are baked in as `/etc/claude-code/managed-settings.json`. Git identity is not set.
+
+Build output is passed through to the terminal. `container build` leaves its BuildKit VM running (about 2.2 GB), which jobs do not need, so `werk sandbox build` runs `container builder stop` at the end, also when a build failed; a failing stop only warns. With `--json` it prints `{ "base": "werk-base", "built": [{ "sandbox", "image" }] }`.
+
+### Verify
+
+A green gate runs the tests the builder may have written itself, so for `fix` and `feature` jobs werk also checks that the branch's tests fail without the change, and shows reviewers the existing tests the branch edited.
+
+```toml
+[verify]
+tests = ["test/**"]          # globs for test files; default: **/*.test.*, **/*.spec.*, **/*_test.*, **/test_*.*, **/__tests__/**, test/**, tests/**
+repro = "[ -f node_modules/.package-lock.json ] || npm ci --silent; npm test"   # unset: no reproduction check
+mutation = 'npx stryker run --mutate "$(echo {files} | tr " " ",")" && node scripts/stryker-to-werk.mjs {ranges} {out}'   # unset: no mutation testing
+timeout = "10m"              # default: gate.timeout
+```
+
+- **Reproduction check.** After a passing gate (no carried branches, and not werk's own rebase with an unchanged patch), with `repro` set and an intake type of `fix` or `feature`, werk lists the files the branch changed against its base commit (`git diff --name-status --no-renames <base>...HEAD`) and keeps those matching `tests`. With no added or modified test file, the check fails. Otherwise werk makes a detached checkout of the base commit in a temp directory, writes the branch's added and modified test files over it, deletes the deleted ones, and runs `repro` there under `timeout` with `WERK_ISSUE` and `WERK_VERIFY=repro` set; the output goes to `.werk/state/<issue>/repro.log`, and the checkout is always removed. A non-zero exit or a timeout means the tests fail without the change, and the job goes on to push and review. Exit 0 fails the check. `repro` may use `{files}`: the added and modified test files, each shell-quoted, joined with spaces; running the whole suite is fine. A failed check is handled like a carried-commits return: no push, `job.gated` cleared, a gate attempt counted, and the job goes back to `build` (`return: repro`) with the reason and the end of the log, or to `needs-human` at `limits.gate_attempts`. A git error throws and leaves the job in `gate`. Each run is journaled as a `repro` entry.
+- **Mutation testing.** After a passing gate and a passing reproduction check (when `repro` is set), with `mutation` set, an intake type of `fix` or `feature`, no carried branches and not werk's own rebase with an unchanged patch, werk computes the lines the branch added (the new-side ranges of `git diff -U0 --no-renames <base> HEAD`) and drops those in files matching `tests`. With none left, no run happens: a `mutation` entry says so and the gate goes on. Otherwise werk writes the ranges, deletes any old result, makes a detached checkout of the gated head (so a tool that mutates files in place never touches the builder's worktree), and runs `mutation` there under `timeout` with `WERK_ISSUE` and `WERK_VERIFY=mutation` set; the output goes to `.werk/state/<issue>/mutation.log`, and the checkout is always removed. The checkout has no `node_modules` or build output: the command installs what it needs. The exit code is only journaled; werk reads the result file. `mutation` may use three placeholders, each replaced by a shell-quoted value:
+  - `{files}`: the files the branch added or modified that do not match `tests` and have an added line, joined with spaces. Non-code files such as `README.md` are included; the command filters if its tool needs that.
+  - `{ranges}`: the path of a file werk writes, `.werk/state/<issue>/mutation-ranges.txt`, with one `path:start-end` per line (1-based, inclusive, line numbers in the branch's HEAD) covering exactly those files.
+  - `{out}`: the path werk reads the result from, `.werk/state/<issue>/mutation.json`.
+
+  The command must write `{out}` as one JSON object; extra properties are allowed:
+
+  ```json
+  {
+    "mutants": 14,
+    "survived": [
+      { "file": "src/parse.ts", "line": 42, "description": "replaced `<` with `<=`" }
+    ]
+  }
+  ```
+
+  `mutants` is an integer >= 0, how many mutants the tool ran. `survived` lists the mutants the tests did not kill: `file` is a repo-relative path, `line` a 1-based line in the branch's HEAD, `description` a non-empty string saying what the mutant changed. Killed, timed-out and no-coverage mutants are the tool's business; a project that wants no-coverage mutants to count lists them in `survived`. werk keeps only survivors whose file and line fall inside the ranges it passed, so a tool that mutates whole files still only reports the changed lines.
+
+  With no survivor left, the gate goes on. Survivors are handled like a failed reproduction check: no push, `job.gated` cleared, a gate attempt counted, and the job goes back to `build` (`return: mutation`) with each mutant and its line and the end of the log, or to `needs-human` at `limits.gate_attempts`. If the run fails (timeout, no result file, not JSON, or not matching the schema), nothing the builder can fix is wrong: the job goes to `needs-human` from the gate with the problem and the log path, no attempt is counted, and `werk resume` returns it to `gate`. A git error throws and leaves the job in `gate`. Each run is journaled as a `mutation` entry.
+
+  With Stryker, `{files}` becomes `--mutate` and a short wrapper turns its JSON report (`reports/mutation/mutation.json`) into the result, keeping the survived mutants:
+
+  ```js
+  // scripts/stryker-to-werk.mjs <ranges> <out>
+  import { readFileSync, writeFileSync } from 'node:fs';
+  const report = JSON.parse(readFileSync('reports/mutation/mutation.json', 'utf8'));
+  const mutants = Object.entries(report.files).flatMap(([file, f]) => f.mutants.map((m) => ({ file, ...m })));
+  const survived = mutants.filter((m) => m.status === 'Survived' || m.status === 'NoCoverage').map((m) => ({ file: m.file, line: m.location.start.line, description: `${m.mutatorName}: ${m.replacement ?? ''}` }));
+  writeFileSync(process.argv[3], JSON.stringify({ mutants: mutants.length, survived }));
+  ```
+
+  (`--mutate` takes comma-separated globs, hence the `tr`.)
+- **Changed existing tests.** Every agent reviewer's prompt lists the files matching `tests` that existed on the base and that the branch modified or deleted (`{{test_changes}}` in `prompts/review.md`), with a diff command for each, so a weakened or removed assertion cannot hide in a large diff.
+
+`werk doctor` checks that the first word of `repro` is on `PATH` and that it uses no placeholder besides `{files}`. For `mutation` it checks the first word the same way, that the placeholders are among `{files}`, `{ranges}` and `{out}`, and that the command uses `{out}`.
+
+### Token usage
+
+Each agent report carries the tokens its run used, when werk can tell, from the first of:
+
+1. `werk report --tokens <n>`, from a driver that knows them.
+2. The `result` event of a model agent's stream under `werk run` (`source` `stream`).
+3. The usage file a command profile wrote to `{usage_file}`: either `{"tokens": 1234, "output": 56, "cost_usd": 0.12}`, or what `claude -p --output-format json` prints, so `claude -p ... --output-format json > {usage_file}` is enough.
+4. Claude Code's session transcripts since the run started: a driver's subagent by its session handle, wherever the driver session started (any project folder under the Claude config dir), and a build's sessions in its worktree (which covers `claude -p` builds). `CLAUDE_CONFIG_DIR` moves them, as it does for Claude Code.
+
+A review round reported without `--reviewer` carries none. `werk log` shows it on the report line, `werk log --stats` sums it per job, stage and model, and the dashboard's stats view (`s`) and job detail show it. Cost only appears where the source reports it.
+
+### Runners
+
+`runner` is `auto` (the default) or `plain`, which mean the same: worktrees through `wt` when it is on `PATH`, else `git worktree add` next to the main checkout.
+
+### Git and the agents
+
+An agent can write the repo's shared `.git`, so werk's own git never runs what is planted there. Every `git`, `gh` and `wt` process werk starts gets command-level config through `GIT_CONFIG_COUNT`, which the git those tools run and a repo nested in the worktree honour over the repo's: `core.hooksPath=/dev/null` (no git hook runs, including the ones you installed yourself), `core.fsmonitor=false`, `diff.ignoreSubmodules=dirty` and `submodule.recurse=false` (`git status` never enters a nested repo, whose config werk does not read), and `protocol.ext.allow=never`. Before each `git` and `wt` process for a job or the main checkout (and `gh` calls about pull requests), werk reads the repo's config (`.git/config`, the worktree's `config.worktree` and the files they include; when removing a worktree, that worktree's too) and refuses when a key names a program git would run: `core.fsmonitor`, `core.sshCommand`, `core.editor`, `core.pager`, `core.askPass`, `core.gitProxy`, `core.alternateRefsCommand`, `filter.*`, `diff.external`, `diff.*.textconv`, `diff.*.command`, `merge.*.driver`, `credential.*`, `gpg.program`, `gpg.*.program`, `gpg.ssh.defaultKeyCommand`, `sequence.editor`, `pager.*`, `remote.*.uploadpack`, `remote.*.receivepack`, `trailer.*.command`, `trailer.*.cmd` and `protocol.*.allow`, in any case and whatever the value. The refusal is an error naming each key and its file; werk journals it as `git-config` on the job it was working on, and the step fails like any git error. Global and system config still apply, so keep such settings there. `werk doctor`'s `git config` check fails while one is set. werk removes a job's worktree with `wt remove --no-hooks`, so no worktrunk hook runs on cleanup: not the job's `.config/wt.toml`, not the main checkout's, and not your own. On create, werk runs `wt switch --create --yes`. `wt` then runs the hooks from the main checkout's `.config/wt.toml` and your user config, never the new worktree's, so setup such as `npm ci` still works. A `pre-start` hook there is the place to warm a job's worktree, e.g. `wt step copy-ignored --require-include` with a `.worktreeinclude` listing the dependency directory (this repo's `.config/wt.toml` is an example); use `pre-start`, because `post-start` runs in the background and races the agent. werk fast-forwards the main checkout after each merge (see `ready-to-merge`), so merged hook changes apply to the next job. Hooks still do not run there; to run a step after the checkout moved (a rebuild, installing dependencies), set `merge.after_update`.
+
+### Prompts
+
+One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list. `intake.md` also takes `{{others}}`: the other open board issues (not done or rejected) and werk's in-flight jobs with their branches and PRs, so intake can reject a duplicate; a project copy without `{{others}}` gets no list. `conventions` (top-level, paths relative to the repo root, default none) names the files that hold the project's written conventions: `build.md` takes `{{conventions}}`, which tells the builder to read and follow them, and `review.md` takes it for the `code` reviewer only, which checks the change against them and names the rule a finding breaks; other reviewers get nothing. werk lists the paths and does not read the files; a project copy without `{{conventions}}` gets no list. `intake.md` and `spec.md` take `{{base}}` (`origin/<base>`, which `werk next` fetched; the agent reads code there, since the main checkout may lag); a project copy without `{{base}}` gets no hint. `review.md` takes `{{test_changes}}`: the section on modified and deleted test files (see Verify), empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading (a project copy keeping the old layout, with the placeholder on its own line, gets one extra blank line only when there are changes); a project copy without it gets no section.
+
+### Reviewer lanes
+
+The code reviewer always runs. The other lanes ship as focus prompts; `/werk-setup` suggests the ones that fit the repo from `skills/werk-setup/reviewers.toml`, which holds each lane's suggested profile, flag, `paths` and the repo hints that call for it.
+
+| Lane | Judges | Suggested trigger |
+|---|---|---|
+| `code` | correctness and fit, tests, conventions, scope | always |
+| `ux` | flows, wording, empty, loading and error states, consistency | flag `ui` |
+| `ui-design` | layout, spacing, typography, colour, design tokens | flag `ui` |
+| `security` | untrusted input, auth, secrets, unsafe defaults | flag `security` |
+| `a11y` | semantic markup, labels, keyboard and focus, contrast, what assistive technology announces | flag `a11y` |
+| `perf` | algorithmic cost, queries, hot paths, caching, memory, bundle size | flag `perf` |
+| `api-compat` | breaking changes to public APIs, CLI, wire formats, config; versioning | flag `api`; OpenAPI, `.proto` and GraphQL files |
+| `db` | migrations, schema, indexes, backfills, queries | flag `db`; migrations, `.sql`, `schema.prisma` |
+| `docs` | README, docs and comments in step with behaviour | flag `docs`; `*.md`, `docs/**` |
+| `tests` | tests that fail without the change, edge cases, determinism | flag `tests`; test files |
+| `deps` | new or upgraded dependencies: need, maintenance, size, licence, lockfile | flag `deps`; dependency manifests |
+| `i18n` | translated strings, plurals, locale-aware formatting, RTL | flag `i18n`; `locales/`, `i18n/`, `*.po` |
+
+A shipped lane needs only its `[[reviewers]]` entry; no prompt copy in the project. To change a lane's focus, copy `prompts/review-<name>.md` to `.werk/prompts/` and edit it; the project's file replaces the shipped one.
+
+A reviewer is `mode = "blocking"` by default. When the round completes, a blocking reviewer that approves with findings (`should` only) gets one comment on the PR with them (journaled as a `pr-comment` effect), so they outlive the worktree and the auto-merge; the findings also stay on the job and show in `werk status` (its findings outside the diff show there too, marked), until a later build addresses one (as the gate judges it), which drops it. What else happens to those `should` findings is up to `review.should`: `"comment"` (default) leaves it at that; `"fix"` sends the job back to `build` once with the findings (`return: review`; the prompt says the reviewers approved and asks the builder to fix each finding, or to say in the PR body why it did not), without marking the PR ready, and counts the return as a review round, but never goes to `needs-human` for it: when the return would reach `limits.review_rounds`, when the job already made one, or when there are no findings, the round goes to `ready-to-merge` as usual, so the feature cannot loop; the gate pass judges the findings `addressed` or `not addressed` like any returned finding, and `werk log` shows them again `to: builder`. `"file"` opens one follow-up issue per finding on the board, in the `source.backlog` status, when a review round takes the job to `ready-to-merge`, with the first line of the summary (cut to 100 characters) as the title and a body of `Follow-up to #<issue> (PR #<pr>): the \`<reviewer>\` reviewer approved with this \`should\` finding, which the change went ahead without.`, the `` `<file>:<line>` `` location (left out when the finding has no file; `:<line>` left out when it has no line) and the full summary. A finding werk filed for the job (same reviewer, file, line window and first summary line) is not filed again by a later round; the unchanged-rebase path and `werk resume` file nothing. The issues are created before the merge, so `werk log --stats` does not count the job as fixed later because of them, and `werk log` prints `file-issue #<n> (<reviewer>)`. Advisory reviewers' findings and findings outside the diff stay PR comments only under every value. With `mode = "advisory"` (any lane but `code`, which stays blocking) it runs in the same round and is routed like the others, but it never decides the round: a `changes` verdict does not send the job back to build or count toward `limits.review_rounds`, and its findings never reach the builder. When the round completes, each advisory reviewer with at least one finding gets one comment on the PR (journaled as a `pr-comment` effect), before the PR is marked ready or the job returns to build; an advisory approve without findings, or a failed one, posts nothing. The round waits for an advisory reviewer's report, or for the driver (`werk run` does, after a second rejected result) to report it `--failed`. On the dashboard its agent reads `review <name> (advisory)`.
+
+Only findings on lines the branch changed can block. When a round completes, werk takes the new-side hunk ranges of `git diff -U0 --no-renames origin/<default>...HEAD` and, for each blocking reviewer, keeps the findings whose file and line lie within 3 lines of a changed range (line `0`: any change to the file; no file, as a check's: always kept). The rest are outside the diff: the reviewer's result counts as `changes` only if a kept finding is a `must`, so a review whose every `must` is outside the diff counts as an approve, and only the kept findings go to the builder. Each reviewer with outside findings gets one comment on the PR headed `outside the diff (does not block)`, after its approve comment if it has one; they are kept on the job and shown by `werk status`, marked as outside the diff, until that reviewer's next round replaces them. When the ranges cannot be computed, nothing is split.
+
+Every finding of a completed round is journaled as a `finding` entry. Findings that go only to the PR (an advisory reviewer's, a blocking approve's) are recorded `to: pr` and never judged; a blocking reviewer's findings outside the diff are recorded `to: pr` with `outside_diff: true`, and `werk log` prints them as `on the PR (outside the diff)`. Findings sent to the builder are judged when the job next passes the gate into review, after all the builds that answer the round: werk diffs the head the reviewers saw against the branch's `HEAD`, and a finding is `addressed` when a hunk touches its file within 3 lines of its line (any change to the file, for line `0`), `not addressed` otherwise, and left unjudged when it has no file (a check's), no head was kept or git failed. `werk log --stats` sums them per reviewer and severity. A finding the same reviewer already posted to the PR for the job (same file, within 3 lines, same first line of the summary) is not posted again and is journaled once, whichever comment kind posted it first; the findings that go to the builder are not deduplicated. A round that ends in `needs-human` at `limits.review_rounds` journals none.
+
+With `limits.stop_on_repeated_must = true` (default `false`), a round that asks for changes goes to `needs-human` at once, before the rounds limit is checked, when a blocking reviewer's `must` finding repeats one of the round before: that earlier finding was a `must` sent to the builder and judged `not addressed` at the gate pass (findings judged `addressed` or left unjudged never count, nor do `should` findings), the reviewer and file are the same and the file is not empty, and the lines are both `0` or below (whole-file) or both above `0` and at most 3 apart. The summary does not have to match. Only the round right before counts. The reason is `reviewer <name> repeats a must finding the build did not address: <file>:<line> <summary>`, naming the first repeat (the new finding, first line of its summary); `werk resume` returns to the same review. Such a round journals no builder findings, as with the rounds limit.
+
+With `limits.serialize_overlapping = true` (the default), jobs whose specs name the same files are built one after the other. The spec result lists the paths the build will most likely edit in `files`; werk stores them on the job (trimmed, a leading `./` removed). Two jobs overlap when their `files` share a path (exact match; a job without `files` overlaps nothing). A job entering build for the first time (after `spec`, or after the approval with `spec.approval = "human"`) while another job that has a worktree and is not `done` or `rejected` overlaps it is held: stage `build`, no worktree, no branch, no action, no `concurrency` slot. `werk status` shows `waiting_for` as `#12, #14 to merge first (overlapping files: ...)` and the journal gets a `waiting` entry; `werk agent` and `werk report` on it exit 2. Each `werk next` releases held jobs, lowest issue first, once no overlapping job is left and a slot is free: the worktree is created then, from the current base. With `false`, nothing is held and a held job is released on the next `werk next`.
+
+### Check reviewers
+
+A lane can be a deterministic command instead of an agent: axe for accessibility, Lighthouse, a bundle-size budget, a licence scan. Give it `check` instead of `agent`:
+
+```toml
+[[reviewers]]
+name = "a11y"
+check = "npx axe-ci {pr_url}"
+timeout = "5m"                       # default: gate.timeout
+flags = ["ui"]
+```
+
+A reviewer has exactly one of `agent` and `check`; `agent_high_risk` and `skills` need `agent`, `timeout` needs `check`, and the `code` reviewer cannot be a check. Routing (`flags`, `paths`, `always`, `risk`, `labels`, `min_diff_lines`) works as for agents. werk's CLI runs the command, not the driver: `werk next` hands it out as an `exec` action (`werk check <issue> --reviewer <name>`), which runs it in the job's worktree under the timeout with `WERK_ISSUE` and `WERK_REVIEWER` set, journals a `check` entry and reports the review. Exit 0 approves; anything else (non-zero exit, a signal, the timeout) is a `changes` review with one `must` finding: the filled command and its exit code, then the last 100 lines (at most 4000 characters) of the output. `werk next` stops listing a check once it has reported; after a build that answers a `changes` round, only the checks that failed run again; after a `conflict`, `behind` or `rebased` return, every check that reviewed the job runs again. A check reviewer needs no `prompts/review-<name>.md`. Placeholders, filled and shell-quoted like a profile's: `{pr_url}`, `{pr_number}`, `{worktree}`, `{branch}`, `{base}` (the base branch of the diff), `{issue}`; `werk doctor` checks the program and the placeholders.
+
+To add your own lane, add a `[[reviewers]]` entry with a `name`, an `agent`, and `flags` (each with a `when`, `{ name = "db", when = "..." }`) and/or `paths`, and write `.werk/prompts/review-<name>.md`: two or three sentences naming what the lane judges.
+
+The check runs with `WERK_ISSUE` set to the issue number, so a project can apply rules only werk's gate runs.
+
+## Not yet
+
+Outside this version: sources other than GitHub Projects and run metrics.
+
+## Development
+
+```sh
+npm install
+npm test        # compiles, then runs node:test: the stage table, validation, and a CLI walk against a fixture board
+```
+
+`source.kind = "fixture"` with `dir = "<path>"` runs the whole CLI against a fixture directory instead of GitHub; see `src/fixture.ts`.
