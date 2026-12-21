@@ -10,6 +10,7 @@ import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.j
 import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
 import { pidAlive, withPidLock } from './state.js';
+import { resolveToken, TokenStoreError, tokenStorePath } from './token.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
 export const SHIPPED_SANDBOX = fileURLToPath(new URL('../../sandbox/', import.meta.url));
@@ -164,8 +165,16 @@ function assertUnchanged(path: string, before: Stats): void {
  * `withToken` false leaves the token out (and does not require it): a container that only runs repo commands has no use for it.
  */
 export function envFileContent(sandbox: Pick<Sandbox, 'env'>, host: NodeJS.ProcessEnv, git: Partial<GitIdentity>, configDir: string, proxyUrl: string, withToken = true): string {
-  const token = host.CLAUDE_CODE_OAUTH_TOKEN;
-  if (withToken && !token) throw new SandboxRefusal('CLAUDE_CODE_OAUTH_TOKEN is not set (create one with: claude setup-token)');
+  let token: string | undefined;
+  if (withToken) {
+    try {
+      token = resolveToken(host, tokenStorePath(host))?.token;
+    } catch (e) {
+      if (e instanceof TokenStoreError) throw new SandboxRefusal(e.message);
+      throw e;
+    }
+    if (!token) throw new SandboxRefusal('no Claude token: set CLAUDE_CODE_OAUTH_TOKEN or run werk login (create one with: claude setup-token)');
+  }
   if (!git.name) throw new SandboxRefusal('git user.name is not set; a commit in the container would fail');
   if (!git.email) throw new SandboxRefusal('git user.email is not set; a commit in the container would fail');
   const pairs: [string, string][] = [

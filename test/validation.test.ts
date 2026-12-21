@@ -838,7 +838,7 @@ describe('sandboxes', () => {
       // `container` fails for a subcommand named in the FAIL file
       tool(dir, 'lsof', `echo "$*" >> "${dir}/LSOF_CALLS"; exit 1`);
       tool(dir, 'container', `case "$(cat "${dir}/FAIL" 2>/dev/null)" in "$1 $2"*) echo "$*" >> "${dir}/CALLS"; exit 1;; esac; echo "$*" >> "${dir}/CALLS"; exit 0`);
-      const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', ...over });
+      const env = (over: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv => ({ PATH: `${join(dir, 'bin')}:${process.env.PATH}`, CLAUDE_CODE_OAUTH_TOKEN: 'sekrit-token', XDG_CONFIG_HOME: join(dir, 'config'), ...over });
       return { dir, env };
     };
     const find = (cs: { name: string }[], name: string) => cs.find((c) => c.name === name) as { name: string; ok: boolean; warn?: boolean; detail: string };
@@ -970,11 +970,40 @@ describe('sandboxes', () => {
         assert.match(c.detail, /mount .*nope does not exist/);
       });
     });
-    it('fails without the token and never prints it', async () => {
+    it('says the token comes from the environment, and never prints it', async () => {
+      await withDir(async ({ dir, env }) => {
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env()), 'sandbox token');
+        assert.equal(c.ok, true);
+        assert.match(c.detail, /from the environment/);
+        assert.ok(!c.detail.includes('sekrit-token'));
+      });
+    });
+    it('says the token comes from the werk login file, and never prints it', async () => {
+      await withDir(async ({ dir, env }) => {
+        const path = join(dir, 'config', 'werk', 'claude-token');
+        mkdirSync(join(dir, 'config', 'werk'), { recursive: true });
+        writeFileSync(path, 'stored-sekrit\n', { mode: 0o600 });
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env({ CLAUDE_CODE_OAUTH_TOKEN: '' })), 'sandbox token');
+        assert.equal(c.ok, true);
+        assert.equal(c.detail, `from werk login (${path})`);
+      });
+    });
+    it('fails without a token, pointing at werk login', async () => {
       await withDir(async ({ dir, env }) => {
         const c = find(await sandboxChecks(config(withSandbox()), dir, env({ CLAUDE_CODE_OAUTH_TOKEN: '' })), 'sandbox token');
         assert.equal(c.ok, false);
-        assert.match(c.detail, /CLAUDE_CODE_OAUTH_TOKEN is not set/);
+        assert.match(c.detail, /run werk login/);
+      });
+    });
+    it('fails on an unsafe token file without printing the token', async () => {
+      await withDir(async ({ dir, env }) => {
+        mkdirSync(join(dir, 'config', 'werk'), { recursive: true });
+        writeFileSync(join(dir, 'config', 'werk', 'claude-token'), 'stored-sekrit\n', { mode: 0o644 });
+        chmodSync(join(dir, 'config', 'werk', 'claude-token'), 0o644);
+        const c = find(await sandboxChecks(config(withSandbox()), dir, env({ CLAUDE_CODE_OAUTH_TOKEN: '' })), 'sandbox token');
+        assert.equal(c.ok, false);
+        assert.match(c.detail, /mode 0600/);
+        assert.ok(!c.detail.includes('stored-sekrit'));
       });
     });
     it('warns about an unset or credential env name', async () => {

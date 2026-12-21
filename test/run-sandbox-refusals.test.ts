@@ -193,7 +193,7 @@ describe('werk run, sandboxed profiles', () => {
     extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
     const r = werk('run');
     assert.equal(r.code, 1);
-    assert.match(r.err, /#7 intake: sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.match(r.err, /#7 intake: sandbox box: no Claude token/);
     assert.equal(stubCalls('intake'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started'));
     assert.equal(calls().length, 0);
