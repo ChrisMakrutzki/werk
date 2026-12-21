@@ -240,6 +240,7 @@ async function main(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'login') {
+      if (positionals.length > 1) throw new UsageError('werk login takes no arguments; pipe the token on stdin or type it at the prompt');
       const path = tokenStorePath(process.env);
       if (values.remove) {
         const had = removeToken(path);
@@ -248,7 +249,7 @@ async function main(argv: string[]): Promise<number> {
         return 0;
       }
       const token = (await readTokenInput()).replace(/\r?\n$/, '');
-      if (!token || /\s/.test(token)) throw new UsageError('the token must be one line without whitespace (create one with: claude setup-token)');
+      if (!token || /[\s\x00-\x1f\x7f]/.test(token)) throw new UsageError('the token must be one line without whitespace or control characters (create one with: claude setup-token)');
       writeToken(path, token);
       if (json) console.log(JSON.stringify({ path }));
       else console.log(`saved the Claude token to ${path}`);

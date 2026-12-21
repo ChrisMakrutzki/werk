@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, wri
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
@@ -13,6 +13,10 @@ import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing
 import { parseListeners } from '../src/sandbox.js';
 import { newJob } from '../src/types.js';
 import { BASE_CONFIG, config } from './helpers.js';
+
+// `doctor(dir)` reads the token store from process.env: keep it off the developer's real one (this file runs in its own process).
+process.env.XDG_CONFIG_HOME = mkdtempSync(join(tmpdir(), 'werk-xdg-'));
+after(() => rmSync(process.env.XDG_CONFIG_HOME!, { recursive: true, force: true }));
 
 describe('config', () => {
   it('fills defaults', () => {

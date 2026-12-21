@@ -1,7 +1,7 @@
 // The token store: path, resolution (env first), safe reads and writes, and `werk login` through the real CLI.
 
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -115,6 +115,11 @@ describe('refusals', () => {
     mkdirSync(store, { recursive: true });
     refuses(/regular file/);
   });
+  it('a FIFO, without blocking', () => {
+    mkdirSync(join(dir, 'werk'), { recursive: true });
+    execFileSync('mkfifo', [store]);
+    refuses(/regular file/);
+  });
   it('two lines', () => {
     plant(`${SECRET}\nsecond\n`);
     refuses(/single-line token/);
@@ -151,6 +156,18 @@ describe('werk login', () => {
       assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET));
     });
   }
+  it('rejects an argument without echoing it', () => {
+    const r = login('', SECRET);
+    assert.equal(r.status, 2);
+    assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET));
+    assert.equal(existsSync(store), false);
+  });
+  it('rejects control characters', () => {
+    const r = login(`${SECRET}\x1b[A\n`);
+    assert.equal(r.status, 2);
+    assert.equal(existsSync(store), false);
+    assert.ok(!r.stdout.includes(SECRET) && !r.stderr.includes(SECRET));
+  });
   it('--remove deletes it, then reports there is none', () => {
     login(`${SECRET}\n`);
     const r = login('', '--remove');
