@@ -3,6 +3,7 @@
 
 import { type Frame, type Rect, setCell, type StyleInput, text } from 'tui';
 import type { Kpi, Tone } from './model.js';
+import { drawCard, PAD } from './card.js';
 import { ANSI, STATUS_STYLE } from './theme.js';
 
 /** 3×5 pixel digits, a row a string; `.` and `–` too. */
@@ -98,19 +99,38 @@ function drawLine(frame: Frame, r: Rect, values: number[], tone: Tone): void {
 
 /** The title, a blank row, and the digits three rows tall. */
 export const TILE_ROWS = 5;
-const TILE_MIN = 24;
-const GAP = 4;
+/** A tile's card: its rows under a blank row and a title row. */
+export const TILE_CARD_ROWS = TILE_ROWS + 2;
+const TILE_MIN = 22;
+/** Columns between two cards. */
+const GAP = 1;
 
-/** As many tiles as fit across `rect`, in the order given, four rows tall. */
-export function drawTiles(frame: Frame, rect: Rect, tiles: Kpi[]): void {
-  const n = Math.max(1, Math.min(tiles.length, Math.floor((rect.columns + GAP) / (TILE_MIN + GAP))));
-  const width = Math.floor((rect.columns - GAP * (n - 1)) / n);
-  const line = frame.styles.style(frame.theme.muted);
-  tiles.slice(0, n).forEach((k, i) => {
-    const x = rect.x + i * (width + GAP);
-    // A hairline between tiles, in the middle of the gap.
-    if (i) for (let y = 0; y < TILE_ROWS; y++) setCell(frame.cells, x - GAP / 2 - 1, rect.y + y, '│'.codePointAt(0)!, line);
-    drawTile(frame, { x: x + (i ? 1 : 0), y: rect.y, columns: width - (i ? 1 : 0) - 1, rows: TILE_ROWS }, k);
+/**
+ * Draws the tiles side by side across `rect`, a card each, or, given `slots` (columns from `rect.x`, as the
+ * factory's grid has them), one card over each slot with its content where the slot starts, so the tiles line
+ * up with what is drawn under them. Slots too narrow for a tile fall back to the even split.
+ */
+export function drawTiles(frame: Frame, rect: Rect, tiles: Kpi[], slots?: { x: number; w: number }[]): void {
+  const min = TILE_MIN + 2 * PAD;
+  const left = (i: number) => (i ? rect.x + slots![i]!.x - PAD : rect.x);
+  const right = (i: number) => (slots![i + 1] ? rect.x + slots![i + 1]!.x - PAD - GAP : rect.x + rect.columns);
+  let cards: Rect[];
+  if (slots && slots.length > 1 && slots.every((_, i) => right(i) - left(i) >= min)) {
+    cards = slots.slice(0, tiles.length).map((_, i) => ({ x: left(i), y: rect.y, columns: right(i) - left(i), rows: TILE_CARD_ROWS }));
+  } else {
+    const n = Math.max(1, Math.min(tiles.length, Math.floor((rect.columns + GAP) / (min + GAP))));
+    const width = Math.floor((rect.columns - GAP * (n - 1)) / n);
+    cards = Array.from({ length: n }, (_, i) => {
+      const x = rect.x + i * (width + GAP);
+      return { x, y: rect.y, columns: i === n - 1 ? rect.x + rect.columns - x : width, rows: TILE_CARD_ROWS };
+    });
+  }
+  const aligned = cards.length > 1 && slots !== undefined && cards.length === Math.min(slots.length, tiles.length) && cards[1]!.x === left(1);
+  cards.forEach((card, i) => {
+    const body = drawCard(frame, card, '');
+    // Over the grid, the content starts where its column's boxes do.
+    const x = aligned ? rect.x + slots![i]!.x : body.x;
+    drawTile(frame, { x, y: card.y + 1, columns: body.x + body.columns - x, rows: TILE_ROWS }, tiles[i]!);
   });
 }
 

@@ -102,14 +102,17 @@ describe('factory layout', () => {
     assert.deepEqual(ids.filter((id) => id.startsWith('review:')), ['review:code', 'review:ux', 'review:security', 'review:tests']);
     const by = (id: string) => d.boxes.find((b) => b.id === id)!;
     assert.match(boxText(by('build')), /codex · codex/);
-    assert.equal(by('build').border, 'p:codex');
-    assert.match(boxText(by('review:code')), /always/);
-    assert.match(boxText(by('review:code')), /high risk: strong/);
-    assert.match(boxText(by('review:ux')), /flags ui · paths src\/ui\/\*\*/);
+    assert.equal(by('build').border, 'muted', 'idle: grey');
+    assert.equal(live(120).boxes.find((b) => b.id === 'build')!.border, 'p:codex', 'with a job in it: its profile\'s colour');
+    // When a reviewer runs and its high-risk profile are its detail, not its box.
+    assert.equal(boxText(by('review:code')), 'fast · haiku');
+    assert.doesNotMatch(boxText(by('review:ux')), /flags|paths/);
     assert.match(boxText(by('merge')), /werk: low risk/);
     assert.deepEqual(d.profiles, ['fast', 'strong', 'codex']);
     assert.ok(!empty(fixture('sandbox'), 120).boxes.some((b) => b.id === 'spec-review'), 'no spec review without approval = "human"');
-    assert.match(text(d), /driver \/werk · runner auto → plain, wt on PATH · concurrency 2/);
+    assert.match(text(d), /^ {3}Pipeline \/werk · concurrency 2 +■ fast haiku {3}■ strong opus {3}■ codex codex *$/m, 'the legend against the card\'s right edge');
+    assert.match(text(d), /^ {4}nothing waits on you *$/m, 'an empty side lane is one line');
+    assert.doesNotMatch(text(d), /^┌─+┐$/m, 'no card border');
   });
 
   it('overlays the live state: jobs in their boxes, running agents, lit reviewers, counts, log', (t) => {
@@ -121,14 +124,15 @@ describe('factory layout', () => {
     assert.match(boxText(by('build')), /#13 ● 12m/);
     assert.match(boxText(by('gate')), /#14 ◌ queued/);
     assert.match(boxText(by('review:code')), /#15 ✓ reported/);
-    assert.match(boxText(by('review:security')), /#15 2m ● running/);
+    assert.match(boxText(by('review:security')), /#15 ● 2m/);
     assert.equal(by('review:security').lit, true);
     assert.equal(by('review:ux').lit, false, 'not in this round');
-    assert.match(boxText(by('merge')), /#16/);
+    assert.match(boxText(by('merge')), /^werk: low risk\n#16 ◌ wait 1h10m$/, 'its CI checks, in the dashboard\'s words');
+    assert.equal(by('merge').border, 'werk', 'werk merges it: cyan, as werk\'s rows on the dashboard');
+    assert.equal(by('gate').border, 'werk');
     assert.match(boxText(by('needs-you')), /#17 answer, card to ready/);
     assert.match(boxText(by('needs-you')), /#18 werk resume 18 · gate failed 3 times/);
     assert.match(boxText(by('done')), /done 1/);
-    assert.match(text(d), /builders \[1\/2\]  reviewers \[1\]  gate \[0\]  waiting on checks \[1\]/);
     assert.match(boxText(by('log')), /report review \(code\): valid; waiting for security/);
   });
 
@@ -145,9 +149,9 @@ describe('factory spinner', () => {
     const { snap, live, root } = fixtureProject();
     roots.push(root);
     const at = (tick?: number) => boxText(layout({ config: custom(), jobs: snap.jobs, entries: snap.entries, width: 120, now: snap.now, runner: 'fixture', live, tick }).boxes.find((b) => b.id === 'review:security')!);
-    assert.match(at(), /#15 2m ● running/);
-    assert.match(at(0), /#15 2m ⠋ running/);
-    assert.match(at(12), /#15 2m ⠹ running/);
+    assert.match(at(), /#15 ● 2m/);
+    assert.match(at(0), /#15 ⠋ 2m/);
+    assert.match(at(12), /#15 ⠹ 2m/);
   });
 });
 
@@ -165,12 +169,9 @@ describe('reviewer triggers', () => {
         { name: 'none', agent: 'fast' },
       ],
     });
-  it('shows the triggers in order in the box', () => {
+  it('keeps the triggers out of the box: the box names what runs it', () => {
     const d = empty(triggers(), 120);
-    const by = (id: string) => d.boxes.find((b) => b.id === id)!;
-    assert.match(boxText(by('review:perf')), /risk high · labels perf · diff ≥ 200 lines/);
-    assert.match(boxText(by('review:all')), /always/);
-    assert.match(boxText(by('review:none')), /never \(no triggers\)/);
+    for (const id of ['review:perf', 'review:all', 'review:none']) assert.equal(boxText(d.boxes.find((b) => b.id === id)!), 'fast · haiku');
   });
   it('lists them in the box dialog', () => {
     const { snap, root } = fixtureProject();
@@ -219,9 +220,9 @@ describe('check reviewers', () => {
   it('draws the command in werk\'s role, adds no legend entry, and routes like any reviewer', () => {
     for (const width of [120, 80]) {
       const b = by(empty(withCheck(), width), 'review:a11y');
-      assert.equal(b.border, 'werk');
+      assert.equal(b.border, 'muted', 'idle: grey');
       assert.deepEqual(b.lines[0], [{ text: 'axe-ci {pr_url}', role: 'werk' }]);
-      assert.deepEqual(b.lines[1], [{ text: 'flags ui', role: 'muted' }]);
+      assert.equal(b.lines.length, 1, 'its routing is in its detail');
       assert.ok(!boxText(b).includes('high risk'));
     }
     const d = empty(withCheck(), 120);
@@ -248,7 +249,7 @@ describe('check reviewers', () => {
     const started = { at: at(2), issue: job.issue, kind: 'started' as const, stage: 'review' as const, reviewer: 'a11y', command: '/opt/tools/axe-ci {pr_url}' };
     const marker = (entries: typeof snap.entries) => {
       const b = by(layout({ config: c, jobs: [job], entries, width: 120, now: NOW, runner: 'plain' }), 'review:a11y');
-      return b.lines.slice(2).flat();
+      return b.lines.slice(1).flat();
     };
     const running = marker([started]);
     assert.ok(running.some((s) => s.text.includes('2m') || s.text.includes('running')) && running.some((s) => s.role === 'werk'), JSON.stringify(running));
@@ -286,7 +287,7 @@ describe('factory view', () => {
     const app = createTestApp({ columns: 100, rows: 30, view: (f) => drawRaster(f, r, ui.top), keys: (k, f) => factoryKeys(k, ui, r.height, f.rect.rows, () => {}) });
     app.settle();
     const build = d.boxes.find((b) => b.id === 'build')!;
-    assert.equal(app.cell(build.x, build.y).fg, 15, 'codex, third in the legend: bright white');
+    assert.equal(app.cell(build.x, build.y).fg, 10, 'codex, third in the legend: bright green, never white');
     assert.match(app.screen().at(-1)!, /q quit · ↑↓ scroll \(1–29 of \d+\)/);
     app.press('pagedown');
     app.settle();
@@ -294,7 +295,7 @@ describe('factory view', () => {
     app.press('end');
     app.settle();
     assert.equal(ui.top, r.height - 29);
-    assert.match(app.screen().join('\n'), /╭─ log/);
+    assert.match(app.screen().join('\n'), /^ {3}Log *$/m);
   });
 });
 
@@ -322,9 +323,10 @@ describe('factory across projects', () => {
     app.settle();
     const screen = () => app.screen().join('\n');
     assert.match(app.screen()[0]!, /1 pal 0.*2 werk-sandbox 9 · waiting on you/);
-    assert.match(app.screen()[1]!, /driver \/werk/, 'the view starts under the tab bar');
-    assert.match(app.screen().at(-1)!, /\[ \] project · click job or box · q quit · ↑↓ scroll \(1–28 of \d+\)/);
-    assert.doesNotMatch(screen(), /#13/);
+    assert.match(app.screen()[1]!, / werk  pal +0 jobs/, 'the dashboard\'s header row under the tab bar');
+    assert.match(app.screen()[3]!, /^ {3}Pipeline \/werk/, 'its heading, under the header row');
+    assert.match(app.screen().at(-1)!, /\[ \] project · tab box · enter detail · click job or box · \? help · q quit( · ↑↓ scroll \(1–\d+ of \d+\))?$/);
+    assert.doesNotMatch(screen(), /#13 ●/, 'no job in its boxes');
     app.press(']');
     app.settle();
     assert.match(screen(), /#13 ● 12m/);
@@ -409,8 +411,8 @@ describe('factory motion and detail', () => {
 
   it('a click opens a box or a job; t traces the job, esc clears it', () => {
     const v = view();
-    const gate = v.at('checks.sh');
-    v.app.click(gate.x + 2, gate.y);
+    const gate = v.at('─ gate ');
+    v.app.click(gate.x + 2, gate.y + 1);
     v.app.settle();
     assert.match(v.screen(), /command \.\/checks\.sh/);
     assert.match(v.screen(), /#14 Issue 14 in gate/);
@@ -440,7 +442,7 @@ describe('factory motion and detail', () => {
     const d = layout({ config: snap.config, jobs: snap.jobs, entries: [...snap.entries, gate(30, false), gate(20, true)], width: 120, now: NOW, runner: 'fixture', live });
     const text = toText(rasterize(d));
     assert.match(text, /│ ✗✓ 1\/2 passed +│/);
-    assert.match(text, /#13 ● 12m ███▎░░/, '12m against a usual 11m');
+    assert.match(text, /#13 ● 12m ██▊░░▲/, '12m against a usual 11m: past it, so a ▲');
     assert.equal(textMeter(0.5, 4), '██░░');
     assert.equal(textMeter(2, 3), '███');
   });
@@ -448,7 +450,41 @@ describe('factory motion and detail', () => {
   it('puts the tiles on top from 40 rows', () => {
     assert.doesNotMatch(view(34).screen(), /In progress jobs/);
     const tall = view(46);
-    assert.match(tall.app.screen()[1]!, /In progress jobs/);
-    assert.match(tall.app.screen()[7]!, /╭─ driver/);
+    assert.match(tall.app.screen()[2]!, /In progress jobs/);
+    assert.match(tall.app.screen()[0]!, /^ werk  sandbox +9 jobs .*● agent  ● werk  ● you$/, 'the dashboard\'s header row');
+    assert.match(tall.app.screen()[9]!, /^ {3}Pipeline \/werk/);
+    // One tile over each column of the grid: each tile's title starts where the column's boxes do.
+    const d = tall.tab.diagram!;
+    const titles = ['In progress', 'Merged', 'Lead time', 'Tokens'].map((t) => tall.app.find(t)!.x);
+    assert.deepEqual(titles, d.columns.slice(0, 4).map((c) => c.x));
+  });
+
+  it('tab moves a focus through the boxes, enter opens the focused one, esc drops it', () => {
+    const v = view();
+    v.app.press('tab');
+    v.app.settle();
+    assert.equal(v.ui.focus, 'board');
+    assert.match(v.screen(), /╭▸ board /, 'a ▸ marks it, not only a colour');
+    v.app.press('tab');
+    v.app.press('tab');
+    v.app.settle();
+    assert.equal(v.ui.focus, 'spec');
+    v.app.press('shift+tab');
+    v.app.settle();
+    assert.equal(v.ui.focus, 'intake');
+    v.app.press('enter');
+    v.app.settle();
+    assert.equal(v.ui.box, 'intake');
+    assert.match(v.screen(), /profile strong · model m-strong/);
+    v.app.press('escape');
+    v.app.settle();
+    assert.equal(v.ui.box, null);
+    v.app.press('escape');
+    v.app.settle();
+    assert.equal(v.ui.focus, null);
+    v.app.press('?');
+    v.app.settle();
+    assert.match(v.screen(), /tab shift\+tab +move between the boxes/);
+    assert.match(v.app.screen().at(-1)!, /enter detail · click job or box · \? help/);
   });
 });
