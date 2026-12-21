@@ -6,7 +6,7 @@ import { connect } from 'node:net';
 import { join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
 import { shellQuote } from '../src/engine.js';
-import { addIssue, calls, claudeCalls, config, deleted, envs, execs, extraEnv, fixture, isJobEnv, jobEnvFiles, journal, mark, name, registerHooks, root, runD, runRm, sandboxedBeforeEach, setup, sleepUntil, stage, stubCalls, werk } from './run-harness.js';
+import { addIssue, calls, claudeCalls, config, deleted, envs, execs, extraEnv, fixture, isJobEnv, jobEnvFiles, journal, mark, name, registerHooks, root, runD, runRm, sandboxedBeforeEach, setup, sleepUntil, stage, storeToken, stubCalls, werk } from './run-harness.js';
 import { UX, actions, claudeSandboxed, only, pinPrompt, reports, sh, spawnAgent, startedE, step, toBuild, toReview } from './run-agent-harness.js';
 
 registerHooks();
@@ -112,18 +112,30 @@ describe('werk run, sandboxed profiles', () => {
       assert.deepEqual(reports().filter((e) => e.stage === 'build').map((e) => e.valid), [false, true]);
     });
 
-    it('refuses without CLAUDE_CODE_OAUTH_TOKEN: exit 1, sandbox box on stderr, nothing journaled as started', () => {
+    it('refuses without a Claude token: exit 1, sandbox box on stderr, nothing journaled as started', () => {
       setup(claudeSandboxed());
       addIssue(7);
       extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
       const a = only(7, 'intake');
       const r = sh(a);
       assert.equal(r.code, 1, r.err);
-      assert.match(r.err, /sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
-      assert.match((JSON.parse(r.out) as { error: string }).error, /^sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+      assert.match(r.err, /sandbox box: no Claude token/);
+      assert.match((JSON.parse(r.out) as { error: string }).error, /^sandbox box: no Claude token/);
       assert.ok(!journal().some((e) => e.kind === 'started'));
       assert.equal(claudeCalls().length, 0);
       assert.equal(stage(7), 'intake');
+    });
+
+    it('takes the token from the werk login file when the environment has none (the /werk case)', () => {
+      setup(claudeSandboxed());
+      addIssue(7);
+      extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
+      storeToken('stored-token-value');
+      const r = sh(only(7, 'intake'));
+      assert.equal(r.code, 0, r.err);
+      assert.equal(claudeCalls().length, 1);
+      assert.ok(envs().length > 0);
+      for (const e of envs()) assert.ok(e.content.startsWith('CLAUDE_CODE_OAUTH_TOKEN=stored-token-value\n'), e.content);
     });
 
     it('starts the job container once for reviewers started together, and both report', async () => {

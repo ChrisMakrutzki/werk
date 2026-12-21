@@ -274,7 +274,7 @@ export function setup(cfg = config()) {
 
 /** Extra variables for the next werk processes; reset after each test. */
 export let extraEnv: Record<string, string> = {};
-export const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, ...extraEnv });
+export const env = () => ({ ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, CLAUDE_CONFIG_DIR: join(root, 'claude'), STUB_LOG: stubLog, FIXTURE: fixture, CONTAINER_LOG: join(root, 'container.log'), XDG_CACHE_HOME: cacheRoot, XDG_CONFIG_HOME: configRoot, ...extraEnv });
 
 export function addIssue(n: number, status = 'ready') {
   writeFileSync(join(fixture, 'issues', `${n}.json`), JSON.stringify({ title: `Issue ${n}`, body: 'Do it.', author: 'alice', labels: [], comments: [], status }));
@@ -308,6 +308,13 @@ export const claudeCalls = (name?: string): Call[] =>
 export const liveLog = (n: number, key: string) => readFileSync(join(root, '.werk', 'state', 'live', String(n), `${key}.log`), 'utf8');
 
 export let cacheRoot: string;
+/** The fake config dir every test runs with (`XDG_CONFIG_HOME`): werk's token store lives under it, never the real one. */
+export let configRoot: string;
+/** Saves a token in the harness's store. */
+export const storeToken = (token: string) => {
+  mkdirSync(join(configRoot, 'werk'), { recursive: true });
+  writeFileSync(join(configRoot, 'werk', 'claude-token'), `${token}\n`, { mode: 0o600 });
+};
 /** A job's env file of the fake cache dir every test runs with (`XDG_CACHE_HOME`). */
 export const cache = (n: number, f: string) => join(cacheRoot, 'werk', repoSlug(root), String(n), f);
 /** The per-process job env files (`container.<pid>.env`) in a job's cache folder. */
@@ -324,10 +331,12 @@ export const isJobEnv = (n: number, f: string): boolean => dirname(f) === dirnam
 export function registerHooks() {
   beforeEach(() => {
     cacheRoot = mkdtempSync(join(tmpdir(), 'werk-cache-'));
+    configRoot = mkdtempSync(join(tmpdir(), 'werk-config-'));
     setup();
   });
   afterEach(() => {
     rmSync(cacheRoot, { recursive: true, force: true });
+    rmSync(configRoot, { recursive: true, force: true });
     extraEnv = {};
     for (const p of procs.splice(0)) p.kill('SIGKILL');
     rmSync(root, { recursive: true, force: true });

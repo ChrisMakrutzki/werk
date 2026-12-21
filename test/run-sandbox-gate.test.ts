@@ -215,7 +215,7 @@ describe('werk run, sandboxed profiles', () => {
     extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
     const g = werk('--json', 'gate', '7');
     assert.notEqual(g.code, 0);
-    assert.match((JSON.parse(g.out) as { error: string }).error, /^sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.match((JSON.parse(g.out) as { error: string }).error, /^sandbox box: no Claude token/);
     assert.ok(!journal().some((e) => e.kind === 'gate' || (e.kind === 'started' && e.stage === 'gate')));
     assert.equal(stage(7), 'gate');
     assert.equal((JSON.parse(werk('--json', 'status').out) as { counters: { gate_attempts: number } }[])[0]!.counters.gate_attempts, 0);
@@ -231,7 +231,7 @@ describe('werk run, sandboxed profiles', () => {
     rmSync(join(fixture, 'container'), { recursive: true, force: true });
     const c = werk('check', '7', '--reviewer', 'size');
     assert.equal(c.code, 1);
-    assert.match(c.err, /werk: sandbox box: CLAUDE_CODE_OAUTH_TOKEN is not set/);
+    assert.match(c.err, /werk: sandbox box: no Claude token/);
     assert.ok(!journal().some((e) => e.kind === 'check'));
   });
 

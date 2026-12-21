@@ -11,6 +11,21 @@ import { findTemplate } from './prompts.js';
 import { reviewerFlags } from './routing.js';
 import { containerfileMissing, hostListeners } from './sandbox.js';
 import { StateStore } from './state.js';
+import { resolveToken, TokenStoreError, tokenStorePath } from './token.js';
+
+/** Where sandboxed agents get their Claude token: the environment, else the `werk login` file. Never shows the value. */
+function tokenCheck(env: NodeJS.ProcessEnv): Check {
+  const name = 'sandbox token';
+  try {
+    const t = resolveToken(env, tokenStorePath(env));
+    if (t?.source === 'env') return { name, ok: true, detail: 'from the environment (CLAUDE_CODE_OAUTH_TOKEN)' };
+    if (t) return { name, ok: true, detail: `from werk login (${t.path})` };
+    return { name, ok: false, detail: 'no Claude token: set CLAUDE_CODE_OAUTH_TOKEN or run werk login (create one with: claude setup-token); under /werk only werk login works' };
+  } catch (e) {
+    if (e instanceof TokenStoreError) return { name, ok: false, detail: e.message };
+    throw e;
+  }
+}
 
 export interface Check {
   name: string;
@@ -296,11 +311,7 @@ export async function sandboxChecks(config: Config, root: string, env: NodeJS.Pr
     if (orphans) checks.push(orphans);
   }
 
-  checks.push(
-    env.CLAUDE_CODE_OAUTH_TOKEN
-      ? { name: 'sandbox token', ok: true, detail: 'CLAUDE_CODE_OAUTH_TOKEN is set' }
-      : { name: 'sandbox token', ok: false, detail: 'CLAUDE_CODE_OAUTH_TOKEN is not set; sandboxed agents log in with it (create one with: claude setup-token)' },
-  );
+  checks.push(tokenCheck(env));
 
   try {
     const out = await run('git', ['-C', root, 'ls-files', '-z'], { env: gitEnv() });

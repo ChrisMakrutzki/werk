@@ -76,7 +76,8 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # For a job whose [stages.build] profile is sandboxed, the gate command, verify.repro/mutation and check reviewers run in the job container too, without the host environment.
 # `werk sandbox build` builds `image` from `containerfile` (it starts FROM werk-base; the build context is the Containerfile's folder).
 # `werk run` runs build and review in one container per job and intake and spec in a short-lived one; the container gets
-# the job's files, its own Claude config dir and only CLAUDE_CODE_OAUTH_TOKEN, the host's git name and email and the `env` names.
+# the job's files, its own Claude config dir and only the Claude token, the host's git name and email and the `env` names.
+# The token comes from CLAUDE_CODE_OAUTH_TOKEN or the file `werk login` writes; run `werk login` once for sandboxed profiles (under /werk only the file works).
 # The container reaches the network only through an allowlisting HTTPS proxy werk runs on the host (api.anthropic.com, statsig.anthropic.com, sentry.io and registry.npmjs.org always; `allow` adds more).
 # `werk doctor` checks the setup. Names are lowercase letters, digits and dashes.
 # [sandboxes.agent]

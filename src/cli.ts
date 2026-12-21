@@ -14,6 +14,7 @@ import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { run, runAgent } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
+import { removeToken, tokenStorePath, writeToken } from './token.js';
 
 const USAGE = `werk: turns board issues into reviewed pull requests
 
@@ -21,6 +22,8 @@ Usage: werk [-C <dir>] [--json] <command> [args]
        werk --version
 
 Commands:
+  login [--remove]                         save a Claude token for sandboxed agents (from stdin or a no-echo prompt; create one with: claude setup-token);
+                                           --remove: delete it
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   sandbox build [<name>]                   build werk's base image and each [sandboxes.<name>] image (or just <name>) with Apple container;
                                            the build context is the Containerfile's folder; the BuildKit VM is stopped after
@@ -84,6 +87,41 @@ function findRoot(dir: string): string {
     if (existsSync(join(d, '.werk', 'config.toml'))) return d;
     if (dirname(d) === d) return resolve(dir);
   }
+}
+
+/** The token werk login reads: all of stdin when it is not a terminal, else one line typed without echo. */
+async function readTokenInput(): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = '';
+    stdin.setEncoding('utf8');
+    for await (const chunk of stdin) data += chunk as string;
+    return data;
+  }
+  process.stderr.write('Claude token (create one with: claude setup-token): ');
+  return await new Promise<string>((resolvePromise, reject) => {
+    let line = '';
+    const finish = (err?: Error): void => {
+      stdin.off('data', onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stderr.write('\n');
+      if (err) reject(err);
+      else resolvePromise(line);
+    };
+    const onData = (chunk: string): void => {
+      for (const ch of chunk) {
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') return finish();
+        if (ch === '\u0003') return finish(new Error('cancelled'));
+        if (ch === '\u007f' || ch === '\b') line = line.slice(0, -1);
+        else line += ch;
+      }
+    };
+    stdin.setRawMode(true);
+    stdin.setEncoding('utf8');
+    stdin.on('data', onData);
+    stdin.resume();
+  });
 }
 
 function cutoffArg(raw: string): number {
@@ -180,6 +218,7 @@ async function main(argv: string[]): Promise<number> {
         tokens: { type: 'string' },
         'dry-run': { type: 'boolean' },
         all: { type: 'boolean' },
+        remove: { type: 'boolean' },
         since: { type: 'string' },
         print: { type: 'boolean' },
         stats: { type: 'boolean' },
@@ -198,6 +237,23 @@ async function main(argv: string[]): Promise<number> {
     if (values.help || !cmd) {
       console.log(USAGE);
       return cmd || values.help ? 0 : 2;
+    }
+
+    if (cmd === 'login') {
+      if (positionals.length > 1) throw new UsageError('werk login takes no arguments; pipe the token on stdin or type it at the prompt');
+      const path = tokenStorePath(process.env);
+      if (values.remove) {
+        const had = removeToken(path);
+        if (json) console.log(JSON.stringify({ path, removed: had }));
+        else console.log(had ? `removed ${path}` : `no token saved at ${path}`);
+        return 0;
+      }
+      const token = (await readTokenInput()).replace(/\r?\n$/, '');
+      if (!token || /[\s\x00-\x1f\x7f]/.test(token)) throw new UsageError('the token must be one line without whitespace or control characters (create one with: claude setup-token)');
+      writeToken(path, token);
+      if (json) console.log(JSON.stringify({ path }));
+      else console.log(`saved the Claude token to ${path}`);
+      return 0;
     }
 
     const root = findRoot(values.C ?? process.cwd());

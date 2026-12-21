@@ -243,7 +243,7 @@ describe('startJobContainer', () => {
       `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) exit 1;;\nesac\n`,
     );
     chmodSync(join(root, 'bin', 'container'), 0o755);
-    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: join(root, 'config'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
     const cfg = withSandboxes({ box: {} });
     await assert.rejects(startJobContainer({ root: repo, config: cfg, sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env), (e: Error) => e instanceof SandboxRefusal && e.message.includes(join(repo, '.git', 'hooks')));
     assert.ok(!/^run /m.test(readFileSync(log, 'utf8')), 'no container run');
@@ -270,7 +270,7 @@ describe('startJobContainer mount race', () => {
       `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) exit 1;;\n  "run -d"*) rm -rf "${hooks}"; ${replace};;\nesac\n`,
     );
     chmodSync(join(root, 'bin', 'container'), 0o755);
-    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+    const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: join(root, 'config'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
     const cfg = withSandboxes({ box: {} });
     await assert.rejects(startJobContainer({ root: repo, config: cfg, sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env), (e: Error) => e instanceof SandboxRefusal && e.message.includes(hooks) && e.message.includes('changed'));
     const calls = readFileSync(log, 'utf8').split('\n').filter(Boolean);
@@ -301,7 +301,7 @@ describe('startJobContainer mount race', () => {
         `#!/bin/sh\necho "$*" >> "${log}"\ncase "$1 $2" in\n  "network inspect") [ -e "${root}/net" ] || exit 1; echo '[{"config":{"mode":"hostOnly"},"status":{"ipv4Gateway":"127.0.0.1","ipv4Subnet":"127.0.0.0/8"}}]';;\n  "network create") touch "${root}/net";;\n  "inspect "*) [ -e "${ran}" ] && echo '[{"status":"running"}]' && exit 0; exit 1;;\n  "delete --force") [ -e "${delOk}" ] && rm -f "${ran}" && exit 0; echo boom >&2; exit 1;;\n  "run -d"*) touch "${ran}"; rm -rf "${hooks}"; ln -s "${outside}" "${hooks}"${onRun};;\nesac\n`,
       );
       chmodSync(join(root, 'bin', 'container'), 0o755);
-      const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
+      const env = { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, XDG_CACHE_HOME: join(root, 'cache'), XDG_CONFIG_HOME: join(root, 'config'), CLAUDE_CODE_OAUTH_TOKEN: 't' };
       const start = () => startJobContainer({ root: repo, config: withSandboxes({ box: {} }), sandboxName: 'box', issue: 7, worktree: repo, log: join(root, 'run.log') }, env);
       const calls = () => readFileSync(log, 'utf8').split('\n').filter(Boolean);
       return { repo, hooks, env, start, calls, delOk, log, name: containerName(repo, 7), marker: unsafeMarkerPath(repo, 7, env) };
@@ -469,7 +469,7 @@ describe('live log folder', () => {
 
 describe('env file content', () => {
   const git = { name: 'Ada', email: 'ada@example.com' };
-  const host = { CLAUDE_CODE_OAUTH_TOKEN: 'tok', GH_TOKEN: 'gh', GITHUB_TOKEN: 'gh2', SSH_AUTH_SOCK: '/sock', HOME: '/home/x', PATH: '/bin', EXTRA: 'e1' };
+  const host: NodeJS.ProcessEnv = { XDG_CONFIG_HOME: '/nonexistent-werk-config', CLAUDE_CODE_OAUTH_TOKEN: 'tok', GH_TOKEN: 'gh', GITHUB_TOKEN: 'gh2', SSH_AUTH_SOCK: '/sock', HOME: '/home/x', PATH: '/bin', EXTRA: 'e1' };
 
   const proxy = 'http://192.168.128.1:5555';
   const PROXY_KEYS = 'HTTP_PROXY=http://192.168.128.1:5555\nHTTPS_PROXY=http://192.168.128.1:5555\nhttp_proxy=http://192.168.128.1:5555\nhttps_proxy=http://192.168.128.1:5555\nNO_PROXY=localhost,127.0.0.1,::1\nno_proxy=localhost,127.0.0.1,::1\n';
@@ -479,6 +479,32 @@ describe('env file content', () => {
       envFileContent({ env: [] }, host, git, '/c', proxy),
       `CLAUDE_CODE_OAUTH_TOKEN=tok\nGIT_AUTHOR_NAME=Ada\nGIT_AUTHOR_EMAIL=ada@example.com\nGIT_COMMITTER_NAME=Ada\nGIT_COMMITTER_EMAIL=ada@example.com\nCLAUDE_CONFIG_DIR=/c\n${PROXY_KEYS}`,
     );
+  });
+
+  describe('with a token store', () => {
+    let xdg: string;
+    beforeEach(() => {
+      xdg = mkdtempSync(join(tmpdir(), 'werk-xdg-'));
+      mkdirSync(join(xdg, 'werk'), { mode: 0o700 });
+    });
+    afterEach(() => rmSync(xdg, { recursive: true, force: true }));
+    const stored = (mode: number) => {
+      writeFileSync(join(xdg, 'werk', 'claude-token'), 'stored-tok\n', { mode });
+      chmodSync(join(xdg, 'werk', 'claude-token'), mode);
+      return { ...host, XDG_CONFIG_HOME: xdg, CLAUDE_CODE_OAUTH_TOKEN: '' };
+    };
+
+    it('takes the token from the store when the environment has none', () => {
+      assert.ok(envFileContent({ env: [] }, stored(0o600), git, '/c', proxy).startsWith('CLAUDE_CODE_OAUTH_TOKEN=stored-tok\n'));
+    });
+    it('refuses an unsafe store as a SandboxRefusal naming the path', () => {
+      const h = stored(0o644);
+      assert.throws(() => envFileContent({ env: [] }, h, git, '/c', proxy), (e) => e instanceof SandboxRefusal && e.message.includes(join(xdg, 'werk', 'claude-token')));
+    });
+    it('does not read the store without a token: an unsafe one is no problem', () => {
+      const out = envFileContent({ env: [] }, stored(0o644), git, '/c', proxy, false);
+      assert.ok(!out.includes('CLAUDE_CODE_OAUTH_TOKEN'));
+    });
   });
 
   it('keeps the proxy keys werk-owned: a sandbox env of the same name does not override them', () => {
@@ -495,7 +521,7 @@ describe('env file content', () => {
   });
 
   it('refuses a missing token, a missing git identity and a newline in a value', () => {
-    assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy), /CLAUDE_CODE_OAUTH_TOKEN/);
+    assert.throws(() => envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy), /no Claude token: set CLAUDE_CODE_OAUTH_TOKEN or run werk login/);
     const without = envFileContent({ env: [] }, { ...host, CLAUDE_CODE_OAUTH_TOKEN: '' }, git, '/c', proxy, false);
     assert.ok(!without.includes('CLAUDE_CODE_OAUTH_TOKEN'), 'a container that only runs repo commands gets no token and needs none');
     assert.ok(without.includes('GIT_AUTHOR_NAME=Ada'));
