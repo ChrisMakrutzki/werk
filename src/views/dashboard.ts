@@ -30,7 +30,8 @@ import {
 } from 'tui';
 import type { Config } from '../config.js';
 import { duration } from '../stats.js';
-import { drawTiles, TILE_ROWS } from './tiles.js';
+import { cardBody, drawCard, PAD } from './card.js';
+import { drawTiles, TILE_CARD_ROWS } from './tiles.js';
 import { formatTokens } from '../usage.js';
 import { startLive } from './live.js';
 import { drawTabBar, type MultiUi, tabKey } from './tabs.js';
@@ -211,7 +212,7 @@ function tintRows(
 
 /** A ▸ in a pane's left margin at row `y`: its current row while another pane has the focus. */
 function markRow(frame: Frame, rect: Rect, y: number | null): void {
-  if (y !== null) text(frame, rect.x + 1, y, '▸', frame.theme.primary);
+  if (y !== null) text(frame, rect.x + PAD - 1, y, '▸', frame.theme.primary);
 }
 
 /** Paints `n` cells of a row in a style, over what's drawn there. */
@@ -270,19 +271,14 @@ const ROW_ACCENTS: [RegExp, StyleInput][] = [
 ];
 
 /**
- * A section without a box: its title in bold (the accent while it has the focus), what it counts in muted
- * text after it, and a blank row below as the gap to the next. Returns the body: under the title, two
- * columns in from the left (the first for `markRow`), one from the right.
+ * A section in a card: its title in bold (the accent while it has the focus), what it counts in muted text
+ * after it. Returns the body, with room in its left padding for `markRow`.
  */
 function section(frame: Frame, rect: Rect, title: string, detail: string, focused: boolean): Rect {
-  const x = text(frame, rect.x + 2, rect.y, title, focused ? frame.theme.primary : { bold: true }, rect);
-  if (detail) text(frame, x + 1, rect.y, detail, frame.theme.muted, rect);
-  return paneBody(rect);
+  return drawCard(frame, rect, title, detail, focused);
 }
 
-function paneBody(rect: Rect): Rect {
-  return { x: rect.x + 2, y: rect.y + 1, columns: Math.max(0, rect.columns - 3), rows: Math.max(0, rect.rows - 2) };
-}
+const paneBody = cardBody;
 
 function checksWord(r: JobRow): string {
   if (r.actor === 'none') return '';
@@ -291,8 +287,13 @@ function checksWord(r: JobRow): string {
 
 const SPARK = 12;
 
+/** The header row as the factory draws it too: the project, its counts, the last day's activity and the actor legend. */
+export function drawProjectHeader(frame: Frame, rect: Rect, model: DashModel): void {
+  drawHeader(frame, rect, model, jobRows(model.snap, model.live, false), runningAgents(model.snap.entries, model.live));
+}
+
 function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], agents: RunningAgent[]): void {
-  let x = text(frame, rect.x, rect.y, ' werk ', { ...frame.theme.primary, inverse: true });
+  let x = text(frame, rect.x, rect.y, ' werk ', { ...ACTOR_STYLE.werk, bold: true, inverse: true });
   x = text(frame, x + 1, rect.y, model.snap.project, { bold: true });
   const narrow = rect.columns < 100;
   const counts: [number, string][] = [
@@ -502,7 +503,9 @@ function drawRunMeters(frame: Frame, body: Rect, offset: number, agents: Running
     if (!u) continue;
     const ratio = (now - Date.parse(agents[offset + i]!.started)) / u;
     const style = ratio < 1 ? { fg: ANSI.accent } : ratio < 2 ? STATUS_STYLE.pending : STATUS_STYLE.bad;
-    drawMeter(frame, { x, y: body.y + 1 + i, columns: USUAL.length, rows: 1 }, Math.min(1, ratio / 2), { style, track: frame.theme.muted });
+    // A ▲ after the bar once past the usual time, as in the factory, so it reads without colour too.
+    drawMeter(frame, { x, y: body.y + 1 + i, columns: USUAL.length - 1, rows: 1 }, Math.min(1, ratio / 2), { style, track: frame.theme.muted });
+    if (ratio >= 1) text(frame, x + USUAL.length - 1, body.y + 1 + i, '▲', style);
   }
 }
 
@@ -630,14 +633,14 @@ function drawStats(frame: Frame, model: DashModel, open: boolean, onClose: () =>
   const columns = Math.min(frame.rect.columns - 4, 110);
   const stages = Math.max(1, statStages(model).length);
   // Stages, the chart's eight rows, merges, models and jobs, the headings and gaps between them, and the border.
-  const rows = Math.min(frame.rect.rows - 2, TILE_ROWS + 1 + stages + 8 + 2 + 5 + 2);
+  const rows = Math.min(frame.rect.rows - 2, TILE_CARD_ROWS + 1 + stages + 8 + 2 + 5 + 2);
   Dialog.Root(frame, { id: 'stats', title: ' stats ', open, onOpenChange: (o) => !o && onClose() }, (root) =>
     Dialog.Content(root, center(frame.rect, columns, rows), (dialog) => {
       const r = inset(dialog.rect, [0, 1]);
       const st = journalStats(model.snap.entries);
       const heading = { ...frame.theme.heading };
-      drawTiles(frame, { x: r.x, y: r.y, columns: r.columns, rows: TILE_ROWS }, kpis(model.snap));
-      let y = r.y + TILE_ROWS + 1;
+      drawTiles(frame, { x: r.x, y: r.y, columns: r.columns, rows: TILE_CARD_ROWS }, kpis(model.snap));
+      let y = r.y + TILE_CARD_ROWS + 1;
       // Two bars a stage: its mean time, and its tokens per run.
       const bar = Math.max(8, Math.floor((r.columns - 18 - 18 - 14) / 2));
       const tx = r.x + 18 + bar + 18;
@@ -713,18 +716,20 @@ export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, action
   const rows = all.filter((r) => matches(`#${r.issue} ${r.title} ${r.stage}`, ui.filter));
   const agents = runningAgents(model.snap.entries, model.live);
   // The tiles only where they leave the tables room.
-  const tiles = area.rows >= TILES_FROM ? TILE_ROWS + 2 : 0;
-  const bottom = Math.min(12, Math.max(5, Math.floor((area.rows - 5 - tiles) / 2)));
-  const board = boardLines(model, area.columns - 6);
+  const tiles = area.rows >= TILES_FROM ? TILE_CARD_ROWS : 0;
+  const bottom = Math.min(12, Math.max(6, Math.floor((area.rows - 5 - tiles) / 2)));
+  const board = boardLines(model, area.columns - 2 * PAD);
+  // Cards one under the other, each with its blank top row, and a column between the two at the bottom.
   const [header, tileRect, boardRect, jobs, lower, footer] = split(area, 'rows', [1, tiles, 2 + board.length, -1, bottom, 1]);
   drawHeader(frame, header!, model, rows, agents);
-  // A blank row above and below the strip.
-  if (tiles) drawTiles(frame, { ...inset(tileRect!, [0, 2]), y: tileRect!.y + 1, rows: TILE_ROWS }, kpis(model.snap));
-  drawBoard(frame, boardRect!, board);
-  drawJobs(frame, jobs!, model, ui, rows, all.length);
-  const [left, right] = split(lower!, 'columns', [{ percent: 55 }, -1]);
-  drawAgents(frame, left!, model, ui, agents);
-  drawLog(frame, right!, model, ui);
+  const cards: Rect[] = [boardRect!, jobs!];
+  if (tiles) drawTiles(frame, tileRect!, kpis(model.snap));
+  drawBoard(frame, cards[0]!, board);
+  drawJobs(frame, cards[1]!, model, ui, rows, all.length);
+  const [left, right] = split(lower!, 'columns', [{ percent: 58 }, -1]);
+  cards.push({ ...left!, columns: left!.columns - 1 }, right!);
+  drawAgents(frame, cards[2]!, model, ui, agents);
+  drawLog(frame, cards[3]!, model, ui);
   if (ui.filtering) drawFilter(frame, footer!, ui);
   else if (ui.message) text(frame, footer!.x + 1, footer!.y, ui.message, frame.theme.warning, footer);
   else drawKeys(frame, footer!, ui.filter ? [['esc', `clear /${ui.filter}`], ...footerHints(footer!.columns - 20, moreKeys)] : footerHints(footer!.columns, moreKeys));

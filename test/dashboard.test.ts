@@ -309,17 +309,17 @@ describe('tiles', () => {
     assert.doesNotMatch(dashboard(120, 39).screen(), /In progress jobs/);
     const d = dashboard(120, 44);
     const s = d.app.screen();
-    assert.equal(s[1], '', 'room above the tiles');
-    assert.match(s[2]!, /In progress jobs +▲ 9 +│ +Merged today/);
-    assert.match(s[4]!, /^ +█▀█ .*[⠀-⣿]/, 'the 9 in pixel digits, and its line in braille');
+    assert.match(s[1]!, /^ *$/, 'a blank row above, no border');
+    assert.match(s[2]!, /^ {3}In progress jobs +▲ 9 +Merged today/);
+    assert.match(s[4]!, /^ {3}█▀█ .*[⠀-⣿]/, 'the 9 in pixel digits, and its line in braille');
     const small = dashboard(120, 34);
     small.press('s');
-    assert.match(small.screen(), /│ In progress jobs/);
+    assert.match(small.screen(), / {3}In progress jobs/);
   });
 
   it('draw digits from half blocks', () => {
     const d = dashboard(120, 44);
-    const lines = d.app.screen().slice(4, 7).map((l) => l.slice(2, 5));
+    const lines = d.app.screen().slice(4, 7).map((l) => l.slice(3, 6));
     assert.deepEqual(lines, ['█▀█', '▀▀█', '▀▀▀']);
   });
 });

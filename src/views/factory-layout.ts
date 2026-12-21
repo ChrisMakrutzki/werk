@@ -3,7 +3,7 @@
 // and tests read both without a terminal.
 
 import { basename } from 'node:path';
-import { type Config, type Reviewer } from '../config.js';
+import { type Config } from '../config.js';
 import { firstWord } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
@@ -12,7 +12,7 @@ import type { Job, Stage } from '../types.js';
 import { age, type Live, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
 /** How a cell is drawn: `p:<profile>` in that profile's colour, `lit` for a reviewer of the current round. */
-export type Role = '' | 'text' | 'muted' | 'line' | 'frame' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | 'werk' | `p:${string}`;
+export type Role = '' | 'text' | 'muted' | 'line' | 'title' | 'lit' | 'ok' | 'bad' | 'warn' | 'you' | 'alert' | 'issue' | 'bold' | 'werk' | `p:${string}`;
 
 export interface Span {
   text: string;
@@ -30,6 +30,10 @@ export interface Box {
   /** Something is happening in it now: drawn bold. */
   lit: boolean;
   lines: Span[][];
+  /** A section in a card, as on the dashboard: no border, the title in bold on its first row with `detail` after it and `right` against the right edge, the lines under it, `PAD` in. */
+  card?: boolean;
+  detail?: Span[];
+  right?: Span[];
 }
 
 export interface Path {
@@ -59,6 +63,8 @@ export interface Diagram {
   labels: Label[];
   /** Profiles in legend order; a profile's colour is its index here. */
   profiles: string[];
+  /** The grid's columns, as the left edge and width of the boxes in them: what the tiles above line up with. */
+  columns: { x: number; w: number }[];
 }
 
 export interface FactoryInput {
@@ -101,18 +107,6 @@ export function legendProfiles(config: Config): string[] {
   return [...new Set([...used, ...Object.keys(config.agents)])];
 }
 
-function routing(r: Reviewer): string {
-  if (r.name === 'code' || r.always) return 'always';
-  const parts = [
-    ...(r.risk ? [`risk ${r.risk}`] : []),
-    ...(r.flags.length ? [`flags ${r.flags.map((f) => f.name).join(', ')}`] : []),
-    ...(r.paths.length ? [`paths ${r.paths.join(', ')}`] : []),
-    ...(r.labels.length ? [`labels ${r.labels.join(', ')}`] : []),
-    ...(r.min_diff_lines !== undefined ? [`diff ≥ ${r.min_diff_lines} lines`] : []),
-  ];
-  return parts.length ? parts.join(' · ') : 'never (no triggers)';
-}
-
 const MAX_MARKERS = 3;
 
 function capped(lines: Span[][]): Span[][] {
@@ -134,13 +128,16 @@ function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile
   if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)}`, role: tone }];
   if (usual) {
-    // Its run against the stage's usual time, full at twice that: past it gold, past twice it red.
+    // Its run against the stage's usual time, full at twice that: past it gold, past twice it red, and a ▲
+    // after the bar once it is past, so it reads without colour too.
     const ratio = (now - Date.parse(a.started)) / usual;
+    const role: Role = ratio < 1 ? tone : ratio < 2 ? 'warn' : 'bad';
     return [
       { text: `#${job.issue}`, role: 'bold' },
       { text: ` ${spin(tick)} `, role: tone },
       { text: `${age(a.started, now)} ` },
-      { text: textMeter(ratio / 2, 6), role: ratio < 1 ? tone : ratio < 2 ? 'warn' : 'bad' },
+      { text: textMeter(ratio / 2, 5), role },
+      { text: ratio < 1 ? ' ' : '▲', role },
     ];
   }
   return [
@@ -159,8 +156,9 @@ interface Ctx {
   narrow: boolean;
 }
 
+/** A box: in its colour while a job is in it (`lit`), grey while it is idle, so the eye goes to where work is. */
 function box(id: string, title: string, border: Role, lines: Span[][], w: number, lit = false): Box {
-  return { id, x: 0, y: 0, w, h: Math.max(lines.length, 1) + 2, title, border, lit, lines };
+  return { id, x: 0, y: 0, w, h: Math.max(lines.length, 1) + 2, title, border: lit ? border : 'muted', lit, lines };
 }
 
 function agentStageBox(c: Ctx, stage: 'intake' | 'spec' | 'build'): Box {
@@ -185,10 +183,8 @@ function waitMarker(j: Job): Span[] {
   return [{ text: `#${j.issue}`, role: 'bold' }, { text: ` ${unblock}`, role: 'text' }, ...(j.reason ? [{ text: ` · ${j.reason}`, role: 'muted' as Role }] : [])];
 }
 
-const GATE_MARKS = 6;
-
 function gateBox(c: Ctx): Box {
-  const { config, entries, now } = c.input;
+  const { entries, now } = c.input;
   const runs = entries.filter((e) => e.kind === 'gate');
   const pass = runs.filter((e) => e.kind === 'gate' && e.pass).length;
   const jobs = c.byStage('gate');
@@ -196,29 +192,17 @@ function gateBox(c: Ctx): Box {
     const a = c.running.find((x) => x.issue === j.issue && x.stage === 'gate');
     return a ? [{ text: `#${j.issue}`, role: 'bold' }, { text: ` ${spin(c.input.tick)} running ${age(a.started, now)}`, role: 'text' }] : [{ text: `#${j.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   });
-  return box(
-    'gate',
-    'gate',
-    'muted',
-    [
-      [{ text: shortCommand(config.gate.command), role: 'muted' }],
-      runs.length
-        ? [
-            // The last runs, oldest first, then the totals.
-            ...runs.slice(-GATE_MARKS).map((e): Span => (e.kind === 'gate' && e.pass ? { text: '✓', role: 'ok' } : { text: '✗', role: 'bad' })),
-            { text: ` ${pass}/${runs.length} passed`, role: 'muted' },
-          ]
-        : [{ text: 'no runs yet', role: 'muted' }],
-      ...capped(markers),
-    ],
-    c.bw,
-    markers.length > 0,
-  );
+  // The last runs, oldest first, as many as fit beside the totals; the command is in the box's dialog.
+  const totals = c.narrow ? ` ${pass}/${runs.length}` : ` ${pass}/${runs.length} passed`;
+  const marks = runs.slice(-Math.max(1, c.bw - 4 - totals.length)).map((e): Span => (e.kind === 'gate' && e.pass ? { text: '✓', role: 'ok' } : { text: '✗', role: 'bad' }));
+  // werk runs the gate: cyan while a job is in it, as werk's rows are on the dashboard.
+  return box('gate', 'gate', 'werk', [runs.length ? [...marks, { text: totals, role: 'muted' }] : [{ text: 'no runs yet', role: 'muted' }], ...capped(markers)], c.bw, markers.length > 0);
 }
 
 function reviewerBoxes(c: Ctx): Box[] {
   const { config, now } = c.input;
   const inReview = c.byStage('review');
+  const usual = usualTime(c.input.entries, 'review');
   return config.reviewers.map((r) => {
     const markers: Span[][] = [];
     for (const j of inReview) {
@@ -226,7 +210,7 @@ function reviewerBoxes(c: Ctx): Box[] {
       if (!pending) continue;
       const a = c.running.find((x) => x.issue === j.issue && x.stage === 'review' && x.reviewer === r.name);
       if (a) {
-        markers.push(agentMarker(j, a, now, a.profile ?? r.agent ?? '', c.narrow, c.input.tick, null, r.check !== undefined ? 'werk' : undefined));
+        markers.push(agentMarker(j, a, now, a.profile ?? r.agent ?? '', c.narrow, c.input.tick, usual, r.check !== undefined ? 'werk' : undefined));
         continue;
       }
       // Reported in this round: a valid report since the job entered review.
@@ -235,52 +219,49 @@ function reviewerBoxes(c: Ctx): Box[] {
       const failed = (j.review.failed ?? []).includes(r.name);
       markers.push([{ text: `#${j.issue}`, role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
     }
-    if (r.check !== undefined) return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, 'werk', [[{ text: shortCommand(r.check), role: 'werk' }], [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
-    const high = r.agent_high_risk ? [[{ text: `${c.narrow ? 'high: ' : 'high risk: '}${c.narrow ? profileWhat(config, r.agent_high_risk) : r.agent_high_risk}`, role: `p:${r.agent_high_risk}` as Role }]] : [];
-    // A high-risk job runs the reviewer on its other profile: colour the box by the profile of the round.
-    const profile = inReview.find((j) => (j.review.pending ?? []).includes(r.name));
-    const border = `p:${profile ? reviewerProfile(r, profile.intake) : r.agent}` as Role;
-    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, border, [[profileSpan(config, r.agent!, c.narrow)], ...high, [{ text: routing(r), role: 'muted' }], ...(r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : []), ...capped(markers)], c.bw, markers.length > 0);
+    // What runs it and, for an advisory one, that it never blocks; when it runs is in the box's dialog.
+    const advisory = r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : [];
+    if (r.check !== undefined) return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, 'werk', [[{ text: shortCommand(r.check), role: 'werk' }], ...advisory, ...capped(markers)], c.bw, markers.length > 0);
+    // A high-risk job runs the reviewer on its other profile: name and colour the box by the profile of the round.
+    const job = inReview.find((j) => (j.review.pending ?? []).includes(r.name));
+    const profile = job ? reviewerProfile(r, job.intake) : r.agent!;
+    return box(`review:${r.name}`, c.narrow ? r.name : `review ${r.name}`, `p:${profile}`, [[profileSpan(config, profile, c.narrow)], ...advisory, ...capped(markers)], c.bw, markers.length > 0);
   });
 }
 
 function mergeBox(c: Ctx): Box {
   const { config, entries, now } = c.input;
   const policy = { never: 'a person merges', 'low-risk': 'werk: low risk', always: 'werk merges' }[config.merge.auto];
-  const sub = config.merge.auto === 'never' ? 'werk waits' : config.merge.auto === 'low-risk' ? 'else a person' : 'once checks pass';
+  const byWerk = (j: Job) => config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && j.intake?.risk === 'low');
   const since = new Map<number, string>();
   for (const e of entries) if (e.kind === 'transition') since.set(e.issue, e.at);
   const markers = c.byStage('ready-to-merge').map((j): Span[] => {
     const checks = entries.findLast((e) => e.issue === j.issue && e.kind === 'checks');
     const state = checks?.kind === 'checks' ? checks.state : null;
-    return [
-      { text: `#${j.issue}`, role: 'bold' },
-      { text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' },
-      ...(state ? [{ text: ` ${{ passing: '✓', failing: '✗', pending: '◌' }[state]} checks`, role: (state === 'passing' ? 'ok' : state === 'failing' ? 'bad' : 'warn') as Role }] : []),
-    ];
+    // What it waits on, then for how long, in the dashboard's words: its CI checks while werk may merge it, else you.
+    const waits: Span = !byWerk(j) ? { text: ' ◌ you', role: 'you' } : { text: ` ${{ passing: '✓ pass', failing: '✗ fail', pending: '◌ wait' }[state ?? 'pending']}`, role: state === 'passing' ? 'ok' : state === 'failing' ? 'bad' : 'warn' };
+    return [{ text: `#${j.issue}`, role: 'bold' }, waits, ...(c.narrow ? [] : [{ text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role }])];
   });
-  return box('merge', 'merge', 'muted', [[{ text: policy }], [{ text: sub, role: 'muted' }], ...capped(markers)], c.bw, markers.length > 0);
+  // Cyan while werk is to merge a PR here, magenta while one waits on you, as on the dashboard.
+  const here = c.byStage('ready-to-merge');
+  return box('merge', 'merge', here.some((j) => !byWerk(j)) ? 'you' : 'werk', [[{ text: policy }], ...capped(markers)], c.bw, markers.length > 0);
 }
 
 function boardBox(c: Ctx): Box {
   const s = c.input.config.source;
-  const lines: Span[][] =
-    s.kind === 'github-project'
-      ? [[{ text: `${s.owner}/#${s.number}` }], [{ text: `"${s.status.ready}" → claimed`, role: 'muted' }]]
-      : [[{ text: `fixture ${s.dir}` }], [{ text: 'ready → claimed', role: 'muted' }]];
-  return box('board', 'board', 'muted', lines, c.bw);
+  return box('board', 'board', 'muted', [[{ text: s.kind === 'github-project' ? `${s.owner}/#${s.number}` : `fixture ${s.dir}` }]], c.bw);
 }
 
 // ── layout ─────────────────────────────────────────────────────────────────
 
-/** `row`: starts a new row (the build lane under the intake lane). */
-type FlowNode = ({ kind: 'box'; box: Box } | { kind: 'group'; boxes: Box[]; x: number; y: number; w: number; h: number }) & { row?: boolean };
+/** A node of the flow: a stage box, or the reviewers stacked between two rails. */
+type FlowNode = { kind: 'box'; box: Box } | { kind: 'group'; boxes: Box[]; x: number; y: number; w: number; h: number };
 
 const GAP = 3; // "──▶"
-
-function nodeWidth(n: FlowNode): number {
-  return n.kind === 'box' ? n.box.w : n.w;
-}
+/** Columns from a card's edge to its title and content; card.ts draws the dashboard's cards with it. */
+export const PAD = 3;
+/** The grid's first box: a column further in than the card's text, so a reviewer group's rail keeps off the title's column. */
+const GRID_X = PAD + 1;
 
 function nodeHeight(n: FlowNode): number {
   return n.kind === 'box' ? n.box.h : n.h;
@@ -369,116 +350,95 @@ export function layout(input: FactoryInput): Diagram {
     const m = personMarkers(c.byStage('spec-review'), now, since);
     nodes.push({ kind: 'box', box: box('spec-review', 'spec review', m.length ? 'you' : 'muted', [[{ text: 'a person approves' }], ...capped(m)], bw, m.length > 0) });
   }
-  nodes.push({ kind: 'box', box: agentStageBox(c, 'build'), row: true }, { kind: 'box', box: gateBox(c) });
+  nodes.push({ kind: 'box', box: agentStageBox(c, 'build') }, { kind: 'box', box: gateBox(c) });
   const reviewers = reviewerBoxes(c);
   nodes.push({ kind: 'group', boxes: reviewers, x: 0, y: 0, w: bw + 4, h: reviewers.reduce((n, b) => n + b.h, 0) });
   nodes.push({ kind: 'box', box: mergeBox(c) });
   const done = c.byStage('done').length;
   const rejected = c.byStage('rejected').length;
-  nodes.push({ kind: 'box', box: box('done', 'done', 'muted', [[{ text: `done ${done}`, role: done ? 'ok' : 'muted' }], [{ text: `rejected ${rejected}`, role: 'muted' }]], 14) });
+  nodes.push({ kind: 'box', box: box('done', 'done', 'muted', [[{ text: `done ${done}`, role: done ? 'ok' : 'muted' }], [{ text: `rejected ${rejected}`, role: 'muted' }]], bw) });
 
-  // Inside the frame: its border, then a column of padding.
-  const left = 2;
-  const right = W - 2;
+  // A grid, as CI pipeline graphs draw stages: the nodes split evenly over the rows, every node in a column
+  // cell bw + 4 wide (a box two in, the reviewer group's rails on the cell's edges), the columns spread so
+  // the first box starts at GRID_X and the last row's last box ends as far from the right edge. So the
+  // columns line up from row to row, the connectors between them are all one length, and the rows end level.
+  const cellW = bw + 4;
+  const minPitch = cellW + GAP - 2;
+  const span = W - 2 * GRID_X - bw; // from the first box's left edge to the last box's, as far in from each border
+  let perRow = Math.max(1, Math.min(nodes.length, Math.floor(span / minPitch) + 1));
+  perRow = Math.ceil(nodes.length / Math.ceil(nodes.length / perRow));
+  const pitch = perRow > 1 ? Math.min(Math.floor(span / (perRow - 1)), minPitch + 8) : 0;
   const paths: Path[] = [];
   const links: Link[] = [];
   /** A link for every box of `from` to every box of `to`, through the connector `via`. */
   const link = (from: FlowNode, to: FlowNode, via: [number, number][]) => {
     for (const a of nodeBoxes(from)) for (const b of nodeBoxes(to)) links.push({ from: a.id, to: b.id, points: [...exitPoints(from, a, via[0]!), ...via, ...entryPoints(to, b, via.at(-1)!)] });
   };
-  let x = left;
-  let y = 2;
-  let row: FlowNode[] = [];
+  let y = 3; // under the card's blank top row, its title and a blank row
   let rowBottom = y;
   let prev: FlowNode | null = null;
-  for (const n of nodes) {
-    const nw = nodeWidth(n);
-    if (row.length && !n.row && x + GAP + nw > right && n === nodes.at(-1) && prev?.kind === 'box' && prev.box.w >= nw) {
-      // The last box (done) that does not fit beside merge goes under it, not onto a row of its own.
-      const p = prev.box;
-      place(n, p.x, p.y + p.h + 2);
-      paths.push({ points: [[p.x + 2, p.y + p.h], [p.x + 2, p.y + p.h + 1]], arrow: true });
-      link(prev, n, [[p.x + 2, p.y + p.h], [p.x + 2, p.y + p.h + 1]]);
-      rowBottom = Math.max(rowBottom, p.y + p.h + 1 + nodeHeight(n));
-    } else if (row.length && (n.row || x + GAP + nw > right)) {
+  nodes.forEach((n, i) => {
+    const col = i % perRow;
+    const cx = col * pitch;
+    const nx = n.kind === 'box' ? cx + GRID_X : cx + GRID_X - 2;
+    if (i > 0 && col === 0) {
       // Wrap: down from the last node, left along a gap row, down into the next.
       const nextY = rowBottom + 4;
-      place(n, left, nextY);
+      place(n, nx, nextY);
       const from = ports(prev!).bottom;
       const to = ports(n).top;
       paths.push({ points: [from, [from[0], rowBottom + 2], [to[0], rowBottom + 2], to], arrow: ports(n).topArrow });
       link(prev!, n, [from, [from[0], rowBottom + 2], [to[0], rowBottom + 2], to]);
-      x = left + nw;
       y = nextY;
-      row = [n];
       rowBottom = y + nodeHeight(n) - 1;
     } else {
-      const nx = row.length ? x + GAP : x;
       place(n, nx, y);
-      if (prev && row.length) {
+      if (prev) {
         const p = ports(n);
         paths.push({ points: [ports(prev).outRight, p.inLeft], arrow: p.inArrow });
         link(prev, n, [ports(prev).outRight, p.inLeft]);
       }
-      x = nx + nw;
-      row.push(n);
       rowBottom = Math.max(rowBottom, y + nodeHeight(n) - 1);
     }
     if (n.kind === 'group') paths.push(...groupPaths(n));
     prev = n;
-  }
+  });
+  const left = GRID_X;
 
-  // The side lane: where a job waits for a person, outside the flow. A question goes back to ready once
-  // answered on the issue; anything else stuck waits for a fix and `werk resume`.
+  // The side lane: where a job waits for a person, outside the flow, as wide as the grid. Each job says what
+  // unblocks it; how to answer is in the box's dialog. With nobody waiting, one quiet line.
   const labels: Label[] = [];
-  let sy = rowBottom + 2;
-  labels.push({ x: left, y: sy, spans: [{ text: 'side lane, a person acts:', role: 'muted' }] });
-  sy += 1;
+  const sy = rowBottom + 2;
   const waiting = [...c.byStage('needs-info'), ...c.byStage('needs-human')];
-  const sideW = Math.min(right - left, 2 * Math.min(Math.max(bw, Math.floor((right - left - GAP) / 2)), 44) + GAP);
-  const you = box(
-    'needs-you',
-    'waiting on you',
-    waiting.length ? 'you' : 'muted',
-    [[{ text: 'a question to answer, or a fix then werk resume', role: 'muted' }], ...capped(waiting.map(waitMarker))],
-    sideW,
-    waiting.length > 0,
-  );
-  you.x = left;
-  you.y = sy;
-  const contentBottom = you.y + you.h;
-
   const boxes: Box[] = [];
   for (const n of nodes) boxes.push(...(n.kind === 'box' ? [n.box] : n.boxes));
-  boxes.push(you);
+  let contentBottom: number;
+  if (waiting.length) {
+    const you = box('needs-you', 'waiting on you', 'you', capped(waiting.map(waitMarker)), (perRow - 1) * pitch + bw, true);
+    you.x = left;
+    you.y = sy;
+    boxes.push(you);
+    contentBottom = you.y + you.h;
+  } else {
+    labels.push({ x: left, y: sy, spans: [{ text: 'nothing waits on you', role: 'muted' }] });
+    contentBottom = sy + 1;
+  }
 
-  // The frame: the driver and runner around the pipeline.
-  const frameH = contentBottom + 1;
-  const frame = box('frame', `driver /werk · runner ${input.runner} · concurrency ${config.concurrency}`, 'frame', [], W);
+  // The pipeline's card: its title says the driver and how many jobs run at once, the legend of profile
+  // colours sits against the right edge. It ends with its content.
+  const frameH = contentBottom;
+  const frame = box('frame', 'Pipeline', 'muted', [], W);
+  frame.card = true;
+  const profiles = legendProfiles(config);
+  frame.detail = [{ text: `/werk · concurrency ${config.concurrency}`, role: 'muted' }];
+  // Where the legend with models does not fit beside the title, it names the profiles only: the boxes name the models.
+  const legendW = (models: boolean) => profiles.reduce((n, p) => n + 5 + p.length + (models ? 1 + profileWhat(config, p).length : 0), 0) - 2;
+  const withModels = 'Pipeline '.length + frame.detail[0]!.text.length + 2 + legendW(true) <= W - 2 * PAD;
+  frame.right = profiles.flatMap((p, i): Span[] => [{ text: `${i ? '   ' : ' '}■ `, role: `p:${p}` }, { text: p, role: `p:${p}` }, ...(withModels ? [{ text: ` ${profileWhat(config, p)}`, role: 'muted' as Role }] : [])]);
   frame.h = frameH;
 
-  // Under the frame: legend, status line, log strip.
-  const profiles = legendProfiles(config);
-  let ly = frameH;
-  const legend: Span[] = [];
-  for (const p of profiles) legend.push({ text: `■ ${p} `, role: `p:${p}` }, { text: `${profileWhat(config, p)}   `, role: 'muted' });
-  labels.push({ x: 1, y: ly, spans: legend });
-  ly += 1;
-  const builders = running.filter((a) => a.stage === 'build').length;
-  const reviewing = running.filter((a) => a.stage === 'review').length;
-  const checks = jobs.filter((j) => j.stage === 'ready-to-merge' && config.merge.auto !== 'never').length;
-  const status: [string, number | string, Role][] = [
-    ['builders', `${builders}/${config.concurrency}`, builders ? `p:${config.stages.build.agent}` : 'muted'],
-    ['reviewers', reviewing, reviewing ? 'lit' : 'muted'],
-    ['gate', running.filter((a) => a.stage === 'gate').length, 'muted'],
-    ['waiting on checks', checks, checks ? 'warn' : 'muted'],
-  ];
-  labels.push({
-    x: 1,
-    y: ly,
-    spans: status.flatMap(([k, v, role]): Span[] => [{ text: `${k} `, role: 'muted' }, { text: `[${v}]`, role }, { text: '  ' }]),
-  });
-  ly += 1;
+  // Under the pipeline: the log's card, its blank top row between them.
+  const ly = frameH;
   const n = input.logLines ?? 5;
   const tail = entries.slice(-n);
   const profileOf = (e: JournalEntry): Role => {
@@ -490,11 +450,14 @@ export function layout(input: FactoryInput): Diagram {
     }
     return e.kind === 'transition' ? 'text' : 'muted';
   };
-  const log = box('log', 'log', 'muted', tail.length ? tail.map((e) => logSpans(describe(e).slice(11), profileOf(e))) : [[{ text: 'no journal entries yet', role: 'muted' }]], W);
+  const log = box('log', 'Log', 'muted', tail.length ? tail.map((e) => logSpans(describe(e).slice(11), profileOf(e))) : [[{ text: 'no journal entries yet', role: 'muted' }]], W);
   log.x = 0;
   log.y = ly;
+  log.card = true;
+  log.h = log.lines.length + 2;
 
-  return { width: W, height: log.y + log.h, boxes: [frame, ...boxes, log], paths, links, labels, profiles };
+  const columns = Array.from({ length: perRow }, (_, i) => ({ x: i * pitch + GRID_X, w: bw }));
+  return { width: W, height: log.y + log.h, boxes: [frame, ...boxes, log], paths, links, labels, profiles, columns };
 }
 
 /** A log line as spans: the time muted, the issue in the accent, the profile's name in its colour, outcomes in theirs. */
@@ -584,7 +547,19 @@ export function rasterize(d: Diagram): Raster {
       heads.push([x2, y2, x2 > x1 ? '▶' : x2 < x1 ? '◀' : y2 > y1 ? '▼' : '▲']);
     }
   }
+  const drawCard = (b: Box) => {
+    const inner = b.w - 2 * PAD;
+    let tx = b.x + PAD;
+    for (const ch of b.title) put(tx++, b.y + 1, ch, b.lit ? 'lit' : 'title', true);
+    if (b.detail) write(tx + 1, b.y + 1, b.detail, inner - (tx + 1 - b.x - PAD));
+    if (b.right) {
+      const w = b.right.reduce((n, s) => n + charWidth(s.text), 0);
+      write(b.x + b.w - PAD - w, b.y + 1, b.right, w);
+    }
+    b.lines.forEach((spans, i) => write(b.x + PAD, b.y + 2 + i, spans, inner));
+  };
   const drawBox = (b: Box) => {
+    if (b.card) return drawCard(b);
     const r = b.x + b.w - 1;
     const btm = b.y + b.h - 1;
     put(b.x, b.y, '╭', b.border, b.lit);
@@ -604,7 +579,7 @@ export function rasterize(d: Diagram): Raster {
     const room = b.w - 4;
     const shown = charWidth(title) > room ? `${[...title].slice(0, room - 2).join('')}… ` : title;
     let tx = b.x + 2;
-    for (const ch of shown) put(tx++, b.y, ch, b.lit ? (b.border === 'muted' || b.border === 'frame' ? 'lit' : b.border) : 'title', true);
+    for (const ch of shown) put(tx++, b.y, ch, b.lit ? (b.border === 'muted' ? 'lit' : b.border) : 'title', true);
     b.lines.forEach((spans, i) => {
       if (b.y + 1 + i >= btm) return;
       const text = spans.map((s) => s.text).join('');
@@ -624,7 +599,7 @@ export function rasterize(d: Diagram): Raster {
       } else write(b.x + 2, b.y + 1 + i, spans, max);
     });
   };
-  // The frame first (it clears its inside), then connectors, then the boxes over them.
+  // The pipeline section first, then connectors, then the boxes over them.
   d.boxes.filter((b) => b.id === 'frame').forEach(drawBox);
   for (let y = 0; y < d.height; y++) for (let x = 0; x < d.width; x++) if (mask[y]![x]) put(x, y, LINE[mask[y]![x]!] ?? '┼', 'line');
   for (const [x, y, ch] of heads) put(x, y, ch, 'line');
