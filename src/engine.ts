@@ -1139,6 +1139,10 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
 
     if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no result to report yet'));
 
+    const isCheck = opts.reviewer !== undefined && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined;
+    const late = opts.reviewer !== undefined && !opts.failed && !isCheck && (job.review.counted ?? []).includes(opts.reviewer) && !(job.stage === 'review' && (job.review.pending ?? []).includes(opts.reviewer));
+    if (late) return reportCounted(ctx, job, opts, opts.reviewer!);
+
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
       if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
       refuseNonRegularPrompt(ctx, job, job.stage);
@@ -1168,10 +1172,6 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       if (after.held) noteHeld(ctx, after);
       return { issue: n, stage: after.stage };
     }
-
-    const isCheck = opts.reviewer !== undefined && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined;
-    const late = opts.reviewer !== undefined && !opts.failed && !isCheck && (job.review.counted ?? []).includes(opts.reviewer) && !(job.stage === 'review' && (job.review.pending ?? []).includes(opts.reviewer));
-    if (late) return reportCounted(ctx, job, opts, opts.reviewer!);
 
     if (job.stage === 'review') {
       if (isCheck) throw new UsageError(checkReviewerMessage(opts.reviewer!));
