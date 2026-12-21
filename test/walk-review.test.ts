@@ -266,6 +266,67 @@ describe('a late reviewer report', () => {
   });
 });
 
+describe('a late reviewer report after a round that sent the job back to build', () => {
+  let saved: string;
+  before(() => {
+    saved = root;
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-late-build-'));
+    mkdirSync(join(root, '.werk'));
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+    addIssue(7, 'ready');
+    writeFileSync(join(fixture(), 'changed', '7.txt'), 'src/ui/button.tsx\n');
+  });
+  after(() => {
+    rmSync(root, { recursive: true, force: true });
+    root = saved;
+  });
+
+  it('counts the second reviewer, keeps its session for the next round, and rejects a repeat', () => {
+    let [a] = ok('next');
+    write(a.result_file, { verdict: 'accept', type: 'feature', slug: 'dark-mode', risk: 'low', flags: [] });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { spec_markdown: '# Spec' });
+    ok('report', '7');
+    [a] = ok('next');
+    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    ok('report', '7');
+    assert.equal(ok('gate', '7').stage, 'review');
+    const [code, ux] = ok('next');
+    assert.deepEqual([code.reviewer, ux.reviewer], ['code', 'ux']);
+    ok('started', '7', '--reviewer', 'code');
+    ok('started', '7', '--reviewer', 'ux');
+    const must = { file: 'src/ui/button.tsx', line: 4, severity: 'must', summary: 'fix this' };
+    write(code.result_file, { verdict: 'changes', findings: [must] });
+    write(ux.result_file, { verdict: 'changes', findings: [must] });
+    assert.equal(ok('report', '7', '--reviewer', 'code').stage, 'build');
+    const state = join(root, '.werk', 'state', '7.json');
+    const entries = () => (ok('log', '7') as any[]).length;
+    const before = entries();
+    const late = ok('report', '7', '--reviewer', 'ux', '--session', 'rev-ux', '--tokens', '500');
+    assert.equal(late.counted, true);
+    assert.equal(late.stage, 'build');
+    assert.equal(JSON.parse(readFileSync(state, 'utf8')).stage, 'build');
+    const reports = (ok('log', '7') as any[]).filter((e) => e.kind === 'report' && e.reviewer === 'ux');
+    assert.equal(reports.length, 1);
+    assert.deepEqual(
+      [reports[0].valid, reports[0].counted, reports[0].session, reports[0].usage],
+      [true, true, 'rev-ux', { tokens: 500, source: 'driver' }],
+    );
+    assert.equal(entries(), before + 1);
+    assert.equal(werk('report', '7', '--reviewer', 'ux').code, 2);
+    assert.equal(entries(), before + 1, 'nothing new is journaled');
+    [a] = ok('next');
+    assert.equal(a.stage, 'build');
+    write(a.result_file, { verdict: 'done', pr_title: 'Add dark mode', pr_body: 'Adds a toggle.' });
+    ok('report', '7');
+    assert.equal(ok('gate', '7').stage, 'review');
+    assert.equal(ok('next').find((x: any) => x.reviewer === 'ux')?.session, 'rev-ux');
+  });
+});
+
 describe('review findings in the journal', () => {
   const entries = () => ok('log', '40') as any[];
   const kinds = () => entries().map((e) => (e.kind === 'transition' ? `${e.from} > ${e.to}` : e.kind === 'finding' ? `finding ${e.reviewer} ${e.to}` : e.kind));
