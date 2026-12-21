@@ -143,55 +143,61 @@ To run without a session, use `werk run` (`werk run --only 42` for one issue); s
 | `werk resume <issue> [--answer <text>]` | Takes a job out of `needs-human`, counters reset. `--answer` (only for a job that left `build`) is the person's answer to the question the builder stopped with: the build prompt carries the question, the answer and the feedback the builder was working from (findings, gate log, conflict or behind return), and `werk run` continues the builder's session with it. A result file the agent wrote while the job waited is kept, so the next `werk next` hands the action out with it present and the driver reports it instead of rerunning the agent; older result files are removed. |
 | `werk drop <issue> [--dry-run]` | Removes the job's sandbox container, volume and env files (when a profile has a sandbox; `--dry-run` lists `remove container werk-<repo>-<n>`), then the worktree and state; leaves the issue, PR and branch alone. |
 | `werk log [<issue>] [--since <duration\|time>] [--stats]` | The journal, oldest first: claims, issues held back by a dependency or by `limits.awaiting_review`, and jobs held back by overlapping files (`waiting`), transitions, effects (push, PR, merge, worktrees), agent starts and reports, gate runs, reproduction checks (`repro`), mutation runs (`mutation`), CI checks seen while waiting to merge, every review finding (`finding`: sent to the builder, or left on the PR), refusals to run git (`git-config`), and agents werk stopped for stalling or looping (`stopped`). `--stats`: time per stage, builds, gate runs, review rounds and tokens per job, tokens per stage and per model, review findings per reviewer and severity (addressed, not addressed, unknown, outside diff), merged jobs by review rounds and by gate runs with how many needed a later fix (`fixed later`: a `Revert` commit on `origin/<default>` names the job's PR as `#<pr>`, or an issue or PR created after the merge, other than the job's own PR, says `Fixes #N` or `Follow-up to #N` for the job's issue or PR; `--json` lists each with why under `outcomes.fixed`), merges per day. `--since` takes a duration (`90s`, `20m`, `1h`), a date (`2026-12-12`, local midnight), a date-time with `T` or a space as printed here (`2026-12-12T21:04`, `2026-12-12 22:15:13`), or one with `Z` or an offset (`2026-12-12T09:30:00Z`); without an offset it is local time. `werk status --since` takes the same forms. |
-| `werk dashboard [<dir>...]` | Live in the terminal: in a terminal 40 rows or taller, tiles on top (jobs in progress, merged today, lead time, tokens today, gate pass rate, each in big digits with its change and history); jobs (row colour says who acts next: an agent, werk or a person; a row lights up when its job moves), the board's stages, the last day's moves (two hours a bar), running agents with their model, run time against the stage's usual time and last tool call, and the journal. Enter or a click shows a job's detail with its spec rendered, `o` opens its PR, `l` its gate log, `/` filters jobs and log, `s` shows stats (time per stage, activity, merges), `f` finished jobs, `?` the keys; the wheel scrolls. With folders (`werk dashboard ~/projects/*`), a tab for each that has `.werk/config.toml`, switched with `[` `]` or `1`–`9`. Read-only. |
-| `werk factory [<dir>...] [--print [--width <cols>]]` | The pipeline drawn from the config: board → intake → spec (→ spec review) → build → gate → a box per reviewer with its routing (an advisory reviewer's box says `advisory`) → merge, with one side lane for jobs waiting on you (needs-info: answer the question; needs-human: fix, then `werk resume`), each agent box showing its profile and model or command, in one colour per profile. On top, live: jobs in their stage's box, running agents with time (a builder with a bar against its stage's usual time), this round's reviewers lit, the gate's last runs, a status line and the latest journal lines. A job that changes stage travels along the connectors, and boxes with an agent at work pulse. A click on a box shows its setup and record (profile, usual time, tokens a run, who is in it); a click on a job shows its detail, where `t` traces its way through the pipeline with the time it spent in each box. From 40 rows, the dashboard's tiles sit on top. `--print` writes it once as plain text. With folders, like the dashboard, a tab for each that has `.werk/config.toml` (with `--print`, a section each). Read-only. |
+| `werk dashboard [<dir>...]` | Live in the terminal, each section under its title, without borders: in a terminal 40 rows or taller, tiles on top (jobs in progress, merged today, lead time, tokens today, gate pass rate, each in big digits with its change and history); jobs (row colour says who acts next: an agent, werk or a person; a row lights up when its job moves), the board's stages, the last day's moves (two hours a bar), running agents with their model, run time against the stage's usual time (a `▲` once past it) and last tool call, and the journal. Enter or a click shows a job's detail with its spec rendered, `o` opens its PR, `l` its gate log, `/` filters jobs and log, `s` shows stats (time per stage, activity, merges), `f` finished jobs, `?` the keys; the wheel scrolls. With folders (`werk dashboard ~/projects/*`), a tab for each that has `.werk/config.toml`, switched with `[` `]` or `1`–`9`. Read-only. |
+| `werk factory [<dir>...] [--print [--width <cols>]]` | The pipeline drawn from the config on a grid of even rows and aligned columns: board → intake → spec (→ spec review) → build → gate → a box per reviewer (an advisory reviewer's box says `advisory`) → merge → done, with a side lane for jobs waiting on you, each naming what unblocks it (one quiet line when none waits). Each agent box names its profile and model, or its command; the card's title row carries the driver and `concurrency`, and against its right edge the legend of profile colours. A box is grey while idle; with a job in it, it takes its profile's colour, cyan where werk acts (the gate, a merge werk makes, a check reviewer) and magenta where it waits on you, as the dashboard colours its rows. On top, live: jobs in their stage's box, running agents with time and a bar against the stage's usual time (a `▲` after it once past), this round's reviewers lit, the gate's last runs, what a PR in merge waits on (its checks, `✓ pass`, `◌ wait` or `✗ fail`, or `you`), and the latest journal lines. Setup that does not change during a run (a reviewer's triggers and high-risk profile, the gate command, the runner) is in the box's detail. A job that changes stage travels along the connectors, and boxes with an agent at work pulse. Above it, the dashboard's header row (project, counts, the last day's activity, who acts in which colour). A click on a box, or `tab`/`shift+tab` to it and `enter`, shows its setup and record (profile, triggers, usual time, tokens a run, who is in it); the focused box has a `▸` before its title and `esc` drops the focus. A click on a job shows its detail, where `t` traces its way through the pipeline with the time it spent in each box. From 40 rows, the dashboard's tiles sit on top, one over each column of the grid. `?` lists the keys and colours. `--print` writes it once as plain text. With folders, like the dashboard, a tab for each that has `.werk/config.toml` (with `--print`, a section each). Read-only. |
 
 All take `--json` and `-C <dir>`. werk finds the project from `-C <dir>` or the working directory: the nearest folder upwards with `.werk/config.toml`, and from inside a job's worktree (a linked git worktree), the main checkout. The journal is `.werk/state/journal.jsonl`, one JSON object per line, only ever appended. Exit codes: 0 done, 1 a step failed, 2 usage or an invalid result.
 
 ### Watching it work
 
-`werk dashboard` and `werk factory` show a run while `/werk` or `werk run` works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with a command-profile reviewer, during a run: one builder waits on a person, two reviewers run, a PR waits for its checks. `werk factory --print --width 100` gives the same as text:
+`werk dashboard` and `werk factory` show a run while `/werk` or `werk run` works; both only read werk's state and journal, so they run in any terminal beside it and change nothing. The factory view draws the pipeline from `.werk/config.toml`, here a project with spec approval and four reviewers, during a run: a spec waits for approval, one builder runs, the security reviewer runs while `code` has reported, a PR waits for its checks, two jobs wait on a person. The stages sit on a grid, as CI pipeline graphs draw them: the rows split the stages evenly and the columns line up from row to row. `werk factory --print --width 120` gives the same as text:
 
 ```text
-╭─ driver /werk · runner auto → plain, wt on PATH · concurrency 3 ─────────────────────────────────╮
-│                                                                                                  │
-│ ╭─ board ──────────╮   ╭─ intake ─────────╮   ╭─ spec ───────────╮                               │
-│ │ ChrisMakrutzki/… │──▶│ strong · sonnet  │──▶│ strong · sonnet  │                               │
-│ │ "Ready" → claim… │   │ #10 ◌ queued     │   │ #11 ◌ queued     │                               │
-│ ╰──────────────────╯   ╰──────────────────╯   ╰──────────────────╯                               │
-│                                                         │                                        │
-│   ┌─────────────────────────────────────────────────────┘                                        │
-│   ▼                                                                                              │
-│ ╭─ build ──────────╮   ╭─ gate ───────────╮     ╭─ review code ────╮     ╭─ merge ──────────╮    │
-│ │ strong · sonnet  │──▶│ gate.sh          │───┬▶│ fast · haiku     │─┬──▶│ werk merges      │    │
-│ │ #13 7m ● running │   │ pass 0 fail 0    │   │ │ high risk: bala… │ │   │ once checks pass │    │
-│ ╰──────────────────╯   │ #14 ◌ queued     │   │ │ always           │ │   │ #16 1h10m        │    │
-│                        ╰──────────────────╯   │ │ #15 3m ● running │ │   ╰──────────────────╯    │
-│                                               │ ╰──────────────────╯ │     │                     │
-│                                               │ ╭─ review tests ───╮ │     ▼                     │
-│                                               └▶│ stub · stub-rev… │─┘   ╭─ done ─────╮          │
-│                                                 │ paths **/*.test… │     │ done 1     │          │
-│                                                 │ #15 2m ● running │     │ rejected 1 │          │
-│                                                 ╰──────────────────╯     ╰────────────╯          │
-│                                                                                                  │
-│ side lane, a person acts:                                                                        │
-│ ╭─ waiting on you ─────────────────────────────────────────────────────────────────────────╮     │
-│ │ a question to answer, or a fix then werk resume                                          │     │
-│ │ #17 answer, card to ready                                                                │     │
-│ │ #18 werk resume 18 · gate failed 3 times                                                 │     │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────╯     │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
- ■ strong sonnet   ■ fast haiku   ■ balanced sonnet   ■ stub stub-review.sh
- builders [1/3]  reviewers [2]  gate [0]  waiting on checks [1]
-╭─ log ────────────────────────────────────────────────────────────────────────────────────────────╮
-│ 11:10:00  #20  ready → rejected [claim]                                                          │
-│ 11:48:00  #13  started build: profile strong, model sonnet, session block:abc                    │
-│ 11:57:00  #15  started review (code): profile fast, model haiku                                  │
-│ 11:58:00  #15  started review (tests): profile stub, command stub-review.sh                      │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+   Pipeline /werk · concurrency 2                                        ■ fast haiku   ■ strong opus   ■ codex codex
+
+    ╭─ board ───────────╮             ╭─ intake ──────────╮             ╭─ spec ────────────╮
+    │ fixture fixture   │────────────▶│ fast · haiku      │────────────▶│ strong · opus     │
+    ╰───────────────────╯             │ #10 ◌ queued      │             │ #11 ◌ queued      │
+                                      ╰───────────────────╯             ╰───────────────────╯
+                                                                                  │
+      ┌───────────────────────────────────────────────────────────────────────────┘
+      ▼
+    ╭─ spec review ─────╮             ╭─ build ───────────╮             ╭─ gate ────────────╮
+    │ a person approves │────────────▶│ codex · codex     │────────────▶│ no runs yet       │
+    │ #12 1h30m         │             │ #13 ● 12m ██▊░░▲  │             │ #14 ◌ queued      │
+    ╰───────────────────╯             ╰───────────────────╯             ╰───────────────────╯
+                                                                                  │
+  ┌───────────────────────────────────────────────────────────────────────────────┘
+  │
+  │ ╭─ review code ─────╮             ╭─ merge ───────────╮             ╭─ done ────────────╮
+  ├▶│ fast · haiku      │─┬──────────▶│ werk: low risk    │────────────▶│ done 1            │
+  │ │ #15 ✓ reported    │ │           │ #16 ◌ wait 1h10m  │             │ rejected 1        │
+  │ ╰───────────────────╯ │           ╰───────────────────╯             ╰───────────────────╯
+  │ ╭─ review ux ───────╮ │
+  ├▶│ strong · opus     │─┤
+  │ ╰───────────────────╯ │
+  │ ╭─ review security ─╮ │
+  ├▶│ strong · opus     │─┤
+  │ │ #15 ● 2m █▎░░░    │ │
+  │ ╰───────────────────╯ │
+  │ ╭─ review tests ────╮ │
+  └▶│ codex · codex     │─┘
+    ╰───────────────────╯
+
+    ╭─ waiting on you ──────────────────────────────────────────────────────────────────────╮
+    │ #17 answer, card to ready                                                             │
+    │ #18 werk resume 18 · gate failed 3 times                                              │
+    ╰───────────────────────────────────────────────────────────────────────────────────────╯
+
+   Log
+   11:10:00  #20  ready → rejected [claim]
+   11:48:00  #13  started build: profile strong, model opus, session block:abc
+   11:57:00  #15  started review (code): profile fast, model haiku
+   11:58:00  #15  started review (security): profile strong, model opus
+   11:59:00  #15  report review (code): valid; waiting for security
 ```
 
-A check reviewer's box shows its command in werk's own colour (cyan) instead of a profile's; it adds nothing to the legend. In the terminal each profile has its colour, on its boxes, legend and log lines, and the reviewers of the current round are drawn bold. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard.
+A check reviewer's box shows its command in werk's own colour (cyan) instead of a profile's; it adds nothing to the legend. In the terminal each profile has its colour, on its model names, legend and log lines, and on the border of a box while a job is in it; idle boxes are grey, and the reviewers of the current round are drawn bold. No profile is white, so no idle box reads as lit. The colours are the terminal's own 16, so they follow its theme: profiles take the bright tones, status the full ones (green done, red failed, gold pending), and magenta marks what waits on you, as on the dashboard. Its sections (Pipeline, Log) are headed as the dashboard's are: the title in bold, no border.
 
 ## Config
 

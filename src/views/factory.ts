@@ -11,20 +11,20 @@ import { StateStore } from '../state.js';
 import { duration } from '../stats.js';
 import type { Job, Stage } from '../types.js';
 import { formatTokens } from '../usage.js';
-import { drawJobDetail, drawScrollDialog, TILES_FROM } from './dashboard.js';
+import { drawJobDetail, drawProjectHeader, drawScrollDialog, TILES_FROM } from './dashboard.js';
 import { type Box, type Diagram, type FactoryInput, layout, type Link, type Raster, rasterize, type Role, toText } from './factory-layout.js';
 import { type LiveProject, startLive } from './live.js';
 import { busy, journalStats, kpis, type Live, MOUSE, runningAgents, type Snapshot, SPIN_MS } from './model.js';
 import { drawTabBar, type MultiUi, tabKey } from './tabs.js';
 import { ACTOR_STYLE, ANSI, NEON } from './theme.js';
-import { drawTiles, TILE_ROWS } from './tiles.js';
+import { drawTiles, TILE_CARD_ROWS } from './tiles.js';
 
 /**
  * Colours for profiles, by their place in the legend: terminal palette entries, so they follow its theme. The
- * bright (in Hot Neon, pastel) tones and bright white, so they don't read as status, which keeps the full tones:
- * green done, red failed, gold pending, magenta you.
+ * bright (in Hot Neon, pastel) tones, so they don't read as status, which keeps the full tones: green done, red
+ * failed, gold pending, magenta you. No white: a white box would read as one that is lit.
  */
-const PALETTE = [12, 14, 15, 13, 10, 11, 9, 4, 6] as const;
+const PALETTE = [12, 14, 10, 13, 11, 9, 4, 6] as const;
 
 /** Each palette colour's other tone, bright for normal and normal for bright: what a pulsing border swaps to. */
 const OTHER_TONE: Record<number, number> = { 1: 9, 2: 10, 3: 11, 4: 12, 5: 13, 6: 14, 7: 15, 8: 7, 9: 1, 10: 2, 11: 3, 12: 4, 13: 5, 14: 6, 15: 7 };
@@ -37,7 +37,6 @@ export function roleStyle(role: Role, profiles: string[], frame: Frame): StyleIn
   switch (role) {
     case 'muted':
     case 'line':
-    case 'frame':
       return frame.theme.muted;
     case 'title':
     case 'bold':
@@ -113,6 +112,10 @@ export interface FactoryUi {
   box?: string | null;
   /** The job whose way through the pipeline is lit. */
   trace?: number | null;
+  /** The box the keyboard is on: tab moves it, enter opens it. */
+  focus?: string | null;
+  /** The keys and colours dialog. */
+  help?: boolean;
   /** Each job's stage when last drawn, to see it move; unset before the first draw. */
   seen?: Map<number, Stage>;
   moves?: Move[];
@@ -131,8 +134,13 @@ export function factoryKeys(key: Key, ui: FactoryUi, height: number, rows: numbe
     quit();
     return true;
   }
-  if (key.name === 'escape' && ui.trace != null) {
-    ui.trace = null;
+  if (key.name === 'char' && key.text === '?') {
+    ui.help = true;
+    return true;
+  }
+  if (key.name === 'escape' && (ui.trace != null || ui.focus != null)) {
+    if (ui.trace != null) ui.trace = null;
+    else ui.focus = null;
     return true;
   }
   const wheel = key.mouse?.action === 'scroll-up' ? -WHEEL_ROWS : key.mouse?.action === 'scroll-down' ? WHEEL_ROWS : undefined;
@@ -370,7 +378,7 @@ function drawTrace(frame: Frame, t: FactoryTab, area: Rect, top: number): void {
 }
 
 /** What a click on box `id` shows: how it is set up, how it has done, and who is in it. */
-export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
+export function boxLines(s: Snapshot, d: Diagram, id: string, runner?: string): string[] {
   const c = s.config;
   const st = journalStats(s.entries);
   const out: string[] = [];
@@ -416,6 +424,7 @@ export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
   } else if (id === 'board') {
     const src = c.source;
     out.push(src.kind === 'github-project' ? `${src.owner}, project ${src.number}, "${src.status.ready}" is ready` : `fixture ${src.dir}`, `${c.concurrency} jobs at once`);
+    if (runner) out.push(`worktrees: runner ${runner}`);
   } else if (id === 'done') {
     out.push(`${st.merges.reduce((n, m) => n + m.by_person + m.by_werk, 0)} merged (${st.merges.reduce((n, m) => n + m.by_werk, 0)} by werk)`);
   } else if (id === 'spec-review') timing(id);
@@ -434,25 +443,62 @@ export function boxLines(s: Snapshot, d: Diagram, id: string): string[] {
   return out;
 }
 
+const HELP = [
+  `${'tab shift+tab'.padEnd(18)}move between the boxes`,
+  `${'enter'.padEnd(18)}the focused box's detail: its setup, record and who is in it`,
+  `${'click'.padEnd(18)}a job: its detail; a box: its detail; a tab: that project`,
+  `${'t'.padEnd(18)}in a job's detail: trace its way through the pipeline`,
+  `${'↑ ↓ PgUp PgDn'.padEnd(18)}scroll`,
+  `${'[ ] 1-9'.padEnd(18)}switch project`,
+  `${'esc'.padEnd(18)}close a dialog, clear the trace, drop the focus`,
+  `${'q'.padEnd(18)}quit`,
+  '',
+  'Box colours: a profile\'s while an agent has a job in it, cyan where werk acts (the gate, a merge werk',
+  'makes, a check reviewer), magenta where a job waits on you; grey while idle.',
+  'A bar is a run against its stage\'s usual time, full at twice it; ▲ once past it.',
+  '',
+  'The factory changes nothing; resume, drop and approvals stay CLI commands.',
+];
+
+/** The boxes tab moves through, in the flow's order. */
+function focusable(d: Diagram): Box[] {
+  return d.boxes.filter((b) => !b.card);
+}
+
+/** The focused box: its border in the accent and a ▸ before its title, so it shows without colour too. */
+function drawFocus(frame: Frame, t: FactoryTab, area: Rect, top: number): void {
+  const b = t.ui.focus ? t.diagram!.boxes.find((x) => x.id === t.ui.focus) : undefined;
+  if (!b) return;
+  const style = { fg: ANSI.accent, bold: true };
+  paintBorder(frame, area, top, b, style);
+  const at = onScreen(area, top, b.x + 1, b.y);
+  if (at) setCell(frame.cells, at[0], at[1], '▸'.codePointAt(0)!, frame.styles.style(style));
+}
+
 /** Draws the current project's factory, under a tab bar when there are several. Returns its area's height. */
 export function drawFactories(frame: Frame, tabs: FactoryTab[], multi: MultiUi): number {
-  const whole = drawTabBar(frame, tabs.map((t) => t.project), multi);
+  const below = drawTabBar(frame, tabs.map((t) => t.project), multi);
   const t = tabs[multi.current]!;
   const ui = t.ui;
-  // The tiles on top where the terminal is tall enough, as on the dashboard.
+  // The dashboard's header row: the project, its counts, the last day and who acts in which colour.
+  drawProjectHeader(frame, { ...below, rows: 1 }, { snap: t.project.snap, live: t.project.live });
+  const whole: Rect = { ...below, y: below.y + 1, rows: below.rows - 1 };
+  // The tiles on top where the terminal is tall enough, as on the dashboard, one over each column of the grid.
   let area = whole;
-  if (whole.rows >= TILES_FROM) {
-    drawTiles(frame, { x: whole.x + 2, y: whole.y + 1, columns: whole.columns - 4, rows: TILE_ROWS }, kpis(t.project.snap));
-    area = { ...whole, y: whole.y + TILE_ROWS + 2, rows: whole.rows - TILE_ROWS - 2 };
-  }
   const d = layout(factoryInput(t.project.snap, t.project.live, t.project.runner, area.columns, ui.tick));
+  if (below.rows >= TILES_FROM) {
+    drawTiles(frame, { x: whole.x, y: whole.y, columns: whole.columns, rows: TILE_CARD_ROWS }, kpis(t.project.snap), d.columns);
+    area = { ...whole, y: whole.y + TILE_CARD_ROWS, rows: whole.rows - TILE_CARD_ROWS };
+  }
   t.diagram = d;
   t.last = rasterize(d);
   t.area = area;
   noteMoves(frame, ui, t.project.snap.jobs, d);
   ui.top = Math.min(ui.top, Math.max(0, t.last.height - (area.rows - 1)));
-  drawRaster(frame, t.last, ui.top, area, [...(tabs.length > 1 ? [['[ ]', 'project'] as [string, string]] : []), ['click', 'job or box']]);
+  if (ui.focus && !d.boxes.some((b) => b.id === ui.focus)) ui.focus = null;
+  drawRaster(frame, t.last, ui.top, area, [...(tabs.length > 1 ? [['[ ]', 'project'] as [string, string]] : []), ['tab', 'box'], ['enter', 'detail'], ['click', 'job or box'], ['?', 'help']]);
   drawPulse(frame, t, area, ui.top);
+  drawFocus(frame, t, area, ui.top);
   drawTrace(frame, t, area, ui.top);
   drawMoves(frame, t, area, ui.top);
 
@@ -465,7 +511,8 @@ export function drawFactories(frame: Frame, tabs: FactoryTab[], multi: MultiUi):
     return true;
   });
   const box = ui.box ? d.boxes.find((b) => b.id === ui.box) : undefined;
-  drawScrollDialog(frame, 'box', box?.title ?? '', box !== undefined, box ? boxLines(t.project.snap, d, box.id) : [], () => (ui.box = null), undefined, true);
+  drawScrollDialog(frame, 'box', box?.title ?? '', box !== undefined, box ? boxLines(t.project.snap, d, box.id, t.project.runner) : [], () => (ui.box = null), undefined, true);
+  drawScrollDialog(frame, 'help', 'keys', ui.help === true, HELP, () => (ui.help = false), undefined, true);
   return area.rows;
 }
 
@@ -486,16 +533,35 @@ function click(t: FactoryTab, key: Key): boolean {
       return true;
     }
   }
-  const b = diagram.boxes.find((bx) => bx.id !== 'frame' && bx.id !== 'log' && x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h);
+  const b = diagram.boxes.find((bx) => !bx.card && x >= bx.x && x < bx.x + bx.w && y >= bx.y && y < bx.y + bx.h);
   if (!b) return false;
   t.ui.box = b.id;
+  t.ui.focus = b.id;
   return true;
+}
+
+/** Tab and shift+tab move the focus through the boxes in the flow's order; enter opens the focused box. */
+function focusKeys(t: FactoryTab, key: Key): boolean {
+  if (!t.diagram) return false;
+  if (key.name === 'tab') {
+    const list = focusable(t.diagram);
+    if (!list.length) return true;
+    const at = list.findIndex((b) => b.id === t.ui.focus);
+    const next = at < 0 ? (key.shift ? list.length - 1 : 0) : (at + (key.shift ? -1 : 1) + list.length) % list.length;
+    t.ui.focus = list[next]!.id;
+    return true;
+  }
+  if (key.name === 'enter' && t.ui.focus) {
+    t.ui.box = t.ui.focus;
+    return true;
+  }
+  return false;
 }
 
 export function factoriesKeys(key: Key, tabs: FactoryTab[], multi: MultiUi, rows: number, quit: () => void): boolean {
   if (tabKey(key, tabs.length, multi)) return true;
   const t = tabs[multi.current]!;
-  if (click(t, key)) return true;
+  if (click(t, key) || focusKeys(t, key)) return true;
   return factoryKeys(key, t.ui, t.last?.height ?? 0, rows, quit);
 }
 
