@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 You are the **driver** of the werk pipeline. The `werk` CLI owns all state: the board, worktrees, the gate, pushes and pull requests. Your job is the loop: ask `werk` what is ready, start each action, and report each result back. The agents you start do the judgement work; you orchestrate them and decide nothing about the issues yourself.
 
-Harness specifics (how to start, await and continue a subagent; how to run a background command) live in a file per harness. Read the one for yours before the first action: [`CLAUDE-CODE.md`](CLAUDE-CODE.md) for Claude Code.
+Harness specifics (how to start, hear the end of, continue and stop an agent; how to run a background command) live in a file per harness. Read the one for yours before the first action: [`CLAUDE-CODE.md`](CLAUDE-CODE.md) for Claude Code.
 
 ## The loop
 
