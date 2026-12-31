@@ -136,8 +136,8 @@ describe('StateStore.exchangeDir', () => {
     mkdirSync(hostDir);
     symlinkSync(hostDir, join(worktree, '.werk-job'));
     const store = new StateStore(dir);
-    assert.throws(() => store.exchangeDir(7, worktree), new Error(`${join(worktree, '.werk-job')} is not a directory`));
-    assert.throws(() => store.promptFile(7, 'build', undefined, worktree), /is not a directory/);
+    assert.throws(() => store.exchangeDir({ issue: 7 }, worktree), new Error(`${join(worktree, '.werk-job')} is not a directory`));
+    assert.throws(() => store.promptFile({ issue: 7 }, 'build', undefined, worktree), /is not a directory/);
     assert.deepEqual(readdirSync(hostDir), []);
   });
 
@@ -145,15 +145,15 @@ describe('StateStore.exchangeDir', () => {
     const worktree = join(dir, 'wt');
     mkdirSync(worktree);
     const store = new StateStore(dir);
-    store.exchangeDir(7, worktree);
+    store.exchangeDir({ issue: 7 }, worktree);
     const hostDir = join(outside, 'host');
     mkdirSync(hostDir);
     writeFileSync(join(hostDir, 'build.result.json'), '{}');
     rmSync(join(worktree, '.werk-job'), { recursive: true });
     symlinkSync(hostDir, join(worktree, '.werk-job'));
-    assert.throws(() => store.exchangeDir(7, worktree), /is not a directory/);
-    assert.throws(() => store.promptFile(7, 'build', undefined, worktree), /is not a directory/);
-    assert.throws(() => store.resultFile(7, 'build', undefined, worktree), /is not a directory/);
+    assert.throws(() => store.exchangeDir({ issue: 7 }, worktree), /is not a directory/);
+    assert.throws(() => store.promptFile({ issue: 7 }, 'build', undefined, worktree), /is not a directory/);
+    assert.throws(() => store.resultFile({ issue: 7 }, 'build', undefined, worktree), /is not a directory/);
     assert.throws(() => store.clearResults(7, 'build', worktree), /is not a directory/);
     assert.deepEqual(readdirSync(hostDir), ['build.result.json']);
   });
@@ -162,8 +162,8 @@ describe('StateStore.exchangeDir', () => {
     const worktree = join(dir, 'wt');
     mkdirSync(worktree);
     const store = new StateStore(dir);
-    const d = store.exchangeDir(7, worktree);
+    const d = store.exchangeDir({ issue: 7 }, worktree);
     assert.ok(lstatSync(d).isDirectory());
-    assert.equal(store.exchangeDir(7, worktree), d);
+    assert.equal(store.exchangeDir({ issue: 7 }, worktree), d);
   });
 });

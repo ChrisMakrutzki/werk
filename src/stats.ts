@@ -1,7 +1,7 @@
 // `werk log --stats`: first run metrics from the journal. Time per stage, gate runs and review rounds per
 // job, merges per day. Pure: entries in, numbers out.
 
-import type { JournalEntry } from './journal.js';
+import { type IssueEntry, isIssueEntry, type JournalEntry } from './journal.js';
 import { issueRef, STAGE_KIND, type Stage } from './types.js';
 import { formatTokens } from './usage.js';
 
@@ -113,7 +113,7 @@ function day(iso: string): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): Outcomes | { error: string } {
+function outcomes(entries: IssueEntry[], jobs: JobStat[], fixes: LaterFixes): Outcomes | { error: string } {
   if ('error' in fixes) return fixes;
   const done = new Map<number, string>();
   const prs = new Map<number, number>();
@@ -155,7 +155,7 @@ function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): 
   return { by_review_rounds: rows(byRounds), by_gate_runs: rows(byGates), fixed };
 }
 
-function recurring(entries: JournalEntry[]): Recurring {
+function recurring(entries: IssueEntry[]): Recurring {
   const files = new Map<string, RecurringFile>();
   const lanes = new Map<string, Set<number>>();
   const failed = new Map<string, { issue: number; kind: 'gate' | 'check'; name: string; failures: number }>();
@@ -193,7 +193,8 @@ function recurring(entries: JournalEntry[]): Recurring {
   };
 }
 
-export function stats(entries: JournalEntry[], fixes?: LaterFixes): Stats {
+export function stats(all: JournalEntry[], fixes?: LaterFixes): Stats {
+  const entries = all.filter(isIssueEntry);
   const jobs = new Map<number, JobStat & { entered: string | null; claimed: string | null }>();
   const job = (issue: number) => {
     let j = jobs.get(issue);

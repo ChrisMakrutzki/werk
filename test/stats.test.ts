@@ -308,3 +308,12 @@ describe('log --stats recurring', () => {
     for (const h of ['Recurring findings per file', 'Recurring findings per reviewer', 'Repeated failures']) assert.match(t, new RegExp(`${h}[^\\n]*\\n {2}none yet`));
   });
 });
+
+describe('routine entries', () => {
+  const routine = (min: number, ev: JournalEvent): JournalEntry => ({ at: at(min), routine: 'deps', ...ev }) as JournalEntry;
+
+  it('are left out of every count', () => {
+    const extra = [routine(1, { kind: 'started', stage: 'routine', command: 'x' }), routine(2, { kind: 'report', stage: 'routine', valid: true, usage: { tokens: 99, source: 'stream' } }), routine(3, { kind: 'abandoned', stage: 'routine', error: 'x' })];
+    assert.deepEqual(stats([...journal, ...extra]), stats(journal));
+  });
+});

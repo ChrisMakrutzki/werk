@@ -608,7 +608,7 @@ describe('state locks', () => {
     mkdirSync(lock, { recursive: true });
     writeFileSync(join(lock, 'pid'), '999999');
     assert.equal(lockIsStale(lock), true);
-    assert.equal(await store.withLock(5, async () => 'ran'), 'ran');
+    assert.equal(await store.withLock({ issue: 5 }, async () => 'ran'), 'ran');
     assert.equal(existsSync(lock), false);
     mkdirSync(lock);
     writeFileSync(join(lock, 'pid'), String(process.pid));

@@ -324,12 +324,12 @@ describe('a refusal to run git', () => {
 });
 
 describe('sandboxedAsExec', () => {
-  const act = (over: Partial<Action> = {}): Action => ({ issue: 7, stage: 'build', kind: 'agent', agent: { profile: 'p', sandbox: 'box', command: 'x' }, worktree: '/wt', cwd: '/wt', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git', ...over });
+  const act = (over: Partial<Action> = {}): Action => ({ subject: { issue: 7 }, stage: 'build', kind: 'agent', agent: { profile: 'p', sandbox: 'box', command: 'x' }, worktree: '/wt', cwd: '/wt', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git', ...over });
   const withRun = (model_command?: string) => config({ run: model_command === undefined ? {} : { model_command } });
 
   it('turns a sandboxed command profile into the werk agent exec action, keeping the rest and dropping the agent', () => {
     const [a] = sandboxedAsExec([act()], withRun(), '/my repo');
-    assert.deepEqual(a, { issue: 7, stage: 'build', kind: 'exec', command: "werk -C '/my repo' agent 7", worktree: '/wt', cwd: '/my repo', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git' });
+    assert.deepEqual(a, { subject: { issue: 7 }, stage: 'build', kind: 'exec', command: "werk -C '/my repo' agent 7", worktree: '/wt', cwd: '/my repo', prompt_file: '/wt/.werk-job/build.prompt.md', result_file: '/wt/.werk-job/build.result.json', session: 's1', return: 'gate', runner: 'git' });
     assert.ok(!('agent' in a!));
   });
 

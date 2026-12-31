@@ -4,8 +4,9 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Ctx, UsageError } from './engine.js';
 import { clean } from './stream.js';
-import { issueRef } from './types.js';
-import { logKey, runningAgents } from './views/model.js';
+import { actionKey, runningActions } from './journal.js';
+import { entrySubject, isRoutine, subjectKey, type Subject, subjectLabel } from './subject.js';
+import { logKey } from './views/model.js';
 
 const POLL_MS = 500;
 /** At most this much is read at a time, and an unfinished line is held up to it: a log a container planted may be any size. */
@@ -49,18 +50,20 @@ function readFrom(path: string, from: number): { text: Buffer; size: number } | 
   }
 }
 
-export async function logs(ctx: Ctx, issue: number, opts: { stage?: string; follow: boolean }, signals: NodeJS.EventEmitter = process): Promise<number> {
-  let target: { stage: 'intake' | 'spec' | 'build' | 'review'; reviewer?: string };
+export async function logs(ctx: Ctx, subject: Subject, opts: { stage?: string; follow: boolean }, signals: NodeJS.EventEmitter = process): Promise<number> {
+  let target: { stage: 'intake' | 'spec' | 'build' | 'review' | 'routine'; reviewer?: string };
+  const key = subjectKey(subject);
+  if (opts.stage !== undefined && isRoutine(subject)) throw new UsageError('--stage only applies to an issue; a routine has one agent');
   if (opts.stage !== undefined) target = parseStageKey(ctx, opts.stage);
   else {
     const last = ctx.journal
       .read()
-      .findLast((e) => e.issue === issue && e.kind === 'started' && e.stage !== 'gate' && !(e.stage === 'review' && ctx.config.reviewers.find((r) => r.name === e.reviewer)?.check !== undefined));
-    if (!last || last.kind !== 'started') throw new UsageError(`no agent has run for ${issueRef(ctx.config.source, issue)}`);
-    target = { stage: last.stage as 'intake' | 'spec' | 'build' | 'review', ...(last.reviewer ? { reviewer: last.reviewer } : {}) };
+      .findLast((e) => subjectKey(entrySubject(e)) === key && e.kind === 'started' && e.stage !== 'gate' && !(e.stage === 'review' && ctx.config.reviewers.find((r) => r.name === e.reviewer)?.check !== undefined));
+    if (!last || last.kind !== 'started') throw new UsageError(`no agent has run for ${subjectLabel(subject, ctx.config.source)}`);
+    target = { stage: last.stage as 'intake' | 'spec' | 'build' | 'review' | 'routine', ...(last.reviewer ? { reviewer: last.reviewer } : {}) };
   }
-  const path = ctx.store.liveLogFile(issue, logKey(target.stage, target.reviewer));
-  const running = (): boolean => runningAgents(ctx.journal.read()).some((a) => a.issue === issue && a.stage === target.stage && a.reviewer === target.reviewer);
+  const path = ctx.store.liveLogFile(subject, logKey(target.stage, target.reviewer));
+  const running = (): boolean => runningActions(ctx.journal.read()).has(actionKey(subject, target.stage, target.reviewer));
 
   let offset = 0;
   let partial = '';
