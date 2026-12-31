@@ -108,7 +108,7 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 | `werk doctor` | checks the config, profiles, check command, `gh` auth, repo and board, and names every failure |
 | `werk run [--only <issue>] [--once]` | runs the driver loop without an agent session |
 | `werk status [--all]` | jobs in progress: stage, PR, and what each waits for |
-| `werk log [<issue>] [--stats]` | the journal, oldest first; `--stats` sums time, gate runs, review rounds and tokens |
+| `werk log [<issue>] [--stats]` | the journal, oldest first; `--stats` sums time, gate runs, review rounds and tokens, and recurring findings and repeated failures |
 | `werk logs [-f] <issue>` | the readable live log of a model agent |
 | `werk resume <issue> [--answer <text>]` | takes a job out of `needs-human` |
 | `werk drop <issue>` | removes the job's worktree and state; leaves the issue, PR and branch alone |

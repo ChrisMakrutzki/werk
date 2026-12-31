@@ -242,3 +242,69 @@ describe('log --stats merged jobs by rounds, and later fixes', () => {
     assert.match(text, / {2}1 {7}3 {12}1 {6}2 {10}67%/);
   });
 });
+
+describe('log --stats recurring', () => {
+  const fin = (min: number, issue: number, reviewer: string, severity: 'must' | 'should', file: string, summary: string) =>
+    e(min, issue, { kind: 'finding', reviewer, severity, file, line: 1, summary, to: 'builder' });
+  const gate = (min: number, issue: number, pass: boolean, timed_out?: boolean) => e(min, issue, { kind: 'gate', pass, duration_ms: 1, log: 'g', ...(timed_out ? { timed_out } : {}) });
+  const check = (min: number, issue: number, reviewer: string, pass: boolean) => e(min, issue, { kind: 'check', reviewer, pass, duration_ms: 1, log: 'c' });
+  const j: JournalEntry[] = [
+    fin(1, 1, 'code', 'must', 'src/a.ts', 'one'),
+    fin(2, 1, 'sec', 'should', 'src/a.ts', 'one b'),
+    fin(3, 2, 'code', 'should', 'src/a.ts', 'two'),
+    fin(4, 3, 'sec', 'must', 'src/a.ts', 'three'),
+    fin(5, 3, 'code', 'must', 'src/b.ts', 'only b'),
+    fin(6, 3, 'lint', 'must', '', 'no file'),
+    gate(7, 4, false),
+    gate(8, 4, false, true),
+    gate(9, 4, true),
+    gate(10, 5, false),
+    check(11, 6, 'lint', false),
+    check(12, 6, 'lint', false),
+    check(13, 6, 'types', false),
+    gate(14, 6, false),
+    gate(15, 6, false),
+  ];
+  const r = stats(j).recurring;
+
+  it('counts distinct jobs per file with every finding', () => {
+    assert.deepEqual(r.files.map((f) => [f.file, f.jobs, f.issues]), [['src/a.ts', 3, [1, 2, 3]], ['src/b.ts', 1, [3]]]);
+    assert.deepEqual(r.files[0]!.findings.map((f) => [f.issue, f.summary]), [[1, 'one'], [1, 'one b'], [2, 'two'], [3, 'three']]);
+    assert.ok(!r.files.some((f) => f.file === ''));
+  });
+
+  it('counts distinct jobs per reviewer, files or not', () => {
+    assert.deepEqual(r.lanes.map((l) => [l.reviewer, l.jobs, l.issues]), [['code', 3, [1, 2, 3]], ['sec', 2, [1, 3]], ['lint', 1, [3]]]);
+  });
+
+  it('lists jobs whose gate or check failed more than once, per name', () => {
+    assert.deepEqual(r.failures, [
+      { issue: 4, kind: 'gate', name: 'gate', failures: 2 },
+      { issue: 6, kind: 'gate', name: 'gate', failures: 2 },
+      { issue: 6, kind: 'check', name: 'lint', failures: 2 },
+    ]);
+  });
+
+  it('leaves out entries before the cutoff', () => {
+    const cutoff = Date.parse(at(3));
+    const s = stats(j.filter((x) => Date.parse(x.at) >= cutoff));
+    assert.deepEqual(s.recurring.files[0]!.issues, [2, 3]);
+    assert.equal(s.recurring.lanes.find((l) => l.reviewer === 'sec')!.jobs, 1);
+  });
+
+  it('prints rows of 2 jobs or more after the review findings', () => {
+    const t = describeStats(stats(j));
+    assert.match(t, /^ {2}src\/a\.ts +3 +#1, #2, #3$/m);
+    assert.match(t, /^ {4}#1 code \[must\]: one$/m);
+    assert.doesNotMatch(t, /src\/b\.ts/);
+    assert.match(t, /^ {2}code +3 +#1, #2, #3$/m);
+    assert.doesNotMatch(t, /^ {2}lint +1/m);
+    assert.match(t, /^ {2} *#4 +gate +2$/m);
+    assert.ok(t.indexOf('Review findings') < t.indexOf('Recurring findings per file') && t.indexOf('Repeated failures') < t.indexOf('Merges per day'));
+  });
+
+  it('says none yet for an empty journal', () => {
+    const t = describeStats(stats([]));
+    for (const h of ['Recurring findings per file', 'Recurring findings per reviewer', 'Repeated failures']) assert.match(t, new RegExp(`${h}[^\\n]*\\n {2}none yet`));
+  });
+});
