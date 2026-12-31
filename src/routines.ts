@@ -12,16 +12,13 @@ import { type Config, ConfigError, durationMs } from './config.js';
 import { openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { readBlock } from './files.js';
 import { actionKey, type Journal, type JournalEntry, type StartedEntry } from './journal.js';
-import type { IssueState, Source } from './ports.js';
+import { type IssueState, ROUTINE_LABEL, type Source } from './ports.js';
 import { data, renderTemplate } from './prompts.js';
 import { parseRoutineResult, RoutineProposal, routineJsonSchema } from './results.js';
 import { ROUTINE_NAME } from './subject.js';
 
 /** The routines werk ships, next to `prompts/`; a missing folder means there are none. `WERK_SHIPPED_ROUTINES` replaces it, for tests that need built-ins. */
 export const SHIPPED_ROUTINES = fileURLToPath(new URL('../../routines/', import.meta.url));
-
-/** The label every routine's issue carries. */
-export const ROUTINE_LABEL = 'routine';
 
 /** The shortest `every`. */
 const MIN_EVERY_MS = 3600e3;
@@ -283,13 +280,75 @@ export function cleanTitle(title: string): string {
 
 const MARKER_START = /<!--\s*werk:/gi;
 
-/** `<!-- werk:` removed (also what the removal itself joins), `@mention`s outside code put in backticks, at most 60,000 characters. */
+const MENTION = /(?<!\w)@([A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)/g;
+
+/** Plain Markdown text made safe: every `<!--` shows up in the rendered issue, and every `@mention` is in backticks. */
+const plainText = (text: string): string => text.replaceAll('<!--', '&lt;!--').replace(MENTION, '`@$1`');
+
+/**
+ * The body with every `@mention` outside a code span in backticks, whatever backticks surround it. A backtick run that closes no
+ * code span (a stray one, or an unclosed fence) is written as `&#96;` so it cannot pair with one the wrapping adds, and a backtick
+ * after an odd number of backslashes is literal, not the start of a code span.
+ */
+function neutralize(text: string): string {
+  let out = '';
+  let plain = '';
+  const flush = (): void => {
+    out += plainText(plain);
+    plain = '';
+  };
+  let i = 0;
+  while (i < text.length) {
+    const c = text[i]!;
+    if (c === '\\') {
+      let j = i;
+      while (text[j] === '\\') j++;
+      // An odd run of backslashes escapes the backtick after it.
+      const keep = text[j] === '`' && (j - i) % 2 === 1 ? j + 1 : j;
+      plain += text.slice(i, keep);
+      i = keep;
+    } else if (c === '`') {
+      let j = i;
+      while (text[j] === '`') j++;
+      const n = j - i;
+      const limit = n === 1 ? (text.indexOf('\n', j) === -1 ? text.length : text.indexOf('\n', j)) : text.length;
+      let close = -1;
+      for (const m of text.slice(j, limit).matchAll(/`+/g)) {
+        if (m[0].length === n) {
+          close = j + m.index!;
+          break;
+        }
+      }
+      if (close === -1) {
+        plain += '&#96;'.repeat(n);
+        i = j;
+      } else {
+        flush();
+        out += text.slice(i, close + n);
+        i = close + n;
+      }
+    } else {
+      plain += c;
+      i++;
+    }
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Cut to 60,000 characters first (the escaping may add a few, so the cut moves in until the result fits), `<!-- werk:` removed (also
+ * what the removal itself joins), every other `<!--` escaped, and `@mention`s outside code put in backticks.
+ */
 export function cleanBody(body: string): string {
-  let text = body;
-  while (new RegExp(MARKER_START.source, 'i').test(text)) text = text.replace(MARKER_START, '');
-  const parts = text.split(/(```[\s\S]*?```|`[^`\n]*`)/);
-  const wrapped = parts.map((p, i) => (i % 2 === 1 ? p : p.replace(/(?<![\w`@/.+-])@([A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)/g, '`@$1`'))).join('');
-  return wrapped.slice(0, BODY_MAX);
+  let cut = BODY_MAX;
+  for (;;) {
+    let text = body.slice(0, cut);
+    while (new RegExp(MARKER_START.source, 'i').test(text)) text = text.replace(MARKER_START, '');
+    const done = neutralize(text);
+    if (done.length <= BODY_MAX) return done;
+    cut -= done.length - BODY_MAX;
+  }
 }
 
 /** Lowercase `[a-z0-9-]`, at most 64 characters; without a usable one, the first 16 hex characters of the sha256 of the cleaned title. */
@@ -368,7 +427,7 @@ export function decideFiling(
 /** The `filed` lines of a routine, oldest first. */
 export function filedBy(entries: JournalEntry[], name: string): { fp: string; number: number; title: string; at: string }[] {
   const out: { fp: string; number: number; title: string; at: string }[] = [];
-  for (const e of entries) if (e.routine === name && e.kind === 'filed') out.push({ fp: e.fp, number: e.number, title: e.title, at: e.at });
+  for (const e of entries) if (e.routine === name && e.kind === 'filed' && Number.isSafeInteger(e.number) && e.number > 0) out.push({ fp: e.fp, number: e.number, title: e.title, at: e.at });
   return out;
 }
 

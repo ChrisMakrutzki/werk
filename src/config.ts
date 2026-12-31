@@ -32,7 +32,7 @@ export function sinceMs(s: string, now = Date.now()): number | null {
 /** The usage error for a bad `--since` value, shared by `log` and `status`. */
 export const SINCE_HELP = '--since needs a duration like "90s", "20m", "1h", "2d" or "1w", or a date or time like "2026-12-12", "2026-12-12 21:04" or "2026-12-12T09:30:00Z" (local time unless it has Z or an offset)';
 
-export const Duration = z
+const Duration = z
   .string()
   .regex(DURATION, 'duration like "90s", "20m", "1h", "2d" or "1w"')
   .transform((s) => durationMs(s)!);

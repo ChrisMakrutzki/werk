@@ -5,11 +5,10 @@ import { join } from 'node:path';
 import type { Config } from './config.js';
 import { run } from './exec.js';
 import { gitEnv } from './git.js';
-import { type IssueState, type Source, STICKY_MARKER } from './ports.js';
+import { type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
 
 /** The label every routine's issue carries. */
-export const ROUTINE_LABEL = 'routine';
 
 export type GitHubSourceConfig = Extract<Config['source'], { kind: 'github-project' }>;
 
@@ -266,7 +265,8 @@ export class GitHubSource implements Source {
         out.set(n, { open: i.state === 'OPEN', ...(closedAs ? { closedAs } : {}) });
       }
     };
-    const unique = [...new Set(numbers)];
+    // Numbers go into the query text: only positive integers do.
+    const unique = [...new Set(numbers.filter((n) => Number.isSafeInteger(n) && n > 0))];
     for (let i = 0; i < unique.length; i += 100) {
       const chunk = unique.slice(i, i + 100);
       try {

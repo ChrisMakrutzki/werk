@@ -106,7 +106,8 @@ describe('werk run with routines', () => {
     assert.equal(stubCalls('routine'), 1);
     assert.deepEqual(kinds('looker'), ['started', 'abandoned']);
     assert.deepEqual(checkouts(), []);
-    assert.notEqual(r.code, 2);
+    assert.equal(r.code, 0, 'a routine failure is journaled and said, and does not fail the run');
+    assert.match(r.err, /routine looker: .*does not exist/);
   });
 
   it('holds per_run: two due routines, one per run', () => {

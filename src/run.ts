@@ -609,7 +609,8 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
           return { kind: 'refused', message: (e as Error).message };
         }
         givenUp.add(k);
-        hooks.fail();
+        // A routine's failure is journaled and said; like a failed command routine, it does not fail the run.
+        if (!isRoutine(a.subject)) hooks.fail();
         say(`${who(ctx, a)}: ${(e as Error).message}`);
         return { kind: 'failed', message: (e as Error).message };
       }

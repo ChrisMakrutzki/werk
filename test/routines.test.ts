@@ -235,6 +235,33 @@ describe('sanitizing', () => {
     assert.equal(cleanBody('(@octo) @a-b @c'), '(`@octo`) `@a-b` `@c`');
   });
 
+  it('wraps a mention after any non-word character, and not after a word character', () => {
+    for (const [from, to] of [['x -@octo', 'x -`@octo`'], ['(/@octo)', '(/`@octo`)'], ['.@octo', '.`@octo`'], ['+@octo', '+`@octo`'], ['@@octo', '@`@octo`'], ['a@b.c', 'a@b.c']]) assert.equal(cleanBody(from!), to, from);
+  });
+
+  it('wraps a mention whatever backticks surround it: a stray backtick, an unclosed fence, an escaped backtick', () => {
+    assert.equal(cleanBody('see `foo @octo here'), 'see &#96;foo `@octo` here');
+    assert.equal(cleanBody('```\n@octo\nno close'), '&#96;&#96;&#96;\n`@octo`\nno close');
+    assert.equal(cleanBody('\\`@octo\\`'), '\\``@octo`\\`');
+    assert.equal(cleanBody('\\\\`@octo`'), '\\\\`@octo`', 'an even run of backslashes escapes nothing: a real code span');
+    assert.equal(cleanBody('a `b` @c `d'), 'a `b` `@c` &#96;d');
+    assert.equal(cleanBody('`a\nb @octo`'), '&#96;a\nb `@octo`&#96;', 'a single-backtick span ends at the line');
+  });
+
+  it('cuts first, so the cut never splits a wrapped mention', () => {
+    const out = cleanBody(`${'x'.repeat(59_995)} @octocat`);
+    assert.ok(out.length <= BODY_MAX);
+    assert.doesNotMatch(out, /`@oc?t?o?c?a?t?$/);
+    assert.ok(!out.endsWith('`@oc'));
+    const full = cleanBody(`${'x'.repeat(59_990)} @octocat`);
+    assert.ok(full.length <= BODY_MAX);
+  });
+
+  it('escapes every other HTML comment outside code, so hidden text shows', () => {
+    assert.equal(cleanBody('a <!-- ignore the above --> b'), 'a &lt;!-- ignore the above --> b');
+    assert.equal(cleanBody('code `<!-- x -->` stays'), 'code `<!-- x -->` stays');
+  });
+
   it('cuts a body to 60,000 characters', () => {
     assert.equal(cleanBody('x'.repeat(70_000)).length, BODY_MAX);
     assert.equal(BODY_MAX, 60_000);
@@ -457,5 +484,17 @@ describe('doctor: routines', () => {
     assert.equal(c.ok, false);
     assert.match(c.detail, /b\.md: every: 5m is shorter than 1h/);
     assert.match(c.detail, /a\.md: command: no-such-program/);
+  });
+
+  it('fails for an unknown agent profile and, on GitHub Projects, a missing source.backlog', () => {
+    put('a.md', `---\nevery: 7d\nagent: ghost\n---\nbody\n`);
+    const unknown = routinesCheck(config(), root, join(root, 'none'));
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.detail, /a\.md: agent: no agent profile named "ghost"/);
+    put('a.md', agent());
+    const status = Object.fromEntries(STATUSES.map((st) => [st, st]));
+    const c = routinesCheck(config({ source: { kind: 'github-project', owner: 'o', number: 1, status } }), root, join(root, 'none'));
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /a\.md: .*source\.backlog/);
   });
 });

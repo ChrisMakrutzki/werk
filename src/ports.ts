@@ -3,6 +3,9 @@
 import type { Issue, Status } from './types.js';
 
 /** An issue's state as dedup needs it. */
+/** The label every issue filed by a routine carries. */
+export const ROUTINE_LABEL = 'routine';
+
 export interface IssueState {
   open: boolean;
   closedAs?: 'completed' | 'not_planned' | 'duplicate';
