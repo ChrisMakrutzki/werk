@@ -13,6 +13,7 @@ import { describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
+import { runIssue } from './issues.js';
 import { issueRef, parseIssueRef } from './types.js';
 import { run, runAgent } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
@@ -54,6 +55,15 @@ Commands:
   factory [<dir>...] [--print [--width <cols>]]
                                            the pipeline drawn from the config, live; --print writes it once as text;
                                            with folders, a tab (or with --print, a section) for each that has .werk/config.toml
+
+  issue new "<title>" [--ready] [--label <l>]... [--no-edit]
+                                           files source only: create .werk/issues/<n>-<slug>.md (status backlog, or ready), then open $VISUAL or $EDITOR on it
+  issue list [--status <s>] [--label <l>]...  open issues (--status: those with that status, closed ones too; every --label must match)
+  issue show <id>                          the issue file, then its <n>.log.md
+  issue move <id> <status>                 set backlog, ready, approved, done or rejected (the other statuses are werk's)
+  issue close <id> [--as completed|not_planned|duplicate]
+                                           done (completed) or rejected (not_planned, duplicate), with closed_as
+  issue edit <id>                          open $VISUAL or $EDITOR on the issue file, then check that it parses
 
 A <subject> is an issue (12, #12 or W-12) or routine:<name>.
 
@@ -242,6 +252,11 @@ async function main(argv: string[]): Promise<number> {
         print: { type: 'boolean' },
         stats: { type: 'boolean' },
         width: { type: 'string' },
+        ready: { type: 'boolean' },
+        label: { type: 'string', multiple: true },
+        status: { type: 'string' },
+        as: { type: 'string' },
+        'no-edit': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -311,6 +326,7 @@ async function main(argv: string[]): Promise<number> {
       console.log(roots.map((r) => (roots.length > 1 ? `── ${basename(r)} ──\n\n` : '') + printFactory(r, width)).join('\n\n'));
       return 0;
     }
+    if (cmd === 'issue') return await runIssue(root, loadConfig(root), positionals, values, json);
     const ctx = engine.makeCtx(root, loadConfig(root));
     let out: unknown;
     switch (cmd) {
