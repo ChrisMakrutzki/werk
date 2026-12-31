@@ -501,7 +501,7 @@ describe('waiting and limits', () => {
     const ready = (n: number, pr: number, risk: 'low' | 'high' = 'low') => {
       mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
       write(join(state, `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n),
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n), mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk, flags: [] },
         pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -621,7 +621,7 @@ describe('waiting and limits', () => {
       const wt = join(fixture(), 'worktrees', `w#${n}`);
       mkdirSync(wt, { recursive: true });
       write(join(root, '.werk', 'state', `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt, ...(gated ? { gated } : {}), ...(updated ? { updated } : {}),
+        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: wt, ...(gated ? { gated, mergeHolds: [] } : {}), ...(updated ? { updated } : {}),
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
         pr: { number: 7000 + n, url: `fixture://pr/${7000 + n}` }, prText: { pr_title: 'T', pr_body: 'B.' }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},

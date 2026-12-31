@@ -232,7 +232,7 @@ describe('one auto-merge per next pass', () => {
       writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' }));
       ctx.store.save({
         ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
-        gated: { head: `fixture-head-${n}`, base: 'tip' },
+        gated: { head: `fixture-head-${n}`, base: 'tip' }, mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] },
       });
     }
@@ -258,7 +258,7 @@ describe('limits.awaiting_review', () => {
       writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state, checks: 'pending' }));
       ctx.store.save({
         ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
-        gated: { head: `fixture-head-${n}`, base: 'tip' },
+        gated: { head: `fixture-head-${n}`, base: 'tip' }, mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'x', risk, flags: [] },
       });
     }

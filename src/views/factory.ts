@@ -421,6 +421,7 @@ export function boxLines(s: Snapshot, d: Diagram, id: string, runner?: string): 
   } else if (id === 'merge') {
     out.push(`merge.auto = ${c.merge.auto}, checks wait up to ${duration(c.merge.checks_timeout)}`);
     timing('ready-to-merge');
+    for (const j of s.jobs) if (j.stage === 'ready-to-merge' && j.mergeHolds?.length) out.push(`#${j.issue} holds: ${j.mergeHolds.join(', ')}`);
   } else if (id === 'board') {
     const src = c.source;
     out.push(src.kind === 'github-project' ? `${src.owner}, project ${src.number}, "${src.status.ready}" is ready` : `fixture ${src.dir}`, `${c.concurrency} jobs at once`);

@@ -38,7 +38,7 @@ A person steps in at four points:
 - Moving a card to Ready, which is what starts a job.
 - Approving the spec, when the project sets `spec.approval = "human"`. The job waits in `spec-review` until the card is moved to the approved status.
 - A job in `needs-human`: the builder is blocked, or the gate or the reviewers sent it back more often than `limits.gate_attempts` or `limits.review_rounds` allow. `werk resume <issue>` puts it back to work.
-- Merging the PR. With `merge.auto` set to `"always"` or `"low-risk"`, werk squash-merges it itself once CI has passed.
+- Merging the PR. With `merge.auto` set to `"always"` or `"low-risk"`, werk squash-merges it itself once CI has passed, unless the branch changes a file that steers later agents (`CLAUDE.md`, `.werk/`, `.claude/`, …): that PR waits for me.
 
 ### Drivers
 
