@@ -6,7 +6,7 @@ import { basename } from 'node:path';
 import { type Config } from '../config.js';
 import { firstWord } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
-import { describe } from '../journal.js';
+import { describe, isIssueEntry } from '../journal.js';
 import { reviewerProfile, werkMerges } from '../routing.js';
 import { issueRef, type Job, type Stage } from '../types.js';
 import { age, type Live, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
@@ -235,7 +235,7 @@ function mergeBox(c: Ctx): Box {
   const { config, entries, now } = c.input;
   const policy = { never: 'a person merges', 'low-risk': 'werk: low risk', always: 'werk merges' }[config.merge.auto];
   const since = new Map<number, string>();
-  for (const e of entries) if (e.kind === 'transition') since.set(e.issue, e.at);
+  for (const e of entries.filter(isIssueEntry)) if (e.kind === 'transition') since.set(e.issue, e.at);
   const markers = c.byStage('ready-to-merge').map((j): Span[] => {
     const checks = entries.findLast((e) => e.issue === j.issue && e.kind === 'checks');
     const state = checks?.kind === 'checks' ? checks.state : null;
@@ -344,7 +344,7 @@ export function layout(input: FactoryInput): Diagram {
   const running = runningAgents(entries, input.live);
   const c: Ctx = { input, running, byStage: (s) => jobs.filter((j) => j.stage === s), bw, narrow: bw < 20, ref: (n) => issueRef(config.source, n) };
   const since = new Map<number, string>();
-  for (const e of entries) if (e.kind === 'transition') since.set(e.issue, e.at);
+  for (const e of entries.filter(isIssueEntry)) if (e.kind === 'transition') since.set(e.issue, e.at);
 
   const nodes: FlowNode[] = [{ kind: 'box', box: boardBox(c) }, { kind: 'box', box: agentStageBox(c, 'intake') }, { kind: 'box', box: agentStageBox(c, 'spec') }];
   if (config.spec.approval === 'human') {

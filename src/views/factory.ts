@@ -6,7 +6,7 @@
 import { easeInOut, type Frame, type Key, type Rect, runApp, setCell, type StyleInput, text } from 'tui';
 import { loadConfig } from '../config.js';
 import { makeCtx, resolveRunner } from '../engine.js';
-import { Journal } from '../journal.js';
+import { isIssueEntry, Journal } from '../journal.js';
 import { StateStore } from '../state.js';
 import { duration } from '../stats.js';
 import { issueRef, type Job, type Stage } from '../types.js';
@@ -437,7 +437,7 @@ export function boxLines(s: Snapshot, d: Diagram, id: string, runner?: string): 
   const here = s.jobs.filter((j) => j.stage !== 'done' && j.stage !== 'rejected' && boxOf(d, j.stage, j) === id);
   if (here.length) {
     const titles = new Map<number, string>();
-    for (const e of s.entries) if (e.kind === 'claimed') titles.set(e.issue, e.title);
+    for (const e of s.entries.filter(isIssueEntry)) if (e.kind === 'claimed') titles.set(e.issue, e.title);
     out.push('', 'here now (click a job in the diagram for its detail):');
     for (const j of here) out.push(`  ${issueRef(c.source, j.issue)} ${titles.get(j.issue) ?? ''}${j.reason ? ` · ${j.reason}` : ''}`);
   }

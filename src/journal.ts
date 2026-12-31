@@ -1,11 +1,13 @@
 // .werk/state/journal.jsonl: what happened, one JSON object per line, only ever appended.
 // The CLI writes it; views and `werk log` read it. An agent runs from its `started` line until a valid
-// `report` for the same issue, stage and reviewer, or the job's next transition (a review report without a
-// reviewer covers the whole round). An invalid report sends the agent back to work: still running.
+// `report` for the same subject (an issue or a routine), stage and reviewer, or the job's next transition (a review
+// report without a reviewer covers the whole round). An invalid report sends the agent back to work: still running.
+// A routine's `started` ends only at its valid report or `abandoned`.
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Effect } from './machine.js';
+import { type ActionStage, entrySubject, isRoutine, subjectKey, subjectLabel, type Subject } from './subject.js';
 import { issueRef, type Stage } from './types.js';
 import { formatTokens, type Usage } from './usage.js';
 
@@ -13,8 +15,8 @@ export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number; /** update-checkout: the outcome of `merge.after_update`, `ok` or why it failed; absent when it did not run. */ after_update?: string }
-  | { kind: 'started'; stage: Stage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string }
-  | { kind: 'report'; stage: Stage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
+  | { kind: 'started'; stage: ActionStage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string }
+  | { kind: 'report'; stage: ActionStage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
   | { kind: 'repro'; reproduced: boolean; files: string[]; duration_ms: number; log?: string; reason?: string; timed_out?: true; exit_code?: number; signal?: string; cleanup_error?: string }
@@ -26,8 +28,8 @@ export type JournalEvent =
   /** Read only: old journals; werk no longer writes it. */
   | { kind: 'pal-sandbox'; stage: 'build'; sandbox?: string }
   /** `werk run` stopped a model agent that stalled or looped; the job moved to needs-human. */
-  | { kind: 'stopped'; stage: Stage; reviewer?: string; why: 'stall' | 'loop'; reason: string; session?: string }
-  | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
+  | { kind: 'stopped'; stage: ActionStage; reviewer?: string; why: 'stall' | 'loop'; reason: string; session?: string }
+  | { kind: 'abandoned'; stage: ActionStage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number; files?: string[] }
   | { kind: 'dropped' }
   /** The gate's changed paths that match the hold globs changed while the merge policy would let werk merge: a person merges while any is listed. */
@@ -35,7 +37,8 @@ export type JournalEvent =
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
   | { kind: 'git-config'; path: string; keys: string[] };
 
-export type JournalEntry = { at: string; issue: number } & JournalEvent;
+/** An entry is about an issue (`issue`) or a routine (`routine`), never both. */
+export type JournalEntry = { at: string } & ({ issue: number; routine?: undefined } | { routine: string; issue?: undefined }) & JournalEvent;
 
 export class Journal {
   readonly file: string;
@@ -44,19 +47,20 @@ export class Journal {
     this.file = join(root, '.werk', 'state', 'journal.jsonl');
   }
 
-  append(issue: number, event: JournalEvent): void {
+  append(subject: Subject, event: JournalEvent): void {
     mkdirSync(dirname(this.file), { recursive: true });
-    appendFileSync(this.file, JSON.stringify({ at: new Date().toISOString(), issue, ...event }) + '\n');
+    appendFileSync(this.file, JSON.stringify({ at: new Date().toISOString(), ...subject, ...event }) + '\n');
   }
 
-  /** Every entry, oldest first; a line that does not parse (a torn write) is skipped. */
+  /** Every entry, oldest first; a line that does not parse (a torn write) or names neither an issue nor a routine is skipped. */
   read(): JournalEntry[] {
     if (!existsSync(this.file)) return [];
     const out: JournalEntry[] = [];
     for (const line of readFileSync(this.file, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try {
-        out.push(JSON.parse(line) as JournalEntry);
+        const e = JSON.parse(line) as JournalEntry;
+        if (e.issue !== undefined || e.routine !== undefined) out.push(e);
       } catch {
         // skip
       }
@@ -64,17 +68,23 @@ export class Journal {
     return out;
   }
 
-  /** The last entry of a kind for an issue. */
-  last<K extends JournalEntry['kind']>(issue: number, kind: K, entries = this.read()): Extract<JournalEntry, { kind: K }> | undefined {
-    return entries.findLast((e): e is Extract<JournalEntry, { kind: K }> => e.issue === issue && e.kind === kind);
+  /** The last entry of a kind for a subject. */
+  last<K extends JournalEntry['kind']>(subject: Subject, kind: K, entries = this.read()): Extract<JournalEntry, { kind: K }> | undefined {
+    const key = subjectKey(subject);
+    return entries.findLast((e): e is Extract<JournalEntry, { kind: K }> => subjectKey(entrySubject(e)) === key && e.kind === kind);
   }
 }
 
+/** An entry about an issue: what issue-only readers (stats, views, jobs) look at; a routine's entries are none of their business. */
+export type IssueEntry = Extract<JournalEntry, { issue: number }>;
+
+export const isIssueEntry = (e: JournalEntry): e is IssueEntry => e.issue !== undefined;
+
 export type StartedEntry = Extract<JournalEntry, { kind: 'started' }>;
 
-/** The key of an agent action in `runningActions`: issue, stage and reviewer. */
-export function actionKey(issue: number, stage: string, reviewer?: string): string {
-  return `${issue}|${stage}|${reviewer ?? ''}`;
+/** The key of an agent action in `runningActions`: subject, stage and reviewer. */
+export function actionKey(subject: Subject, stage: string, reviewer?: string): string {
+  return `${subjectKey(subject)}|${stage}|${reviewer ?? ''}`;
 }
 
 /**
@@ -88,38 +98,47 @@ export function runningActions(entries: JournalEntry[]): Map<string, StartedEntr
     for (const [k, a] of running) if (a.issue === issue && (stage === undefined || a.stage === stage)) running.delete(k);
   };
   for (const e of entries) {
+    const subject = entrySubject(e);
+    // A routine's action ends only at its valid report or `abandoned`; the issue rules below never touch it.
+    if (isRoutine(subject)) {
+      if (e.kind === 'started') running.set(actionKey(subject, e.stage, e.reviewer), e);
+      else if ((e.kind === 'report' && e.valid) || e.kind === 'abandoned') running.delete(actionKey(subject, e.stage, e.reviewer));
+      continue;
+    }
+    const issue = subject.issue;
     switch (e.kind) {
       case 'started':
-        running.set(actionKey(e.issue, e.stage, e.reviewer), e);
+        running.set(actionKey(subject, e.stage, e.reviewer), e);
         break;
       case 'report':
         if (!e.valid) break;
-        if (e.stage === 'review' && !e.reviewer) endIssue(e.issue, 'review');
-        else running.delete(actionKey(e.issue, e.stage, e.reviewer));
+        if (e.stage === 'review' && !e.reviewer) endIssue(issue, 'review');
+        else running.delete(actionKey(subject, e.stage, e.reviewer));
         break;
       case 'abandoned':
-        running.delete(actionKey(e.issue, e.stage, e.reviewer));
+        running.delete(actionKey(subject, e.stage, e.reviewer));
         break;
       case 'gate':
-        running.delete(actionKey(e.issue, 'gate'));
+        running.delete(actionKey(subject, 'gate'));
         break;
       case 'check':
-        running.delete(actionKey(e.issue, 'review', e.reviewer));
+        running.delete(actionKey(subject, 'review', e.reviewer));
         break;
       case 'transition':
       case 'dropped':
-        endIssue(e.issue);
+        endIssue(issue);
         break;
     }
   }
   return running;
 }
 
-/** Whether the action has a `started` entry after the job's last `claimed` entry. */
-export function startedSinceClaim(entries: JournalEntry[], issue: number, stage: string, reviewer?: string): boolean {
+/** Whether the action has a `started` entry after the job's last `claimed` entry (a routine has no `claimed`: the whole journal). */
+export function startedSinceClaim(entries: JournalEntry[], subject: Subject, stage: string, reviewer?: string): boolean {
+  const key = subjectKey(subject);
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i]!;
-    if (e.issue !== issue) continue;
+    if (subjectKey(entrySubject(e)) !== key) continue;
     if (e.kind === 'claimed') return false;
     if (e.kind === 'started' && e.stage === stage && e.reviewer === reviewer) return true;
   }
@@ -212,5 +231,5 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;
       break;
   }
-  return `${clock(e.at)}  ${ref(e.issue)}  ${what}`;
+  return `${clock(e.at)}  ${subjectLabel(entrySubject(e), source)}  ${what}`;
 }

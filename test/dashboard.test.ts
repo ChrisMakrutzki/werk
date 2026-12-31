@@ -328,6 +328,11 @@ describe('running agents', () => {
   const e = (issue: number, ev: Record<string, unknown>): JournalEntry => ({ at: '2026-12-11T10:00:00Z', issue, ...ev }) as JournalEntry;
   const names = (entries: JournalEntry[]) => runningAgents(entries, emptyLive()).map((a) => `${a.issue} ${a.stage}${a.reviewer ? `/${a.reviewer}` : ''}`);
 
+  it('skip a running routine', () => {
+    const entries = [e(1, { kind: 'started', stage: 'build' }), { at: '2026-12-11T10:00:00Z', routine: 'deps', kind: 'started', stage: 'routine' } as JournalEntry];
+    assert.deepEqual(names(entries), ['1 build']);
+  });
+
   it('end at a valid report, the gate result, a transition, a drop or being left for a person', () => {
     const started = (issue: number, stage: string, reviewer?: string) => e(issue, { kind: 'started', stage, reviewer, profile: 'p', model: 'm' });
     assert.deepEqual(

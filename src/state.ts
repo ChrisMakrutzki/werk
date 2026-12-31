@@ -1,8 +1,9 @@
 // Local job state: .werk/state/<issue>.json is the truth for a running job;
-// .werk/state/<issue>/ holds its prompts, results, spec and gate logs.
+// .werk/state/<issue>/ holds its prompts, results, spec and gate logs. A routine's folder is .werk/state/routines/<name>/.
 
 import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { type Subject, isIssue, subjectPath } from './subject.js';
 import type { Job } from './types.js';
 
 /** The folder inside a worktree for werk's prompt and result files; kept out of git by info/exclude. */
@@ -26,15 +27,20 @@ export class StateStore {
     return join(this.dir, `${issue}.json`);
   }
 
-  jobDir(issue: number): string {
-    const d = join(this.dir, String(issue));
+  /** The subject's state folder, created: `<issue>/`, or `routines/<name>/`. */
+  subjectDir(subject: Subject): string {
+    const d = join(this.dir, subjectPath(subject));
     mkdirSync(d, { recursive: true });
     return d;
   }
 
+  jobDir(issue: number): string {
+    return this.subjectDir({ issue });
+  }
+
   /** Where an agent's readable live log goes: a host-only folder no container mounts writable. Creates nothing; `logKey` names the key. */
-  liveLogFile(issue: number, key: string): string {
-    return join(this.dir, 'live', String(issue), `${key}.log`);
+  liveLogFile(subject: Subject, key: string): string {
+    return join(this.dir, 'live', subjectPath(subject), `${key}.log`);
   }
 
   /**
@@ -50,8 +56,8 @@ export class StateStore {
    * (microseconds, the same synchronous tick) is still possible. The final path component stays protected by the
    * `NoFollow` helpers.
    */
-  exchangeDir(issue: number, worktree?: string): string {
-    const d = worktree ? join(worktree, EXCHANGE_DIR) : this.jobDir(issue);
+  exchangeDir(subject: Subject, worktree?: string): string {
+    const d = worktree ? join(worktree, EXCHANGE_DIR) : this.subjectDir(subject);
     if (!worktree) return d;
     const pre = lstatSync(d, { throwIfNoEntry: false });
     if (pre && !pre.isDirectory()) throw new Error(`${d} is not a directory`);
@@ -60,17 +66,17 @@ export class StateStore {
     return d;
   }
 
-  resultFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
-    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.result.json` : `${stage}.result.json`);
+  resultFile(subject: Subject, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(subject, worktree), reviewer ? `review.${reviewer}.result.json` : `${stage}.result.json`);
   }
 
   /** Where a command agent may leave its token usage, read once with its report. */
-  usageFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
-    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.usage.json` : `${stage}.usage.json`);
+  usageFile(subject: Subject, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(subject, worktree), reviewer ? `review.${reviewer}.usage.json` : `${stage}.usage.json`);
   }
 
-  promptFile(issue: number, stage: string, reviewer?: string, worktree?: string): string {
-    return join(this.exchangeDir(issue, worktree), reviewer ? `review.${reviewer}.prompt.md` : `${stage}.prompt.md`);
+  promptFile(subject: Subject, stage: string, reviewer?: string, worktree?: string): string {
+    return join(this.exchangeDir(subject, worktree), reviewer ? `review.${reviewer}.prompt.md` : `${stage}.prompt.md`);
   }
 
   get(issue: number): Job | undefined {
@@ -102,7 +108,7 @@ export class StateStore {
 
   /** Clears the result files of a stage the job is entering, so stale results never count. Files modified after `keepNewerThan` (ms) stay. */
   clearResults(issue: number, stage: string, worktree?: string, keepNewerThan?: number): void {
-    const d = this.exchangeDir(issue, worktree);
+    const d = this.exchangeDir({ issue }, worktree);
     const prefix = stage === 'review' ? 'review.' : `${stage}.`;
     for (const f of readdirSync(d)) {
       if (!f.startsWith(prefix) || !f.endsWith('.result.json')) continue;
@@ -112,15 +118,16 @@ export class StateStore {
   }
 
   /** Serialises transitions of one job across processes (parallel reviewer reports). */
-  async withLock<T>(issue: number, fn: () => Promise<T>): Promise<T> {
-    mkdirSync(this.dir, { recursive: true });
-    const lock = join(this.dir, `${issue}.lock`);
-    return withPidLock(lock, 30_000, `issue ${this.ref(issue)} is locked (${lock}); remove it if no werk process is running`, fn);
+  async withLock<T>(subject: Subject, fn: () => Promise<T>): Promise<T> {
+    const lock = join(this.dir, `${subjectPath(subject)}.lock`);
+    mkdirSync(dirname(lock), { recursive: true });
+    const who = isIssue(subject) ? `issue ${this.ref(subject.issue)}` : `routine ${subject.routine}`;
+    return withPidLock(lock, 30_000, `${who} is locked (${lock}); remove it if no werk process is running`, fn);
   }
 
   /** Where a live `werk agent` of an action leaves its pid (`.werk/state/live/<n>/<key>.pid`): in the host-only live folder, so no container can plant or remove one. */
-  liveMarker(issue: number, key: string): string {
-    return join(this.dir, 'live', String(issue), `${key}.pid`);
+  liveMarker(subject: Subject, key: string): string {
+    return join(this.dir, 'live', subjectPath(subject), `${key}.pid`);
   }
 
   /**
@@ -128,8 +135,8 @@ export class StateStore {
    * exclusively and no reader sees it empty. Returns undefined once this process holds it, the pid of another live `werk agent`
    * that holds it, or 'contended' when it could not be claimed within a few attempts and no live holder was seen.
    */
-  claimLiveMarker(issue: number, key: string): number | 'contended' | undefined {
-    const file = this.liveMarker(issue, key);
+  claimLiveMarker(subject: Subject, key: string): number | 'contended' | undefined {
+    const file = this.liveMarker(subject, key);
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(tmp, `${process.pid}\n`);
@@ -154,14 +161,14 @@ export class StateStore {
   }
 
   /** Removes the marker of the action `key` only when it names this process. */
-  removeLiveMarker(issue: number, key: string): void {
-    const file = this.liveMarker(issue, key);
+  removeLiveMarker(subject: Subject, key: string): void {
+    const file = this.liveMarker(subject, key);
     if (readMarkerPid(file) === process.pid) rmSync(file, { force: true });
   }
 
   /** The keys of a job's actions a live `werk agent` runs. A marker whose process is gone is cleared. */
-  liveAgents(issue: number): string[] {
-    const dir = join(this.dir, 'live', String(issue));
+  liveAgents(subject: Subject): string[] {
+    const dir = join(this.dir, 'live', subjectPath(subject));
     let files: string[];
     try {
       files = readdirSync(dir);

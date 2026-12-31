@@ -12,6 +12,7 @@ import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
+import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
 import { issueRef, parseIssueRef } from './types.js';
 import { run, runAgent } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
@@ -30,10 +31,10 @@ Commands:
                                            the build context is the Containerfile's folder; the BuildKit VM is stopped after
   next [--only <issue>]                    reconcile, claim ready issues, print ready actions
   run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
-  agent <issue> [--reviewer <name>]        run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
-  report <issue> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
+  agent <subject> [--reviewer <name>]      run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
+  report <subject> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
-  started <issue> [--reviewer <name>] [--session <handle>]
+  started <subject> [--reviewer <name>] [--session <handle>]
                                            the driver started an agent action; journals it, and werk next leaves its prompt alone
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
@@ -41,11 +42,11 @@ Commands:
                                            --since: only jobs with a journal entry at or after that time
   resume <issue> [--answer <text>]         take a job out of needs-human; --answer: the person's answer to the question a builder stopped with (a job that left build)
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
-  log [<issue>] [--since <duration|time>] [--stats]
+  log [<subject>] [--since <duration|time>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
                                            --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
                                            --stats: time per stage, gate runs and review rounds per job, merges per day, merged jobs by rounds and gate runs and whether they needed a later fix
-  logs [-f|--follow] <issue> [--stage <key>]
+  logs [-f|--follow] <subject> [--stage <key>]
                                            the readable live log werk run or werk agent wrote for a model agent; key: intake, spec, build or review.<reviewer>
                                            (default: the issue's latest agent); -f: follow it until the agent ends
   dashboard [<dir>...]                     jobs, board, running agents and the journal, live in the terminal; read-only;
@@ -53,6 +54,8 @@ Commands:
   factory [<dir>...] [--print [--width <cols>]]
                                            the pipeline drawn from the config, live; --print writes it once as text;
                                            with folders, a tab (or with --print, a section) for each that has .werk/config.toml
+
+A <subject> is an issue (12, #12 or W-12) or routine:<name>.
 
 Exit codes: 0 done, 1 a step failed, 2 usage or invalid result.`;
 
@@ -138,6 +141,20 @@ function issueArg(positionals: string[], cmd: string): number {
   return n;
 }
 
+/** The subject of `started`, `report`, `agent`, `logs` and `log`: an issue (`12`, `#12`, `W-12`) or `routine:<name>`. */
+function subjectArg(positionals: string[], cmd: string): Subject {
+  const raw = positionals[1];
+  const s = raw ? parseSubject(raw) : null;
+  if (s === null) throw new UsageError(`${cmd} needs an issue number or routine:<name>`);
+  return s;
+}
+
+/** An action as `werk next --json` prints it: an issue action keeps `issue: <n>` in its first place, a routine action has `routine: <name>` there. */
+function wireAction(a: engine.Action): object {
+  const { subject, ...rest } = a;
+  return { ...subject, ...rest };
+}
+
 function onlyArg(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const n = parseIssueRef(raw);
@@ -159,7 +176,7 @@ function printHuman(cmd: string, out: unknown, source: { kind: string }): void {
     if (!actions.length) return console.log('no actions');
     for (const a of actions) {
       const who = a.kind === 'exec' ? a.command : `${a.reviewer ? `${a.reviewer} ${a.advisory ? 'advisory ' : ''}reviewer, ` : ''}profile ${a.agent!.profile}`;
-      console.log(`${ref(a.issue)} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
+      console.log(`${subjectLabel(a.subject, source)} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
     }
     return;
   }
@@ -302,7 +319,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       }
       case 'agent': {
-        const n = issueArg(positionals, cmd);
+        const n = engine.issueOf(subjectArg(positionals, cmd));
         const r = await runAgent(ctx, await engine.agentAction(ctx, n, values.reviewer));
         if (r.out) print('report', r.out, json, ctx.config.source);
         else if (r.error !== undefined) {
@@ -314,7 +331,7 @@ async function main(argv: string[]): Promise<number> {
       case 'run':
         return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json });
       case 'report':
-        out = await engine.report(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, failed: values.failed, tokens: tokensArg(values.tokens) });
+        out = await engine.report(ctx, engine.issueOf(subjectArg(positionals, cmd)), { session: values.session, reviewer: values.reviewer, failed: values.failed, tokens: tokensArg(values.tokens) });
         break;
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));
@@ -329,16 +346,17 @@ async function main(argv: string[]): Promise<number> {
         return r.pass ? 0 : 1;
       }
       case 'started':
-        out = engine.started(ctx, issueArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
+        out = engine.started(ctx, engine.issueOf(subjectArg(positionals, cmd)), { session: values.session, reviewer: values.reviewer });
         break;
       case 'logs': {
         if (json) throw new UsageError('logs does not support --json');
-        return await logs(ctx, issueArg(positionals, cmd), { stage: values.stage, follow: values.follow ?? false });
+        return await logs(ctx, subjectArg(positionals, cmd), { stage: values.stage, follow: values.follow ?? false });
       }
       case 'log': {
-        const issue = positionals[1] === undefined ? undefined : issueArg(positionals, cmd);
+        const subject = positionals[1] === undefined ? undefined : subjectArg(positionals, cmd);
+        const key = subject && subjectKey(subject);
         const from = values.since === undefined ? 0 : cutoffArg(values.since);
-        const entries = ctx.journal.read().filter((e) => (issue === undefined || e.issue === issue) && Date.parse(e.at) >= from);
+        const entries = ctx.journal.read().filter((e) => (key === undefined || subjectKey(entrySubject(e)) === key) && Date.parse(e.at) >= from);
         if (values.stats) {
           const done = entries.filter((e) => e.kind === 'transition' && e.to === 'done').map((e) => e.at).sort();
           let fixes: LaterFixes;
@@ -386,7 +404,7 @@ async function main(argv: string[]): Promise<number> {
 }
 
 function print(cmd: string, out: unknown, json: boolean, source: { kind: string }): void {
-  if (json) console.log(JSON.stringify(out, null, 2));
+  if (json) console.log(JSON.stringify(cmd === 'next' ? (out as engine.Action[]).map(wireAction) : out, null, 2));
   else printHuman(cmd, out, source);
 }
 

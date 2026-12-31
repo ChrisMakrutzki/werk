@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import type { Config } from '../config.js';
 import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
 import { readFileNoFollow } from '../exec.js';
-import type { JournalEntry } from '../journal.js';
+import { type IssueEntry, isIssueEntry, type JournalEntry, type StartedEntry } from '../journal.js';
 import { describe, runningActions } from '../journal.js';
 import { stats, type Stats } from '../stats.js';
 import { formatTokens } from '../usage.js';
@@ -78,14 +78,14 @@ export interface JobRow {
 /** Titles come from the journal's claims, so no view asks the board. */
 export function titles(entries: JournalEntry[]): Map<number, string> {
   const out = new Map<number, string>();
-  for (const e of entries) if (e.kind === 'claimed') out.set(e.issue, e.title);
+  for (const e of entries.filter(isIssueEntry)) if (e.kind === 'claimed') out.set(e.issue, e.title);
   return out;
 }
 
 export function jobRows(s: Snapshot, live: Live, finished: boolean): JobRow[] {
   const names = titles(s.entries);
   const since = new Map<number, string>();
-  for (const e of s.entries) if (e.kind === 'transition') since.set(e.issue, e.at);
+  for (const e of s.entries.filter(isIssueEntry)) if (e.kind === 'transition') since.set(e.issue, e.at);
   const { limits } = s.config;
   return s.jobs
     .filter((j) => finished || STAGE_KIND[j.stage] !== 'end')
@@ -133,9 +133,10 @@ export interface RunningAgent {
  * the job's next transition, or a drop.
  */
 export function runningAgents(entries: JournalEntry[], live?: Live): RunningAgent[] {
-  const out = [...runningActions(entries).values()].map((e): RunningAgent => {
+  // Issue actions only: how a running routine shows is for the routines to decide.
+  const out = [...runningActions(entries).values()].filter((e): e is StartedEntry & IssueEntry => isIssueEntry(e)).map((e): RunningAgent => {
     const { at, issue, kind: _, ...rest } = e;
-    return { ...rest, issue, started: at };
+    return { ...rest, issue, stage: rest.stage as Stage, started: at };
   });
   for (const a of out) {
     const tool = live?.lastTool.get(agentKey(a));
@@ -314,7 +315,7 @@ function localDayStart(now: number, back: number): number {
 /** Jobs claimed and not yet ended at time `t`, from the journal's transitions. */
 function activeAt(entries: JournalEntry[], t: number): number {
   const last = new Map<number, Stage>();
-  for (const e of entries) {
+  for (const e of entries.filter(isIssueEntry)) {
     if (Date.parse(e.at) > t) break;
     if (e.kind === 'transition') last.set(e.issue, e.to);
     if (e.kind === 'dropped') last.delete(e.issue);
@@ -326,7 +327,7 @@ function activeAt(entries: JournalEntry[], t: number): number {
 function leadTimes(entries: JournalEntry[]): { at: number; ms: number }[] {
   const claimed = new Map<number, number>();
   const out: { at: number; ms: number }[] = [];
-  for (const e of entries) {
+  for (const e of entries.filter(isIssueEntry)) {
     if (e.kind === 'claimed') claimed.set(e.issue, Date.parse(e.at));
     if (e.kind === 'transition' && e.to === 'done' && claimed.has(e.issue)) out.push({ at: Date.parse(e.at), ms: Date.parse(e.at) - claimed.get(e.issue)! });
   }

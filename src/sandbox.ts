@@ -10,6 +10,7 @@ import { ExecError, openAppendNoFollow, run, runStreamed, which } from './exec.j
 import { gitEnv, type GitIdentity, hostGitIdentity } from './git.js';
 import { type Proxy, startProxy } from './proxy.js';
 import { pidAlive, withPidLock } from './state.js';
+import { type Subject, subjectLabel, subjectPath, subjectSlug } from './subject.js';
 import { resolveToken, TokenStoreError, tokenStorePath } from './token.js';
 
 /** werk's base image: the `sandbox/` folder at the package root (see SHIPPED_PROMPTS in prompts.ts). */
@@ -95,11 +96,11 @@ export class SandboxRefusal extends Error {}
 /** The job's network exists but is not werk's: the refusal is kept, the network is left alone. */
 export class ForeignNetwork extends SandboxRefusal {}
 
-export const containerName = (root: string, issue: number): string => `werk-${repoSlug(root)}-${issue}`;
-export const volumeName = (root: string, issue: number): string => `${containerName(root, issue)}-node_modules`;
+export const containerName = (root: string, subject: Subject): string => `werk-${repoSlug(root)}-${subjectSlug(subject)}`;
+export const volumeName = (root: string, subject: Subject): string => `${containerName(root, subject)}-node_modules`;
 /** The job's own network: the same name as its container. */
-export const networkName = (root: string, issue: number): string => containerName(root, issue);
-export const oneShotName = (root: string, issue: number, stage: string): string => `${containerName(root, issue)}-${stage}`;
+export const networkName = (root: string, subject: Subject): string => containerName(root, subject);
+export const oneShotName = (root: string, subject: Subject, stage: string): string => `${containerName(root, subject)}-${stage}`;
 
 /** Hosts every sandbox may reach over HTTPS: Claude Code's API and telemetry, and the npm registry. A sandbox's `allow` adds to them. */
 export const DEFAULT_ALLOW = ['api.anthropic.com', 'statsig.anthropic.com', 'sentry.io', 'registry.npmjs.org'];
@@ -108,10 +109,10 @@ export const DEFAULT_ALLOW = ['api.anthropic.com', 'statsig.anthropic.com', 'sen
 export const effectiveAllow = (sandbox: Pick<Sandbox, 'allow'>): string[] => [...new Set([...DEFAULT_ALLOW, ...sandbox.allow])];
 
 /** The job's own Claude config dir, on the host; mounted at the same path. */
-export const claudeConfigDir = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'claude');
+export const claudeConfigDir = (root: string, subject: Subject): string => join(resolve(root), '.werk', 'state', subjectPath(subject), 'claude');
 
 /** The job's folder the container may write: base checkouts and mutation files for repro and mutation runs; mounted at the same path. */
-export const verifyDir = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'verify');
+export const verifyDir = (root: string, subject: Subject): string => join(resolve(root), '.werk', 'state', subjectPath(subject), 'verify');
 
 /** The per-user cache folder: `$XDG_CACHE_HOME` when absolute, else `~/Library/Caches` on darwin, else `~/.cache`. */
 function cacheDir(env: NodeJS.ProcessEnv): string {
@@ -121,11 +122,11 @@ function cacheDir(env: NodeJS.ProcessEnv): string {
 }
 
 /** The env file of a one-shot's stage, or of the job container for the werk process `pid` (each process writes its own); outside the main checkout, which every one-shot mounts. */
-export const envFilePath = (root: string, issue: number, stage?: string, env: NodeJS.ProcessEnv = process.env, pid: number = process.pid): string =>
-  join(cacheDir(env), 'werk', repoSlug(root), String(issue), stage ? `container.${stage}.env` : `container.${pid}.env`);
+export const envFilePath = (root: string, subject: Subject, stage?: string, env: NodeJS.ProcessEnv = process.env, pid: number = process.pid): string =>
+  join(cacheDir(env), 'werk', repoSlug(root), subjectPath(subject), stage ? `container.${stage}.env` : `container.${pid}.env`);
 
 /** Marks the job container as possibly holding a swapped mount (its removal failed after a mount race); next to the env file, outside the main checkout that one-shots mount. */
-export const unsafeMarkerPath = (root: string, issue: number, env: NodeJS.ProcessEnv = process.env): string => join(dirname(envFilePath(root, issue, undefined, env)), 'container.unsafe');
+export const unsafeMarkerPath = (root: string, subject: Subject, env: NodeJS.ProcessEnv = process.env): string => join(dirname(envFilePath(root, subject, undefined, env)), 'container.unsafe');
 
 const markerExists = (path: string): boolean => {
   try {
@@ -301,16 +302,16 @@ export function containerBin(env: NodeJS.ProcessEnv = process.env): string {
 const firstLine = (e: unknown): string => (e instanceof ExecError ? e.stderr.trim() || e.stdout.trim() || e.message : (e as Error).message).split('\n')[0]!;
 
 /** The env file content for a sandbox of the project, written to `file`. */
-export async function prepareEnvFile(root: string, issue: number, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env, withToken = true): Promise<void> {
-  const configDir = claudeConfigDir(root, issue);
+export async function prepareEnvFile(root: string, subject: Subject, sandbox: Sandbox, file: string, proxyUrl: string, host: NodeJS.ProcessEnv = process.env, withToken = true): Promise<void> {
+  const configDir = claudeConfigDir(root, subject);
   const content = envFileContent(sandbox, host, await hostGitIdentity(root), configDir, proxyUrl, withToken);
   ensureOwnDir(configDir);
   writeEnvFile(file, content);
 }
 
 /** Refuses, before any network, volume or container exists, what the env file would refuse. */
-async function checkEnvFile(root: string, issue: number, sandbox: Sandbox, host: NodeJS.ProcessEnv, withToken = true): Promise<void> {
-  envFileContent(sandbox, host, await hostGitIdentity(root), claudeConfigDir(root, issue), 'http://0.0.0.0:0', withToken);
+async function checkEnvFile(root: string, subject: Subject, sandbox: Sandbox, host: NodeJS.ProcessEnv, withToken = true): Promise<void> {
+  envFileContent(sandbox, host, await hostGitIdentity(root), claudeConfigDir(root, subject), 'http://0.0.0.0:0', withToken);
 }
 
 // ── the network ────────────────────────────────────────────────────────────
@@ -462,7 +463,7 @@ export async function closeAllProxies(): Promise<void> {
   await Promise.all([...proxies.keys()].map(closeProxy));
 }
 
-export const proxyLogPath = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', String(issue), 'proxy.log');
+export const proxyLogPath = (root: string, subject: Subject): string => join(resolve(root), '.werk', 'state', subjectPath(subject), 'proxy.log');
 
 interface Secured {
   /** Whether a host port answered the probe. */
@@ -473,11 +474,11 @@ interface Secured {
  * The part of a start both kinds of container share, once the container runs: the proxy on the gateway, the probe, then the
  * env file. Throws SandboxRefusal; the caller removes what it made, which closes the proxy.
  */
-async function secure(o: { bin: string; name: string; root: string; issue: number; sandbox: Sandbox; net: JobNetwork; envFile: string; withToken?: boolean }, env: NodeJS.ProcessEnv): Promise<Secured> {
-  mkdirSync(dirname(proxyLogPath(o.root, o.issue)), { recursive: true });
+async function secure(o: { bin: string; name: string; root: string; subject: Subject; sandbox: Sandbox; net: JobNetwork; envFile: string; withToken?: boolean }, env: NodeJS.ProcessEnv): Promise<Secured> {
+  mkdirSync(dirname(proxyLogPath(o.root, o.subject)), { recursive: true });
   let proxy: Proxy;
   try {
-    proxy = await startProxy({ host: o.net.gateway, subnet: o.net.subnet, allow: effectiveAllow(o.sandbox), log: proxyLogPath(o.root, o.issue) });
+    proxy = await startProxy({ host: o.net.gateway, subnet: o.net.subnet, allow: effectiveAllow(o.sandbox), log: proxyLogPath(o.root, o.subject) });
   } catch (e) {
     throw new SandboxRefusal(`could not start the network proxy on ${o.net.gateway}: ${(e as Error).message}`);
   }
@@ -486,7 +487,7 @@ async function secure(o: { bin: string; name: string; root: string; issue: numbe
   const stdout = await withCanary((port) => runProbe(o.bin, o.name, `${o.net.gateway}:${port}`, env));
   const verdict = parseProbe(stdout);
   if (!verdict.ok) throw new SandboxRefusal(verdict.reason);
-  await prepareEnvFile(o.root, o.issue, o.sandbox, o.envFile, `http://${o.net.gateway}:${proxy.port}`, env, o.withToken);
+  await prepareEnvFile(o.root, o.subject, o.sandbox, o.envFile, `http://${o.net.gateway}:${proxy.port}`, env, o.withToken);
   return { hostOpen: verdict.hostOpen };
 }
 
@@ -542,10 +543,10 @@ export async function hostListeners(env: NodeJS.ProcessEnv): Promise<{ ok: true;
 }
 
 /** The line printed, and appended to the action's log, when host ports answered the probe; it names the listeners when there are any. */
-export const hostPortsWarning = (issue: number, listeners: Listener[] = []): string =>
+export const hostPortsWarning = (subject: Subject, listeners: Listener[] = []): string =>
   listeners.length
-    ? `werk: warning: #${issue}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see docs/reference.md "Network"`
-    : `werk: warning: #${issue}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"`;
+    ? `werk: warning: ${subjectLabel(subject, { kind: 'github-project' })}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see docs/reference.md "Network"`
+    : `werk: warning: ${subjectLabel(subject, { kind: 'github-project' })}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"`;
 
 
 export type State = 'running' | 'stopped' | 'none';
@@ -615,8 +616,8 @@ function jobEnvFiles(folder: string): { file: string; pid: number }[] {
 }
 
 /** Removes a job's container, its volume, its network and its env files (every werk process's `container.<pid>.env`, and the legacy `container.env`), and closes its proxy; warnings for what failed, never a throw. */
-export async function removeJobSandbox(root: string, issue: number, env: NodeJS.ProcessEnv = process.env, keepNetwork = false): Promise<string[]> {
-  const name = containerName(root, issue);
+export async function removeJobSandbox(root: string, subject: Subject, env: NodeJS.ProcessEnv = process.env, keepNetwork = false): Promise<string[]> {
+  const name = containerName(root, subject);
   const warnings: string[] = [];
   await closeProxy(name);
   const bin = which('container', env.PATH);
@@ -625,16 +626,16 @@ export async function removeJobSandbox(root: string, issue: number, env: NodeJS.
     const gone = await deleteContainer(bin, name, env);
     if (gone === null) {
       try {
-        rmSync(unsafeMarkerPath(root, issue, env), { force: true });
+        rmSync(unsafeMarkerPath(root, subject, env), { force: true });
       } catch (e) {
-        warnings.push(`could not remove ${unsafeMarkerPath(root, issue, env)}: ${(e as Error).message}`);
+        warnings.push(`could not remove ${unsafeMarkerPath(root, subject, env)}: ${(e as Error).message}`);
       }
     }
-    for (const w of [gone, await deleteVolume(bin, volumeName(root, issue), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, issue), env)])]) if (w) warnings.push(w);
+    for (const w of [gone, await deleteVolume(bin, volumeName(root, subject), env), ...(keepNetwork ? [] : [await deleteNetwork(bin, networkName(root, subject), env)])]) if (w) warnings.push(w);
   }
-  const file = envFilePath(root, issue, undefined, env);
+  const file = envFilePath(root, subject, undefined, env);
   const folder = dirname(file);
-  for (const f of [...jobEnvFiles(folder).map((e) => e.file), join(folder, 'container.env'), join(resolve(root), '.werk', 'state', String(issue), 'container.env')]) {
+  for (const f of [...jobEnvFiles(folder).map((e) => e.file), join(folder, 'container.env'), join(resolve(root), '.werk', 'state', subjectPath(subject), 'container.env')]) {
     try {
       rmSync(f, { force: true });
     } catch (e) {
@@ -671,7 +672,7 @@ export interface JobStart {
   root: string;
   config: Config;
   sandboxName: string;
-  issue: number;
+  subject: Subject;
   worktree: string;
   /** The action's `.run.log`, where `setup` writes its output. */
   log: string;
@@ -697,9 +698,9 @@ export class MovedOn extends Error {
 export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = process.env): Promise<{ hostOpen: boolean }> {
   // Werk processes of one job (`werk agent` for each reviewer, `werk check`) may start it at once: one at a time, so the
   // first makes the container and the rest find it running, and none removes what another just started.
-  const lock = startLockPath(o.root, o.issue);
+  const lock = startLockPath(o.root, o.subject);
   mkdirSync(dirname(lock), { recursive: true });
-  return withPidLock(lock, START_LOCK_MS, `the container of #${o.issue} is being started by another werk process (${lock}); remove it if no werk process is running`, async () => {
+  return withPidLock(lock, START_LOCK_MS, `the container of ${subjectLabel(o.subject, { kind: 'github-project' })} is being started by another werk process (${lock}); remove it if no werk process is running`, async () => {
     const at = o.proceed ? await o.proceed() : null;
     if (at) throw new MovedOn(at);
     return startJobContainerLocked(o, env);
@@ -707,7 +708,7 @@ export async function startJobContainer(o: JobStart, env: NodeJS.ProcessEnv = pr
 }
 
 /** The lock a start of a job's container holds; apart from the job's own lock, so a report never waits for a `setup`. */
-const startLockPath = (root: string, issue: number): string => join(resolve(root), '.werk', 'state', `${issue}.start.lock`);
+export const startLockPath = (root: string, subject: Subject): string => join(resolve(root), '.werk', 'state', `${subjectPath(subject)}.start.lock`);
 
 /** How long a start waits for another werk process's: long enough for a `setup` like an install. */
 const START_LOCK_MS = 30 * 60_000;
@@ -715,13 +716,13 @@ const START_LOCK_MS = 30 * 60_000;
 async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Promise<{ hostOpen: boolean }> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
-  const envFile = envFilePath(o.root, o.issue, undefined, env);
+  const envFile = envFilePath(o.root, o.subject, undefined, env);
   pruneStaleEnvFiles(dirname(envFile));
-  const name = containerName(o.root, o.issue);
-  const volume = volumeName(o.root, o.issue);
-  const marker = unsafeMarkerPath(o.root, o.issue, env);
+  const name = containerName(o.root, o.subject);
+  const volume = volumeName(o.root, o.subject);
+  const marker = unsafeMarkerPath(o.root, o.subject, env);
   const fail = async (reason: string, foreign = false, mountRace = false): Promise<never> => {
-    const warnings = await removeJobSandbox(o.root, o.issue, env, foreign);
+    const warnings = await removeJobSandbox(o.root, o.subject, env, foreign);
     if (mountRace && warnings.some((w) => w.includes(`could not remove container ${name}`))) {
       try {
         writeEnvFile(marker, reason);
@@ -734,7 +735,7 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
     throw foreign ? new ForeignNetwork(message) : new SandboxRefusal(message);
   };
 
-  await checkEnvFile(o.root, o.issue, sandbox, env, o.token);
+  await checkEnvFile(o.root, o.subject, sandbox, env, o.token);
   if (markerExists(marker)) {
     const w = await deleteContainer(bin, name, env);
     if (w) throw new SandboxRefusal(`container ${name} may hold a swapped mount and could not be removed: ${w}; remove it with container delete --force ${name}`);
@@ -744,11 +745,11 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
       throw new SandboxRefusal(`could not remove ${marker}: ${(e as Error).message}`);
     }
   }
-  mkdirSync(dirname(verifyDir(o.root, o.issue)), { recursive: true });
+  mkdirSync(dirname(verifyDir(o.root, o.subject)), { recursive: true });
   const state = await containerState(bin, name, env);
   let net: JobNetwork;
   try {
-    net = await ensureJobNetwork(bin, networkName(o.root, o.issue), env);
+    net = await ensureJobNetwork(bin, networkName(o.root, o.subject), env);
   } catch (e) {
     return fail((e as Error).message, e instanceof ForeignNetwork);
   }
@@ -779,9 +780,9 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
       const checked: [string, Stats][] = [];
       const own = (path: string) => checked.push([path, ensureOwnDir(path)]);
       if (commonDir !== undefined) for (const d of ['hooks', 'info']) own(join(commonDir, d));
-      own(claudeConfigDir(o.root, o.issue));
-      own(verifyDir(o.root, o.issue));
-      const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.issue), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.issue), verifyDir: verifyDir(o.root, o.issue) });
+      own(claudeConfigDir(o.root, o.subject));
+      own(verifyDir(o.root, o.subject));
+      const argv = jobRunArgs({ name, volume, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network: networkName(o.root, o.subject), worktree: o.worktree, commonDir, configDir: claudeConfigDir(o.root, o.subject), verifyDir: verifyDir(o.root, o.subject) });
       await run(bin, argv, { env });
       ran = true;
       // Another container may have swapped a mount source between the check and the mount.
@@ -792,7 +793,7 @@ async function startJobContainerLocked(o: JobStart, env: NodeJS.ProcessEnv): Pro
   }
   let hostOpen: boolean;
   try {
-    ({ hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile, withToken: o.token }, env));
+    ({ hostOpen } = await secure({ bin, name, root: o.root, subject: o.subject, sandbox, net, envFile, withToken: o.token }, env));
   } catch (e) {
     return fail(e instanceof SandboxRefusal ? e.message : (e as Error).message);
   }
@@ -837,13 +838,13 @@ export interface PreparedOneShot {
  * A one-shot's container, running and secured (proxy, probe, env file), with the argv that runs its command. Throws
  * SandboxRefusal; a refused one-shot leaves nothing behind but the job's network, which only goes when nothing else needs it.
  */
-export async function prepareOneShot(o: { root: string; config: Config; sandboxName: string; issue: number; stage: string; command: string }, env: NodeJS.ProcessEnv = process.env): Promise<PreparedOneShot> {
+export async function prepareOneShot(o: { root: string; config: Config; sandboxName: string; subject: Subject; stage: string; command: string }, env: NodeJS.ProcessEnv = process.env): Promise<PreparedOneShot> {
   const sandbox = o.config.sandboxes[o.sandboxName]!;
   const bin = containerBin(env);
-  const envFile = envFilePath(o.root, o.issue, o.stage, env);
-  const name = oneShotName(o.root, o.issue, o.stage);
-  const network = networkName(o.root, o.issue);
-  await checkEnvFile(o.root, o.issue, sandbox, env);
+  const envFile = envFilePath(o.root, o.subject, o.stage, env);
+  const name = oneShotName(o.root, o.subject, o.stage);
+  const network = networkName(o.root, o.subject);
+  await checkEnvFile(o.root, o.subject, sandbox, env);
   const undo = async (reason: string, foreign = false): Promise<never> => {
     await closeProxy(name);
     await deleteContainer(bin, name, env);
@@ -858,12 +859,12 @@ export async function prepareOneShot(o: { root: string; config: Config; sandboxN
     return undo((e as Error).message, e instanceof ForeignNetwork);
   }
   try {
-    await run(bin, oneShotArgs({ name, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network, root: resolve(o.root), stateDir: dirname(claudeConfigDir(o.root, o.issue)) }), { env });
+    await run(bin, oneShotArgs({ name, image: sandboxImage(o.sandboxName, sandbox, o.root), sandbox, network, root: resolve(o.root), stateDir: dirname(claudeConfigDir(o.root, o.subject)) }), { env });
   } catch (e) {
     return undo(e instanceof SandboxRefusal ? e.message : `container run failed: ${firstLine(e)}`);
   }
   try {
-    const { hostOpen } = await secure({ bin, name, root: o.root, issue: o.issue, sandbox, net, envFile }, env);
+    const { hostOpen } = await secure({ bin, name, root: o.root, subject: o.subject, sandbox, net, envFile }, env);
     return { bin, name, envFile, argv: execArgs(name, envFile, resolve(o.root), o.command), hostOpen };
   } catch (e) {
     return undo((e as Error).message);

@@ -1164,4 +1164,38 @@ describe('waiting and limits', () => {
     assert.equal(werk('frobnicate').code, 2);
     assert.equal(werk('resume', '8').code, 2);
   });
+
+  it('takes a routine subject: no routine yet for started, report and agent; log and logs read its (empty) journal', () => {
+    for (const cmd of ['started', 'report', 'agent']) {
+      const r = werk(cmd, 'routine:deps');
+      assert.equal(r.code, 2, cmd);
+      assert.deepEqual(r.out, { error: 'no routine "deps"' });
+    }
+    const log = werk('log', 'routine:deps');
+    assert.equal(log.code, 0);
+    assert.deepEqual(log.out, []);
+    assert.deepEqual(werk('log', 'routine:deps', '--stats').code, 0);
+    const logs = spawnSync(process.execPath, [CLI, '-C', root, 'logs', 'routine:deps'], { encoding: 'utf8' });
+    assert.equal(logs.status, 2);
+    assert.match(logs.stderr, /no agent has run for routine deps/);
+  });
+
+  it('rejects a malformed routine subject and keeps the other commands issue-only', () => {
+    for (const bad of ['routine:', 'routine:../x', 'routine:A', 'routine:a_b']) {
+      for (const cmd of ['started', 'report', 'agent', 'log']) {
+        const r = werk(cmd, bad);
+        assert.equal(r.code, 2, `${cmd} ${bad}`);
+        assert.deepEqual(r.out, { error: `${cmd} needs an issue number or routine:<name>` });
+      }
+      const logs = spawnSync(process.execPath, [CLI, '-C', root, 'logs', bad], { encoding: 'utf8' });
+      assert.equal(logs.status, 2, `logs ${bad}`);
+      assert.match(logs.stderr, /logs needs an issue number or routine:<name>/);
+    }
+    for (const cmd of ['gate', 'check', 'resume', 'drop']) {
+      const r = werk(cmd, 'routine:deps');
+      assert.equal(r.code, 2, cmd);
+      assert.deepEqual(r.out, { error: `${cmd} needs an issue number` });
+    }
+    assert.deepEqual(werk('next', '--only', 'routine:deps').out, { error: '--only needs an issue number' });
+  });
 });
