@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
-import type { Stage } from './types.js';
+import { issueRef, type Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
 import { parseResult, type ResultStage } from './results.js';
@@ -105,6 +105,9 @@ const key = (a: Action): string => (a.kind === 'exec' ? a.command! : a.result_fi
 const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` : a.stage);
 const mtime = (file: string): number | null => (existsSync(file) ? statSync(file).mtimeMs : null);
 const say = (text: string): void => console.error(text);
+
+/** How a person sees the issue number of a job: `W-12` for the files source, else `#12`. */
+const refOf = (ctx: Pick<Ctx, 'config'>, n: number): string => issueRef(ctx.config.source, n);
 
 /** How long an interrupt waits for the containers to be removed before returning anyway. */
 const CLEANUP_MS = 8000;
@@ -221,7 +224,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
             .filter(([, u]) => u.job === job)
             .map(async ([name, u]) => {
               const warnings = u.job ? await removeJobSandbox(ctx.root, u.issue, process.env, u.foreignNet) : await removeOneShot(name, u.envFile).then((w) => (w ? [w] : []));
-              for (const w of warnings) say(`werk: warning: #${u.issue}: ${w}`);
+              for (const w of warnings) say(`werk: warning: ${refOf(ctx, u.issue)}: ${w}`);
             }),
         );
       }
@@ -245,7 +248,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
     try {
       engine.started(ctx, a.issue, { reviewer: a.reviewer, ...(session ? { session } : {}) });
     } catch (e) {
-      say(`#${a.issue} ${label(a)}: started not journaled: ${(e as Error).message}`);
+      say(`${refOf(ctx, a.issue)} ${label(a)}: started not journaled: ${(e as Error).message}`);
     }
   }
 
@@ -332,12 +335,12 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
       let result: StopResult;
       try {
         const out = await engine.stopped(ctx, a.issue, { stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), ...(r.model && (r.model.seen ?? r.model.session) ? { session: r.model.seen ?? r.model.session } : {}), why, reason });
-        say(`#${a.issue} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
         result = { kind: 'stopped', stage: out.stage };
       } catch (e) {
         givenUp.add(r.key);
         if (!(e instanceof UsageError)) hooks.fail();
-        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: ${(e as Error).message}`);
         result = e instanceof UsageError ? { kind: 'moved' } : { kind: 'failed', message: (e as Error).message };
       }
       if (inContainer) {
@@ -345,7 +348,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
         const foreignNet = used.get(name)?.foreignNet;
         used.delete(name);
         starts.delete(name);
-        for (const w of await removeJobSandbox(ctx.root, a.issue, process.env, foreignNet)) say(`werk: warning: #${a.issue}: ${w}`);
+        for (const w of await removeJobSandbox(ctx.root, a.issue, process.env, foreignNet)) say(`werk: warning: ${refOf(ctx, a.issue)}: ${w}`);
       }
       writeLive(a, formatLine({ kind: 'werk', text: `stopped: ${reason}` }));
       return result;
@@ -431,7 +434,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
         if (oneShot) {
           used.delete(oneShot.name);
           const w = await removeOneShot(oneShot.name, oneShot.envFile);
-          if (w) say(`werk: warning: #${a.issue}: ${w}`);
+          if (w) say(`werk: warning: ${refOf(ctx, a.issue)}: ${w}`);
         }
       }
     };
@@ -442,7 +445,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
         return null;
       }
       r.refused = `sandbox ${sandbox}: ${(e as Error).message}`;
-      say(`#${a.issue} ${label(a)}: ${r.refused}`);
+      say(`${refOf(ctx, a.issue)} ${label(a)}: ${r.refused}`);
       givenUp.add(r.key);
       hooks.fail();
       return null;
@@ -458,7 +461,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
 
   function sayStarted(a: Action): void {
     const how = a.kind === 'agent' ? (a.agent!.model !== undefined ? `model ${a.agent!.model}` : `command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]}`) : '';
-    say(a.kind === 'exec' ? `#${a.issue} ${a.stage}: started` : `#${a.issue} ${label(a)}: started (${how})`);
+    say(a.kind === 'exec' ? `${refOf(ctx, a.issue)} ${a.stage}: started` : `${refOf(ctx, a.issue)} ${label(a)}: started (${how})`);
   }
 
   // ── model profiles ───────────────────────────────────────────────────────
@@ -525,8 +528,8 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
       try {
         const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, ...(session ? { session } : {}), ...(usage ? { usage } : {}) });
         markHandled(a);
-        if (out.counted) say(`#${a.issue} ${label(a)}: already counted with the round, now ${out.stage}`);
-        else say(`#${a.issue} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        if (out.counted) say(`${refOf(ctx, a.issue)} ${label(a)}: already counted with the round, now ${out.stage}`);
+        else say(`${refOf(ctx, a.issue)} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
         return { kind: 'reported', out };
       } catch (e) {
         if (e instanceof UsageError) {
@@ -534,23 +537,23 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
           if (gone) return { kind: 'moved', at: gone };
           // Our own file is valid; another reviewer's is not, or the job moved on. Their handling decides.
           markHandled(a);
-          say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+          say(`${refOf(ctx, a.issue)} ${label(a)}: ${(e as Error).message}`);
           return { kind: 'refused', message: (e as Error).message };
         }
         givenUp.add(k);
         hooks.fail();
-        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: ${(e as Error).message}`);
         return { kind: 'failed', message: (e as Error).message };
       }
     }
 
-    const message = `invalid ${a.stage} result for #${a.issue}: ${own}`;
+    const message = `invalid ${a.stage} result for ${refOf(ctx, a.issue)}: ${own}`;
     ctx.journal.append(a.issue, { kind: 'report', stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), valid: false, error: own });
 
     if (!rejected.has(k)) {
       const paragraph = `werk rejected your result: ${message}. Fix the result file, then stop.`;
       if (hooks.halted()) {
-        say(`#${a.issue} ${label(a)}: ${message}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: ${message}`);
         return { kind: 'halted' };
       }
       rejected.set(k, paragraph);
@@ -561,10 +564,10 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
       } catch (e) {
         givenUp.add(k);
         hooks.fail();
-        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: ${(e as Error).message}`);
         return { kind: 'failed', message: (e as Error).message };
       }
-      say(`#${a.issue} ${label(a)}: result rejected, starting again`);
+      say(`${refOf(ctx, a.issue)} ${label(a)}: result rejected, starting again`);
       return { kind: 'rerun', paragraph };
     }
 
@@ -573,11 +576,11 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
       givenUp.add(k);
       try {
         const out = await engine.report(ctx, a.issue, { reviewer: a.reviewer, failed: true });
-        say(`#${a.issue} ${label(a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
         return { kind: 'advisory', out };
       } catch (e) {
         if (!(e instanceof UsageError)) hooks.fail();
-        say(`#${a.issue} ${label(a)}: ${(e as Error).message}`);
+        say(`${refOf(ctx, a.issue)} ${label(a)}: ${(e as Error).message}`);
         if (e instanceof UsageError) {
           const gone = moved?.();
           return gone ? { kind: 'moved', at: gone } : { kind: 'advisory-refused', message: (e as Error).message };
@@ -589,7 +592,7 @@ function createRunner(ctx: Ctx, hooks: Hooks) {
     ctx.journal.append(a.issue, { kind: 'abandoned', stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), error: message });
     givenUp.add(k);
     hooks.fail();
-    say(`#${a.issue} ${label(a)}: result rejected twice, left for a person: ${message}`);
+    say(`${refOf(ctx, a.issue)} ${label(a)}: result rejected twice, left for a person: ${message}`);
     return { kind: 'abandoned', message };
   }
 
@@ -657,10 +660,10 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     if (r.refused) return;
     const a = r.action;
     if (a.kind === 'exec') {
-      if (code === 0 || code === 1) say(`#${a.issue} ${a.stage}: done`);
+      if (code === 0 || code === 1) say(`${refOf(ctx, a.issue)} ${a.stage}: done`);
       else {
         failed = true;
-        say(`#${a.issue} ${a.stage}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
+        say(`${refOf(ctx, a.issue)} ${a.stage}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
       }
       return;
     }
@@ -759,7 +762,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   else if (!jobs.length) console.log('nothing to do');
   else {
     for (const j of jobs) {
-      console.log(`#${j.issue} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);
+      console.log(`${refOf(ctx, j.issue)} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);
       for (const l of engine.findingLines(j.findings)) console.log(l);
     }
   }
@@ -874,7 +877,7 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
   try {
     // Seen by `werk next` in any process: this action's prompt file is not rewritten while this runs. Claimed first in the try, so the finally releases it.
     const other = ctx.store.claimLiveMarker(a.issue, marker);
-    const name = `#${a.issue} ${a.stage}${a.reviewer ? ` (${a.reviewer})` : ''}`;
+    const name = `${refOf(ctx, a.issue)} ${a.stage}${a.reviewer ? ` (${a.reviewer})` : ''}`;
     if (other === 'contended') return { code: 2, error: `${name} is being claimed by another werk agent at the same moment; nothing started` };
     if (other !== undefined) return { code: 2, error: `${name} already runs in werk agent (pid ${other})` };
     rt = createRunner(ctx, { halted: () => signal !== null, interrupted: () => signal !== null, fail: () => {}, movedOn: lockedMoved });

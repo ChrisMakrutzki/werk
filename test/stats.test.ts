@@ -202,6 +202,9 @@ describe('log --stats merged jobs by rounds, and later fixes', () => {
     assert.deepEqual(marked({ number: 97, created: at(20), body: 'Unfixes #1' }), []);
     assert.deepEqual(marked({ number: 98, created: at(20), body: 'xfollow-up to #87' }), []);
     assert.deepEqual(marked({ number: 99, created: at(20), body: 'See (fixes #1)' }), [[1, 99]]);
+    assert.deepEqual(marked({ number: 100, created: at(20), body: 'Follow-up to W-1 (PR #87): the `code` reviewer' }), [[1, 100]]);
+    assert.deepEqual(marked({ number: 101, created: at(20), body: 'fixes w-1' }), [[1, 101]]);
+    assert.deepEqual(marked({ number: 102, created: at(20), body: 'Follow-up to W-10' }), []);
   });
 
   it('counts a job with a revert and a follow-up once', () => {

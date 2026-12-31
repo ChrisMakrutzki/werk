@@ -5,13 +5,13 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { after, describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, fileCountCheck, flagCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, ignoredCheck, issuesCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
 import { FixtureForge } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
 import { parseListeners } from '../src/sandbox.js';
-import { newJob } from '../src/types.js';
+import { issueRef, newJob, parseIssueRef } from '../src/types.js';
 import { BASE_CONFIG, config } from './helpers.js';
 
 // `doctor(dir)` reads the token store from process.env: keep it off the developer's real one (this file runs in its own process).
@@ -195,6 +195,106 @@ describe('review.should config', () => {
   it('a fixture source with "file" needs no backlog', () => {
     assert.equal(config({ review: { should: 'file' } }).review.should, 'file');
   });
+});
+
+describe('files source config', () => {
+  it('kind = "files" parses and takes no other key', () => {
+    assert.deepEqual(config({ source: { kind: 'files' } }).source, { kind: 'files' });
+    assert.throws(() => config({ source: { kind: 'files', dir: 'issues' } }), ConfigError);
+    assert.throws(() => config({ source: { kind: 'files', backlog: 'Backlog' } }), ConfigError);
+  });
+  it('review.should = "file" is valid without a backlog', () => {
+    assert.equal(config({ source: { kind: 'files' }, review: { should: 'file' } }).review.should, 'file');
+  });
+  it('the branch default is W-based for files and #-based otherwise; a custom template is kept', () => {
+    assert.equal(config({ source: { kind: 'files' } }).branch, '{type}/{slug}-W-{issue}');
+    assert.equal(config().branch, '{type}/{slug}-#{issue}');
+    assert.equal(config({ source: { kind: 'github-project', owner: 'o', number: 1, status: Object.fromEntries(['ready', 'in_progress', 'needs_info', 'spec_review', 'approved', 'needs_human', 'ready_to_merge', 'done', 'rejected'].map((k) => [k, k])) } }).branch, '{type}/{slug}-#{issue}');
+    assert.equal(config({ source: { kind: 'files' }, branch: 'w/{issue}' }).branch, 'w/{issue}');
+    assert.equal(config({ branch: '{type}-{issue}' }).branch, '{type}-{issue}');
+  });
+});
+
+describe('issue refs', () => {
+  it('issueRef is W-n for files and #n otherwise', () => {
+    assert.equal(issueRef({ kind: 'files' }, 12), 'W-12');
+    assert.equal(issueRef({ kind: 'github-project' }, 12), '#12');
+    assert.equal(issueRef({ kind: 'fixture' }, 12), '#12');
+  });
+  it('parseIssueRef reads 12, #12, W-12 and w-12, and nothing else', () => {
+    for (const raw of ['12', '#12', 'W-12', 'w-12']) assert.equal(parseIssueRef(raw), 12);
+    for (const raw of ['', '0', 'x', '#', 'W-', '1.5', '-3', 'W12', 'W-1-2', '12abc']) assert.equal(parseIssueRef(raw), null, raw);
+  });
+});
+
+describe('doctor files source', () => {
+  const withDir = (fn: (root: string, issues: string) => void | Promise<void>) => async () => {
+    const root = mkdtempSync(join(tmpdir(), 'werk-doctor-files-'));
+    const issues = join(root, '.werk', 'issues');
+    mkdirSync(issues, { recursive: true });
+    try {
+      await fn(root, issues);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  const issue = (status: string, extra = '') => `---\nstatus: ${status}\n${extra}---\n# T\n`;
+
+  it('a missing directory is green', () => {
+    const root = mkdtempSync(join(tmpdir(), 'werk-doctor-files-'));
+    try {
+      assert.deepEqual(issuesCheck(root), { name: 'issues', ok: true, detail: 'no issues yet' });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('passes a valid directory, with logs and temp files', withDir((root, issues) => {
+    writeFileSync(join(issues, '1-a.md'), issue('ready'));
+    writeFileSync(join(issues, '2-b.md'), issue('done', 'closed_as: completed\n'));
+    writeFileSync(join(issues, '2.log.md'), 'x');
+    writeFileSync(join(issues, '.tmp-1-x'), 'x');
+    assert.deepEqual(issuesCheck(root), { name: 'issues', ok: true, detail: '2 issues in .werk/issues/' });
+  }));
+  it('fails an invalid status, a bad closed_as and missing frontmatter, naming each file', withDir((root, issues) => {
+    writeFileSync(join(issues, '1-a.md'), issue('nope'));
+    writeFileSync(join(issues, '2-b.md'), issue('done', 'closed_as: maybe\n'));
+    writeFileSync(join(issues, '3-c.md'), '# no frontmatter\n');
+    const c = issuesCheck(root);
+    assert.equal(c.ok, false);
+    for (const f of ['1-a.md', '2-b.md', '3-c.md']) assert.match(c.detail, new RegExp(f.replace('.', '\\.')));
+  }));
+  it('fails a duplicate number and a file without a number', withDir((root, issues) => {
+    writeFileSync(join(issues, '1-a.md'), issue('ready'));
+    writeFileSync(join(issues, '1-b.md'), issue('ready'));
+    writeFileSync(join(issues, 'notes.md'), 'x');
+    const c = issuesCheck(root);
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /1-a\.md and 1-b\.md/);
+    assert.match(c.detail, /notes\.md/);
+  }));
+  it('fails closed_as on an open status', withDir((root, issues) => {
+    writeFileSync(join(issues, '1-a.md'), issue('ready', 'closed_as: completed\n'));
+    const c = issuesCheck(root);
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /1-a\.md.*closed_as/);
+  }));
+  it('warns about a log without an issue file', withDir((root, issues) => {
+    writeFileSync(join(issues, '7.log.md'), 'x');
+    const c = issuesCheck(root);
+    assert.equal(c.ok, true);
+    assert.equal(c.warn, true);
+    assert.match(c.detail, /7\.log\.md/);
+  }));
+  it('the gitignore check wants .werk/issues/ ignored for files only', withDir(async (root) => {
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    writeFileSync(join(root, '.gitignore'), '.werk/state/\n.werk/config.local.toml\n');
+    assert.equal((await ignoredCheck(root)).ok, true);
+    const files = await ignoredCheck(root, true);
+    assert.equal(files.ok, false);
+    assert.match(files.detail, /\.werk\/issues\//);
+    writeFileSync(join(root, '.gitignore'), '.werk/state/\n.werk/issues/\n.werk/config.local.toml\n');
+    assert.equal((await ignoredCheck(root, true)).ok, true);
+  }));
 });
 
 describe('run config', () => {
@@ -676,6 +776,14 @@ describe('dependsOn', () => {
     assert.deepEqual(deps('Depends on owner/repo#3'), []);
     assert.deepEqual(deps('Depends on issue 3'), []);
     assert.deepEqual(deps('Depends on #2/x'), []);
+  });
+
+  it('reads W-n like #n, in any case, and mixes both forms', () => {
+    assert.deepEqual(deps('Depends on W-3 and W-5'), [3, 5]);
+    assert.deepEqual(deps('depends on w-3, #4'), [3, 4]);
+    assert.deepEqual(deps('Depends on #4 and W-3 and W-3'), [3, 4]);
+    assert.deepEqual(deps('Depends on W-2/x'), []);
+    assert.deepEqual(deps('See W-5.'), []);
   });
 
   it('drops the issue itself and duplicates, and sorts', () => {

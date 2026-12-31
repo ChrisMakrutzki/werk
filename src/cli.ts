@@ -12,6 +12,7 @@ import { UsageError } from './engine.js';
 import { describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
+import { issueRef, parseIssueRef } from './types.js';
 import { run, runAgent } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
 import { removeToken, tokenStorePath, writeToken } from './token.js';
@@ -132,15 +133,15 @@ function cutoffArg(raw: string): number {
 
 function issueArg(positionals: string[], cmd: string): number {
   const raw = positionals[1];
-  const n = Number(raw?.replace(/^#/, ''));
-  if (!raw || !Number.isInteger(n) || n <= 0) throw new UsageError(`${cmd} needs an issue number`);
+  const n = raw ? parseIssueRef(raw) : null;
+  if (n === null) throw new UsageError(`${cmd} needs an issue number`);
   return n;
 }
 
 function onlyArg(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
-  const n = Number(raw.replace(/^#/, ''));
-  if (!Number.isInteger(n) || n <= 0) throw new UsageError('--only needs an issue number');
+  const n = parseIssueRef(raw);
+  if (n === null) throw new UsageError('--only needs an issue number');
   return n;
 }
 
@@ -151,13 +152,14 @@ function tokensArg(raw: string | undefined): number | undefined {
   return n;
 }
 
-function printHuman(cmd: string, out: unknown): void {
+function printHuman(cmd: string, out: unknown, source: { kind: string }): void {
+  const ref = (n: number) => issueRef(source, n);
   if (cmd === 'next') {
     const actions = out as engine.Action[];
     if (!actions.length) return console.log('no actions');
     for (const a of actions) {
       const who = a.kind === 'exec' ? a.command : `${a.reviewer ? `${a.reviewer} ${a.advisory ? 'advisory ' : ''}reviewer, ` : ''}profile ${a.agent!.profile}`;
-      console.log(`#${a.issue} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
+      console.log(`${ref(a.issue)} ${a.stage}: ${who}${a.prompt_file ? `\n  prompt ${a.prompt_file}\n  result ${a.result_file}` : ''}`);
     }
     return;
   }
@@ -171,7 +173,7 @@ function printHuman(cmd: string, out: unknown): void {
         j.pr ? `PR ${j.pr.url}` : null,
         j.worktree,
       ].filter(Boolean);
-      console.log(`#${j.issue} ${j.stage}${extra.length ? ` (${extra.join(', ')})` : ''}${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
+      console.log(`${ref(j.issue)} ${j.stage}${extra.length ? ` (${extra.join(', ')})` : ''}${j.waiting_for ? `\n  waiting for ${j.waiting_for}` : ''}`);
       for (const l of engine.findingLines(j.findings)) console.log(l);
     }
     return;
@@ -179,12 +181,12 @@ function printHuman(cmd: string, out: unknown): void {
   if (cmd === 'log') {
     const entries = out as JournalEntry[];
     if (!entries.length) return console.log('no journal entries');
-    for (const e of entries) console.log(describe(e));
+    for (const e of entries) console.log(describe(e, source));
     return;
   }
   if (cmd === 'started') {
     const r = out as { issue: number; stage: string; reviewer?: string };
-    return console.log(`#${r.issue}: started ${r.stage}${r.reviewer ? ` (${r.reviewer})` : ''}`);
+    return console.log(`${ref(r.issue)}: started ${r.stage}${r.reviewer ? ` (${r.reviewer})` : ''}`);
   }
   if (cmd === 'drop') {
     const d = out as Awaited<ReturnType<typeof engine.drop>>;
@@ -192,10 +194,10 @@ function printHuman(cmd: string, out: unknown): void {
     return;
   }
   const r = out as { issue: number; stage: string; reviewer?: string; waiting_for?: string[]; pass?: boolean; log?: string; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string };
-  const carried = r.carried?.length ? `, branch carries ${r.carried.map((c) => `#${c.issue}`).join(', ')}` : '';
+  const carried = r.carried?.length ? `, branch carries ${r.carried.map((c) => ref(c.issue)).join(', ')}` : '';
   const gate = r.repro ? `gate passed (log ${r.log}), but no test fails without the change: ${r.repro}; ` : r.mutation ? `gate passed (log ${r.log}), but ${r.mutation}; ` : r.pass === undefined && !carried ? '' : `${cmd === 'check' ? `check ${r.reviewer}` : 'gate'} ${r.pass || carried ? 'passed' : 'failed'}${carried} (log ${r.log}); `;
   const waiting = r.waiting_for ? `; waiting for ${r.waiting_for.join(', ')}` : '';
-  console.log(`#${r.issue}: ${gate}now ${r.stage}${waiting}`);
+  console.log(`${ref(r.issue)}: ${gate}now ${r.stage}${waiting}`);
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -302,7 +304,7 @@ async function main(argv: string[]): Promise<number> {
       case 'agent': {
         const n = issueArg(positionals, cmd);
         const r = await runAgent(ctx, await engine.agentAction(ctx, n, values.reviewer));
-        if (r.out) print('report', r.out, json);
+        if (r.out) print('report', r.out, json, ctx.config.source);
         else if (r.error !== undefined) {
           if (json) console.log(JSON.stringify({ error: r.error }));
           else console.error(`werk: ${r.error}`);
@@ -317,13 +319,13 @@ async function main(argv: string[]): Promise<number> {
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));
         out = r;
-        print(cmd, out, json);
+        print(cmd, out, json, ctx.config.source);
         return r.pass ? 0 : 1;
       }
       case 'check': {
         const r = await engine.check(ctx, issueArg(positionals, cmd), values.reviewer);
         out = r;
-        print(cmd, out, json);
+        print(cmd, out, json, ctx.config.source);
         return r.pass ? 0 : 1;
       }
       case 'started':
@@ -347,7 +349,7 @@ async function main(argv: string[]): Promise<number> {
           }
           const s = stats(entries, fixes);
           if (json) console.log(JSON.stringify(s, null, 2));
-          else console.log(describeStats(s));
+          else console.log(describeStats(s, ctx.config.source));
           return 0;
         }
         out = entries;
@@ -365,7 +367,7 @@ async function main(argv: string[]): Promise<number> {
       default:
         throw new UsageError(`unknown command "${cmd}"\n\n${USAGE}`);
     }
-    print(cmd, out, json);
+    print(cmd, out, json, ctx.config.source);
     if (cmd === 'status' && !json) {
       const cap = ctx.config.limits.awaiting_review;
       const counted = engine.awaitingReview(ctx);
@@ -383,9 +385,9 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-function print(cmd: string, out: unknown, json: boolean): void {
+function print(cmd: string, out: unknown, json: boolean, source: { kind: string }): void {
   if (json) console.log(JSON.stringify(out, null, 2));
-  else printHuman(cmd, out);
+  else printHuman(cmd, out, source);
 }
 
 process.exitCode = await main(process.argv.slice(2));

@@ -1,4 +1,4 @@
-You are the **spec writer** for issue #{{issue_number}}: write the specification a builder implements and reviewers check the change against.
+You are the **spec writer** for issue {{issue_ref}}: write the specification a builder implements and reviewers check the change against.
 
 Main checkout: `{{cwd}}`. It may lag `{{base}}`: werk fetched `{{base}}` just before writing this prompt, and it is where the builder starts. Read the code the change touches at `{{base}}`, e.g. `git show {{base}}:<path>`, `git grep <pattern> {{base}}`, `git log {{base}}`, not from the files on disk; change nothing.
 

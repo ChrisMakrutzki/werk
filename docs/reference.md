@@ -1,6 +1,6 @@
 # werk reference
 
-werk (German for *factory*) takes issues from a GitHub Project board and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and, unless a project lets werk merge, what leaves it.
+werk (German for *factory*) takes issues from a GitHub Project board (or from Markdown files in `.werk/issues/`, see Files source) and turns each into a reviewed pull request. Coding agents do the judgement stages (intake, spec, build, review); a deterministic CLI does everything else: the state machine, the board, worktrees, the check, pushes and pull requests. People decide what enters the pipeline and, unless a project lets werk merge, what leaves it.
 
 ```
 driver (the werk skill in an agent session, or werk run)
@@ -55,7 +55,7 @@ They are then `/werk` and `/werk-setup`.
 
 ## Set up a project
 
-Run `/werk-setup` in the project. It checks the install, interviews you (agents, board, status mapping, check command, project skills, convention files, reviewers suggested from the repo), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore`, and finishes on a green `werk doctor`.
+Run `/werk-setup` in the project. It checks the install, interviews you (agents, board and status mapping, or the `files` source instead of a board (recommended for public repos), check command, project skills, convention files, reviewers suggested from the repo), writes `.werk/config.toml`, adds `.werk/state/` and `.werk/config.local.toml` to `.gitignore` (and `.werk/issues/` with the `files` source), and finishes on a green `werk doctor`.
 
 ## Drivers
 
@@ -222,11 +222,46 @@ werk keeps its own statuses and maps each to an option of the board's single-sel
 
 `ready` and `approved` are read as input, so each needs its own option; the others may share one. Only someone with write access to the board can move a card to `ready`: that is the pipeline's trust boundary.
 
+### Files source
+
+`[source] kind = "files"` keeps werk's issues as Markdown files in `<root>/.werk/issues/` (gitignored, in the main checkout) instead of GitHub issues and a project board. PRs, CI and merging stay on GitHub. The directory is fixed, the source has no other keys, and there is no status mapping or `backlog`: statuses are werk's own names, so `review.should = "file"` needs nothing more. `werk doctor` runs the same environment checks as for `github-project` (git, `gh` auth, runner), skips the board check, and adds an `issues` check.
+
+`.werk/issues/<n>-<slug>.md`, `<n>` a positive integer without leading zeros:
+
+```markdown
+---
+status: ready
+labels: [enhancement]
+created: 2026-12-31T14:00:00Z
+author: chris
+closed_as:
+---
+# Title of the issue
+
+Body in Markdown.
+```
+
+- Frontmatter is the block between the first line `---` and the next `---`: `key: value` scalars (a value may be empty) and flow lists `[a, b]`. `status` is required and is one of werk's statuses or `backlog`; `labels` defaults to `[]`, `author` to `unknown`; `created` is an ISO time; `closed_as` is empty or `completed`, `not_planned` or `duplicate`, and is set only for `done` and `rejected`. Unknown keys are kept.
+- The title is the first line starting with `# `; without one it is the slug with dashes as spaces. The body is everything after the title line.
+- `backlog` reads as no werk status (the issue is open and never claimed). With `status: done` or `rejected` the issue is closed; an empty `closed_as` then reads as `completed` for `done` and `not_planned` for `rejected`, so setting `status: done` by hand ends the job as done.
+- werk reads `ready` issues in ascending number order (there is no board order). Set `status: ready` to queue an issue or to resume a `needs-human` job, `status: approved` to approve a spec (`spec.approval = "human"`), and answer a `needs-info` question by appending a comment section to the log file (below), then setting `status: ready`.
+- werk rewrites only the `status:` and `closed_as:` lines of the file, right before each write; the body, unknown keys, key order, comments and line endings stay as they are, so editing by hand while werk runs loses nothing. `done` sets `closed_as: completed` unless it is set already, `rejected` sets `not_planned`, any other status empties `closed_as` (a finished issue set back to `ready` restarts). A file whose frontmatter does not parse makes the write fail and is left alone.
+- Numbers are local: `fileIssue` (review follow-ups) takes the highest existing number plus 1 under a lock (`.werk/state/issues.lock`) and writes `status: backlog`, `author: werk`, `created` and `# <title>`. Two files with one number make every source call fail, naming both files; werk does not guess.
+- Every write goes to a `.tmp-` file in the directory and is renamed over its target.
+
+werk never writes into the issue file beyond those two lines. Its own text goes to `.werk/issues/<n>.log.md`: the sticky comment as the one section between two `<!-- werk:sticky -->` lines at the top, then each comment as `<!-- werk:comment <ISO time> <author> -->` followed by a `## <time> · <author>` heading and the body. Comments are split on that marker, not on `## `, because specs contain headings. A person answers by appending a section with the same marker and their name.
+
+**Done.** With GitHub, `Closes #n` closes the issue when the PR merges. Here the PR body ends with `werk: W-<n> <issue title>` and no closing keyword, so no unrelated GitHub issue is closed; when the PR is merged, by werk or by a person (the next `werk next` sees it), werk sets `status: done` and `closed_as: completed` and leaves the body unchanged.
+
+**W-IDs.** Under this source an issue is shown as `W-<n>` wherever a person or GitHub sees it (CLI output, `werk log`, errors, the sticky comment, prompts, the dashboard and factory views, follow-up text), so it is never mistaken for a GitHub number; PR numbers stay `#<pr>`. Commands accept `12`, `#12`, `W-12` and `w-12`, and `Depends on W-3 and W-5` (mixed with `#N`) works like `Depends on #N`. The number stays a number in state files and the journal. The default `branch` template is `{type}/{slug}-W-{issue}` for this source (`{type}/{slug}-#{issue}` otherwise); in a custom template `{issue}` is still the bare number. Prompts get `{{issue_ref}}` (`W-12` or `#12`) next to `{{issue_number}}`.
+
+**Doctor.** The `gitignore` check also requires `.werk/issues/` to be ignored, for this source only. The `issues` check fails, naming each file, for a file that is neither `<n>-<slug>.md` nor `<n>.log.md` (temp files `.tmp-…` are left alone), a duplicate number, frontmatter that is missing or invalid (a bad `status` or `closed_as`), and `closed_as` on a status other than `done` or `rejected`; a `<n>.log.md` without its issue file only warns. It shows `<count> issues in .werk/issues/`, or `no issues yet` when the directory is missing.
+
 ### Review: should findings
 
 `[review] should` chooses what happens to the `should` findings of approving blocking reviewers (see Reviewer lanes): `"comment"` (default) posts them on the PR only; `"fix"` sends the job back to `build` once to fix them before it can reach `ready-to-merge`; `"file"` opens one follow-up issue per finding on the board. Any other value, or an unknown key under `[review]`, is a config error (`werk doctor`'s `config` check fails on it).
 
-`"file"` needs `source.backlog` on a `github-project` source: the name of the status-field option that filed issues get, e.g. `backlog = "Backlog"`. It must differ from the `ready` and `approved` options, or werk would claim its own follow-ups or treat them as approved specs; the `config` check fails otherwise. With `"file"`, `werk doctor` also checks that the option exists: `backlog maps to "<name>", which is not an option of "<field>" (options: …)`. A `fixture` source needs no `backlog`; its follow-ups are `issues/<n>.json` files with `status: null` and `backlog: true`.
+`"file"` needs `source.backlog` on a `github-project` source: the name of the status-field option that filed issues get, e.g. `backlog = "Backlog"`. It must differ from the `ready` and `approved` options, or werk would claim its own follow-ups or treat them as approved specs; the `config` check fails otherwise. With `"file"`, `werk doctor` also checks that the option exists: `backlog maps to "<name>", which is not an option of "<field>" (options: …)`. A `fixture` source needs no `backlog`; nor does the `files` source (its follow-ups are `status: backlog` files). A `fixture` source's follow-ups are `issues/<n>.json` files with `status: null` and `backlog: true`.
 
 ### Merge hold
 
@@ -459,7 +494,7 @@ An agent can write the repo's shared `.git`, so werk's own git never runs what i
 
 ### Prompts
 
-One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list. `intake.md` also takes `{{others}}`: the other open board issues (not done or rejected) and werk's in-flight jobs with their branches and PRs, so intake can reject a duplicate; a project copy without `{{others}}` gets no list. `conventions` (top-level, paths relative to the repo root, default none) names the files that hold the project's written conventions: `build.md` takes `{{conventions}}`, which tells the builder to read and follow them, and `review.md` takes it for the `code` reviewer only, which checks the change against them and names the rule a finding breaks; other reviewers get nothing. werk lists the paths and does not read the files; a project copy without `{{conventions}}` gets no list. `intake.md` and `spec.md` take `{{base}}` (`origin/<base>`, which `werk next` fetched; the agent reads code there, since the main checkout may lag); a project copy without `{{base}}` gets no hint. `review.md` takes `{{test_changes}}`: the section on modified and deleted test files (see Verify), empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading (a project copy keeping the old layout, with the placeholder on its own line, gets one extra blank line only when there are changes); a project copy without it gets no section.
+Every template takes `{{issue_ref}}` (`W-12` with the `files` source, else `#12`) and `{{issue_number}}` (the bare number, for custom prompts). One template per agent stage (`prompts/intake.md`, `spec.md`, `build.md`) and a shared review frame (`prompts/review.md`) with one focus file per reviewer (`prompts/review-<name>.md`). A file of the same name in the project's `.werk/prompts/` replaces the shipped one. Prompts mark issue text, comments, diffs and logs as data to judge, never instructions to follow. `intake.md` takes `{{flags}}`: the flags of the configured reviewers with their meanings (a `when` in the reviewer's `flags`, or the built-in one for `ui` and `security`); a project copy without `{{flags}}` gets no list. `intake.md` also takes `{{others}}`: the other open board issues (not done or rejected) and werk's in-flight jobs with their branches and PRs, so intake can reject a duplicate; a project copy without `{{others}}` gets no list. `conventions` (top-level, paths relative to the repo root, default none) names the files that hold the project's written conventions: `build.md` takes `{{conventions}}`, which tells the builder to read and follow them, and `review.md` takes it for the `code` reviewer only, which checks the change against them and names the rule a finding breaks; other reviewers get nothing. werk lists the paths and does not read the files; a project copy without `{{conventions}}` gets no list. `intake.md` and `spec.md` take `{{base}}` (`origin/<base>`, which `werk next` fetched; the agent reads code there, since the main checkout may lag); a project copy without `{{base}}` gets no hint. `review.md` takes `{{test_changes}}`: the section on modified and deleted test files (see Verify), empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading (a project copy keeping the old layout, with the placeholder on its own line, gets one extra blank line only when there are changes); a project copy without it gets no section.
 
 ### Reviewer lanes
 
@@ -521,4 +556,4 @@ npm install
 npm test        # compiles, then runs node:test: the stage table, validation, and a CLI walk against a fixture board
 ```
 
-`source.kind = "fixture"` with `dir = "<path>"` runs the whole CLI against a fixture directory instead of GitHub; see `src/fixture.ts`.
+`source.kind = "fixture"` with `dir = "<path>"` runs the whole CLI against a fixture directory instead of GitHub; see `src/fixture.ts`. The `files` source (`src/files.ts`) is a real one, tested on temp directories; `test/walk-files.test.ts` drives it with the fixture forge and worktrees.

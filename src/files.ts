@@ -1,0 +1,308 @@
+// The files issue source: one Markdown file per issue in <root>/.werk/issues/.
+//
+//   <n>-<slug>.md   what a person writes: frontmatter, `# Title`, body. werk rewrites only its `status:` and `closed_as:` lines.
+//   <n>.log.md      what werk writes: the sticky section at the top, then one section per comment.
+//
+// Every write goes to a `.tmp-` file in the directory and is renamed over its target. The engine already holds the job's
+// lock when it calls `setStatus`, `comment`, `upsertSticky` and `fileIssue`, so only number allocation takes a lock here.
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { z } from 'zod';
+import type { Source } from './ports.js';
+import { STICKY_MARKER } from './ports.js';
+import { withPidLock } from './state.js';
+import { type Comment, type Issue, STATUSES, type Status } from './types.js';
+
+/** The directory of the issue files, relative to the project root. */
+export const ISSUES_DIR = join('.werk', 'issues');
+
+/** Prefix of the temp file an interrupted write may leave behind. */
+export const TEMP_PREFIX = '.tmp-';
+
+const ISSUE_FILE = /^(\d+)-.+\.md$/;
+const LOG_FILE = /^(\d+)\.log\.md$/;
+const COMMENT_MARKER = /^<!-- werk:comment (\S+) (.+?) -->[ \t]*$/;
+const CLOSED_AS = ['completed', 'not_planned', 'duplicate'] as const;
+
+/** The number of an issue file's name, or null for any other file (a log file, a temp file, a stray). */
+export function issueFileNumber(name: string): number | null {
+  if (name.endsWith('.log.md')) return null;
+  const m = ISSUE_FILE.exec(name);
+  return m ? Number(m[1]) : null;
+}
+
+/** The number of a log file's name (`<n>.log.md`), or null. */
+export function logFileNumber(name: string): number | null {
+  const m = LOG_FILE.exec(name);
+  return m ? Number(m[1]) : null;
+}
+
+const optional = (s: z.ZodTypeAny) => z.preprocess((v) => (v === '' ? undefined : v), s.optional());
+
+const Frontmatter = z
+  .object({
+    status: z.enum([...STATUSES, 'backlog']),
+    labels: z.preprocess((v) => (v === '' ? undefined : v), z.array(z.string()).default([])),
+    created: optional(z.string().refine((s) => !Number.isNaN(Date.parse(s)), 'expected an ISO time')),
+    author: z.preprocess((v) => (v === '' ? undefined : v), z.string().default('unknown')),
+    closed_as: optional(z.enum(CLOSED_AS)),
+  })
+  .passthrough();
+export type Frontmatter = {
+  status: Status | 'backlog';
+  labels: string[];
+  created?: string;
+  author: string;
+  closed_as?: (typeof CLOSED_AS)[number];
+} & Record<string, unknown>;
+
+export interface ParsedIssue {
+  fm: Frontmatter;
+  title: string;
+  body: string;
+}
+
+interface Block {
+  /** The lines of the file, each without its `\n` (a `\r` stays). */
+  lines: string[];
+  /** Index of the closing `---` line. */
+  close: number;
+  fields: Record<string, string | string[]>;
+}
+
+function unquote(s: string): string {
+  return s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) ? s.slice(1, -1) : s;
+}
+
+/** The frontmatter block: keys with scalar or flow-list values. Throws when the file has none or a line is not `key: value`. */
+function readBlock(text: string): Block {
+  const lines = text.split('\n');
+  if (lines[0]?.trimEnd() !== '---') throw new Error('no frontmatter: the file must start with a "---" line');
+  const close = lines.findIndex((l, i) => i > 0 && l.trimEnd() === '---');
+  if (close < 0) throw new Error('frontmatter is not closed by a "---" line');
+  const fields: Record<string, string | string[]> = {};
+  for (let i = 1; i < close; i++) {
+    const line = lines[i]!.trimEnd();
+    if (line.trim() === '' || line.trimStart().startsWith('#')) continue;
+    const m = /^([A-Za-z_][\w-]*)[ \t]*:(.*)$/.exec(line);
+    if (!m) throw new Error(`frontmatter line ${i + 1} is not "key: value": ${line}`);
+    const v = m[2]!.trim();
+    fields[m[1]!] = v.startsWith('[') && v.endsWith(']')
+      ? v
+          .slice(1, -1)
+          .split(',')
+          .map((x) => unquote(x.trim()))
+          .filter((x) => x !== '')
+      : unquote(v);
+  }
+  return { lines, close, fields };
+}
+
+/** Parses and validates one issue file; `name` is its file name, for the title fallback and the error. Throws an Error naming the file. */
+export function parseIssueFile(name: string, text: string): ParsedIssue {
+  let block: Block;
+  let fm: Frontmatter;
+  try {
+    block = readBlock(text);
+    const r = Frontmatter.safeParse(block.fields);
+    if (!r.success) throw new Error(r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; '));
+    fm = r.data as Frontmatter;
+  } catch (e) {
+    throw new Error(`${name}: ${(e as Error).message}`);
+  }
+  const rest = block.lines.slice(block.close + 1);
+  const t = rest.findIndex((l) => l.startsWith('# '));
+  if (t < 0) {
+    return { fm, title: name.replace(/^\d+-/, '').replace(/\.md$/, '').replace(/-/g, ' '), body: rest.join('\n').replace(/^(?:[ \t\r]*\n)+/, '') };
+  }
+  return { fm, title: rest[t]!.slice(2).trim(), body: rest.slice(t + 1).join('\n').replace(/^(?:[ \t\r]*\n)+/, '') };
+}
+
+/** The slug of a title as file names use it. */
+export function slugOf(title: string): string {
+  return title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'issue';
+}
+
+interface Entry {
+  number: number;
+  file: string;
+}
+
+export class FilesSource implements Source {
+  readonly dir: string;
+  private readonly lock: string;
+
+  constructor(root: string) {
+    this.dir = join(root, ISSUES_DIR);
+    this.lock = join(root, '.werk', 'state', 'issues.lock');
+  }
+
+  /** The issue files by number; throws when two share a number. */
+  private entries(): Entry[] {
+    let names: string[];
+    try {
+      names = readdirSync(this.dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw e;
+    }
+    const seen = new Map<number, string>();
+    for (const file of names.sort()) {
+      const n = issueFileNumber(file);
+      if (n === null) continue;
+      const other = seen.get(n);
+      if (other !== undefined) throw new Error(`issue W-${n} has two files in .werk/issues/: ${other} and ${file}; remove one`);
+      seen.set(n, file);
+    }
+    return [...seen].map(([number, file]) => ({ number, file })).sort((a, b) => a.number - b.number);
+  }
+
+  private entry(n: number): Entry {
+    const e = this.entries().find((x) => x.number === n);
+    if (!e) throw new Error(`issue W-${n} not found in .werk/issues/`);
+    return e;
+  }
+
+  private logPath(n: number): string {
+    return join(this.dir, `${n}.log.md`);
+  }
+
+  private write(path: string, text: string): void {
+    mkdirSync(this.dir, { recursive: true });
+    const tmp = join(this.dir, `${TEMP_PREFIX}${process.pid}-${Math.random().toString(36).slice(2)}`);
+    try {
+      writeFileSync(tmp, text);
+      renameSync(tmp, path);
+    } catch (e) {
+      rmSync(tmp, { force: true });
+      throw e;
+    }
+  }
+
+  private readLog(n: number): string {
+    const p = this.logPath(n);
+    return existsSync(p) ? readFileSync(p, 'utf8') : '';
+  }
+
+  private comments(n: number): Comment[] {
+    const text = this.readLog(n).replace(new RegExp(`^${STICKY_MARKER}\\n[\\s\\S]*?\\n${STICKY_MARKER}[ \\t]*(?:\\n|$)`), '');
+    const out: { time: string; author: string; lines: string[] }[] = [];
+    for (const line of text.split('\n')) {
+      const m = COMMENT_MARKER.exec(line);
+      if (m) out.push({ time: m[1]!, author: m[2]!, lines: [] });
+      else out.at(-1)?.lines.push(line);
+    }
+    return out.map((c) => {
+      const heading = `## ${c.time} · ${c.author}`;
+      const lines = c.lines[0]?.trimEnd() === heading ? c.lines.slice(1) : c.lines;
+      return { author: c.author, body: lines.join('\n').replace(/^\n+/, '').trimEnd() };
+    });
+  }
+
+  private build(e: Entry, text = readFileSync(join(this.dir, e.file), 'utf8')): { issue: Issue; created?: string } {
+    const p = parseIssueFile(e.file, text);
+    const status = p.fm.status;
+    const open = status !== 'done' && status !== 'rejected';
+    const closedAs = p.fm.closed_as ?? (status === 'done' ? 'completed' : status === 'rejected' ? 'not_planned' : undefined);
+    const issue: Issue = {
+      number: e.number,
+      title: p.title,
+      body: p.body,
+      author: p.fm.author,
+      labels: p.fm.labels,
+      comments: this.comments(e.number),
+      status: status === 'backlog' ? null : status,
+      open,
+      ...(!open && closedAs ? { closedAs } : {}),
+    };
+    return { issue, created: p.fm.created };
+  }
+
+  async ready(): Promise<Issue[]> {
+    return this.entries()
+      .map((e) => this.build(e).issue)
+      .filter((i) => i.status === 'ready');
+  }
+
+  async open(): Promise<{ number: number; title: string; status: Status | null }[]> {
+    return this.entries()
+      .map((e) => this.build(e).issue)
+      .filter((i) => i.open)
+      .map((i) => ({ number: i.number, title: i.title, status: i.status }));
+  }
+
+  async get(n: number): Promise<Issue> {
+    return this.build(this.entry(n)).issue;
+  }
+
+  async setStatus(n: number, status: Status): Promise<void> {
+    const e = this.entry(n);
+    const path = join(this.dir, e.file);
+    const text = readFileSync(path, 'utf8');
+    // A file without a `status:` line is fine here: werk adds it. Anything else wrong with the frontmatter refuses the write.
+    let block: Block;
+    let fm: Frontmatter;
+    try {
+      block = readBlock(text);
+      const r = Frontmatter.safeParse({ status: 'backlog', ...block.fields });
+      if (!r.success) throw new Error(r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; '));
+      fm = r.data as Frontmatter;
+    } catch (err) {
+      throw new Error(`${e.file}: ${(err as Error).message}`);
+    }
+    const { lines, close: end } = block;
+    let close = end;
+    const eol = lines[close]!.endsWith('\r') ? '\r' : '';
+    const find = (key: string) => lines.findIndex((l, i) => i > 0 && i < close && new RegExp(`^${key}[ \\t]*:`).test(l));
+    const set = (key: string, value: string) => {
+      const line = `${key}:${value ? ` ${value}` : ''}${eol}`;
+      const i = find(key);
+      if (i >= 0) lines[i] = line;
+      else lines.splice(close++, 0, line);
+    };
+    if (fm.status !== status || find('status') < 0) set('status', status);
+    const closedAs = fm.closed_as ?? (status === 'done' ? 'completed' : status === 'rejected' ? 'not_planned' : undefined);
+    const want = status === 'done' || status === 'rejected' ? closedAs! : '';
+    if ((fm.closed_as ?? '') !== want) set('closed_as', want);
+    const next = lines.join('\n');
+    if (next !== text) this.write(path, next);
+  }
+
+  async comment(n: number, body: string): Promise<void> {
+    this.entry(n);
+    const t = new Date().toISOString();
+    const text = this.readLog(n);
+    this.write(this.logPath(n), `${text}${text && !text.endsWith('\n') ? '\n' : ''}\n<!-- werk:comment ${t} werk -->\n## ${t} · werk\n\n${body}\n`);
+  }
+
+  async upsertSticky(n: number, body: string): Promise<void> {
+    this.entry(n);
+    const clean = body.startsWith(STICKY_MARKER) ? body.slice(STICKY_MARKER.length) : body;
+    const section = `${STICKY_MARKER}\n${clean.trim()}\n${STICKY_MARKER}\n`;
+    const text = this.readLog(n);
+    const existing = new RegExp(`^${STICKY_MARKER}\\n[\\s\\S]*?\\n${STICKY_MARKER}[ \\t]*(?:\\n|$)`).exec(text);
+    const rest = existing ? text.slice(existing[0].length) : text;
+    this.write(this.logPath(n), section + (rest && !rest.startsWith('\n') ? '\n' : '') + rest);
+  }
+
+  async fileIssue(title: string, body: string): Promise<number> {
+    mkdirSync(join(this.lock, '..'), { recursive: true });
+    return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
+      const n = Math.max(0, ...this.entries().map((e) => e.number)) + 1;
+      const one = title.replace(/\s*\n\s*/g, ' ').trim();
+      const text = `---\nstatus: backlog\nlabels: []\ncreated: ${new Date().toISOString()}\nauthor: werk\nclosed_as:\n---\n# ${one}\n\n${body}${body.endsWith('\n') ? '' : '\n'}`;
+      this.write(join(this.dir, `${n}-${slugOf(one)}.md`), text);
+      return n;
+    });
+  }
+
+  async mentions(since: string): Promise<{ number: number; created: string; body: string }[]> {
+    const out: { number: number; created: string; body: string }[] = [];
+    for (const e of this.entries()) {
+      const { issue, created } = this.build(e);
+      if (created !== undefined && Date.parse(created) >= Date.parse(since)) out.push({ number: e.number, created, body: issue.body });
+    }
+    return out;
+  }
+}

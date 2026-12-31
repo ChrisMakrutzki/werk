@@ -3,7 +3,7 @@
 
 import { type Config, usesSandbox } from './config.js';
 import type { BuildResult, IntakeResult, ReviewFinding, ReviewResult, SpecResult } from './results.js';
-import { type Feedback, type Job, returnKind, type Stage } from './types.js';
+import { type Feedback, type Job, issueRef, returnKind, type Stage } from './types.js';
 
 export type Event =
   | { type: 'claim' }
@@ -52,11 +52,11 @@ function unmatched(known: ReviewFinding[], findings: ReviewFinding[]): ReviewFin
 const TITLE_MAX = 100;
 
 /** The follow-up issue for a `should` finding the change went ahead without (`review.should = "file"`). */
-export function followUp(job: Job, f: ReviewFinding & { reviewer: string }): { title: string; body: string } {
+export function followUp(job: Job, f: ReviewFinding & { reviewer: string }, source: { kind: string }): { title: string; body: string } {
   const first = f.summary.split('\n')[0]!;
   const title = first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 1)}…` : first;
   const where = f.file === '' ? '' : `\`${f.file}${f.line > 0 ? `:${f.line}` : ''}\`\n\n`;
-  const intro = `Follow-up to #${job.issue} (PR #${job.pr!.number}): the \`${f.reviewer}\` reviewer approved with this \`should\` finding, which the change went ahead without.`;
+  const intro = `Follow-up to ${issueRef(source, job.issue)} (PR #${job.pr!.number}): the \`${f.reviewer}\` reviewer approved with this \`should\` finding, which the change went ahead without.`;
   return { title, body: `${intro}\n\n${where}${f.summary}` };
 }
 
@@ -194,7 +194,7 @@ function rerunAfterConflict(job: Job, config: Config): string[] {
 
 export function transition(prev: Job, event: Event, config: Config): Transition {
   if (!ACCEPTS[event.type].includes(prev.stage)) {
-    throw new TransitionError(`issue #${prev.issue} is in stage "${prev.stage}"; it does not take a "${event.type}" event`);
+    throw new TransitionError(`issue ${issueRef(config.source, prev.issue)} is in stage "${prev.stage}"; it does not take a "${event.type}" event`);
   }
   const job = clone(prev);
   const effects: Effect[] = [];
@@ -236,7 +236,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'release':
-      if (!job.held) throw new TransitionError(`issue #${job.issue} is not held; it does not take a "release" event`);
+      if (!job.held) throw new TransitionError(`issue ${issueRef(config.source, job.issue)} is not held; it does not take a "release" event`);
       delete job.held;
       effects.push({ type: 'create-worktree' });
       break;
@@ -280,8 +280,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         job.counters.gate_attempts += 1;
         job.feedback = { kind: 'carried', jobs: event.carried };
         if (job.counters.gate_attempts >= config.limits.gate_attempts) {
-          const names = event.carried.map((c) => `#${c.issue} (${c.branch})`).join(', ');
-          const ids = event.carried.map((c) => `#${c.issue}`).join(', ');
+          const names = event.carried.map((c) => `${issueRef(config.source, c.issue)} (${c.branch})`).join(', ');
+          const ids = event.carried.map((c) => issueRef(config.source, c.issue)).join(', ');
           needsHuman(job, 'gate', `branch carries commits of ${names}; rebase onto the base branch without them, or wait until ${ids} is done`);
         } else {
           enterBuild(job, effects);
@@ -397,7 +397,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         if (config.review.should === 'file') {
           for (const f of should) {
             if (!unmatched(job.review.filed?.[f.reviewer] ?? [], [f]).length) continue;
-            const { title, body } = followUp(job, f);
+            const { title, body } = followUp(job, f, config.source);
             effects.push({ type: 'file-issue', reviewer: f.reviewer, title, body });
             (job.review.filed ??= {})[f.reviewer] = [...(job.review.filed[f.reviewer] ?? []), f];
           }
@@ -461,10 +461,10 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'issue-closed':
-      if (job.pr) throw new TransitionError(`issue #${job.issue} has a pull request; a closed issue does not end it`);
+      if (job.pr) throw new TransitionError(`issue ${issueRef(config.source, job.issue)} has a pull request; a closed issue does not end it`);
       delete job.left;
       job.stage = event.completed ? 'done' : 'rejected';
-      job.reason = `issue #${job.issue} was closed ${event.completed ? 'as completed' : 'without being completed'}`;
+      job.reason = `issue ${issueRef(config.source, job.issue)} was closed ${event.completed ? 'as completed' : 'without being completed'}`;
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
       break;
 

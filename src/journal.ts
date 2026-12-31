@@ -6,7 +6,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Effect } from './machine.js';
-import type { Stage } from './types.js';
+import { issueRef, type Stage } from './types.js';
 import { formatTokens, type Usage } from './usage.js';
 
 export type JournalEvent =
@@ -137,7 +137,8 @@ export function seconds(ms: number): string {
 }
 
 /** One entry as a line of text for `werk log`. */
-export function describe(e: JournalEntry): string {
+export function describe(e: JournalEntry, source: { kind: string } = { kind: 'github-project' }): string {
+  const ref = (n: number) => issueRef(source, n);
   const who = (stage: string, reviewer?: string) => (reviewer ? `${stage} (${reviewer})` : stage);
   let what: string;
   switch (e.kind) {
@@ -148,7 +149,7 @@ export function describe(e: JournalEntry): string {
       what = `${e.from} → ${e.to} [${e.event}]${e.reviewers ? ` reviewers: ${e.reviewers.join(', ')}` : ''}${e.reason ? `: ${e.reason}` : ''}`;
       break;
     case 'effect':
-      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? `#${e.filed}` : null, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '') + (e.after_update === undefined ? '' : e.after_update === 'ok' ? ' (after-update ok)' : ` (after-update failed: ${e.after_update})`);
+      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? ref(e.filed) : null, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '') + (e.after_update === undefined ? '' : e.after_update === 'ok' ? ' (after-update ok)' : ` (after-update failed: ${e.after_update})`);
       break;
     case 'started':
       what = `started ${who(e.stage, e.reviewer)}: ${[e.profile ? `profile ${e.profile}` : null, e.model ? `model ${e.model}` : `command ${e.command}`, e.session ? `session ${e.session}` : null].filter(Boolean).join(', ')}`;
@@ -157,7 +158,7 @@ export function describe(e: JournalEntry): string {
       what = `report ${who(e.stage, e.reviewer)}: ${e.failed ? 'failed' : e.valid ? (e.counted ? 'valid, already counted with the round' : 'valid') : `invalid: ${e.error}`}${e.waiting_for?.length ? `; waiting for ${e.waiting_for.join(', ')}` : ''}${e.usage ? `; ${formatTokens(e.usage.tokens)} tokens${e.usage.cost_usd !== undefined ? ` ($${e.usage.cost_usd.toFixed(2)})` : ''}` : ''}`;
       break;
     case 'gate':
-      what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})${e.carried?.length ? `, branch carries ${e.carried.map((n) => `#${n}`).join(', ')}` : ''}`;
+      what = `gate ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})${e.carried?.length ? `, branch carries ${e.carried.map(ref).join(', ')}` : ''}`;
       break;
     case 'check':
       what = `check (${e.reviewer}) ${e.pass ? 'passed' : e.timed_out ? 'timed out' : 'failed'} in ${seconds(e.duration_ms)} (log ${e.log})`;
@@ -199,7 +200,7 @@ export function describe(e: JournalEntry): string {
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
       break;
     case 'waiting':
-      what = `waiting on ${e.on.map((n) => `#${n}`).join(', ')}${e.awaiting_review !== undefined ? `: limits.awaiting_review (${e.awaiting_review}) reached, PRs wait for a person` : e.files?.length ? `: overlapping files ${e.files.join(', ')}` : e.error ? `: ${e.error}` : ''}`;
+      what = `waiting on ${e.on.map(ref).join(', ')}${e.awaiting_review !== undefined ? `: limits.awaiting_review (${e.awaiting_review}) reached, PRs wait for a person` : e.files?.length ? `: overlapping files ${e.files.join(', ')}` : e.error ? `: ${e.error}` : ''}`;
       break;
     case 'dropped':
       what = 'dropped';
@@ -211,5 +212,5 @@ export function describe(e: JournalEntry): string {
       what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;
       break;
   }
-  return `${clock(e.at)}  #${e.issue}  ${what}`;
+  return `${clock(e.at)}  ${ref(e.issue)}  ${what}`;
 }

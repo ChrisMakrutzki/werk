@@ -9,7 +9,7 @@ import { makeCtx, resolveRunner } from '../engine.js';
 import { Journal } from '../journal.js';
 import { StateStore } from '../state.js';
 import { duration } from '../stats.js';
-import type { Job, Stage } from '../types.js';
+import { issueRef, type Job, type Stage } from '../types.js';
 import { formatTokens } from '../usage.js';
 import { drawJobDetail, drawProjectHeader, drawScrollDialog, TILES_FROM } from './dashboard.js';
 import { type Box, type Diagram, type FactoryInput, layout, type Link, type Raster, rasterize, type Role, toText } from './factory-layout.js';
@@ -367,7 +367,7 @@ function drawTrace(frame: Frame, t: FactoryTab, area: Rect, top: number): void {
   const hint = 'esc clear trace';
   const end = area.x + area.columns - hint.length - 2;
   const way: Rect = { ...row, columns: end - area.x - 1 };
-  let x = text(frame, area.x + 1, y, `#${issue}`, lit, way);
+  let x = text(frame, area.x + 1, y, issueRef(s.config.source, issue), lit, way);
   ss.forEach((st, i) => {
     x = text(frame, x, y, i ? ' › ' : '  ', frame.theme.muted, way);
     x = text(frame, x, y, st.stage, {}, way);
@@ -421,10 +421,10 @@ export function boxLines(s: Snapshot, d: Diagram, id: string, runner?: string): 
   } else if (id === 'merge') {
     out.push(`merge.auto = ${c.merge.auto}, checks wait up to ${duration(c.merge.checks_timeout)}`);
     timing('ready-to-merge');
-    for (const j of s.jobs) if (j.stage === 'ready-to-merge' && j.mergeHolds?.length) out.push(`#${j.issue} holds: ${j.mergeHolds.join(', ')}`);
+    for (const j of s.jobs) if (j.stage === 'ready-to-merge' && j.mergeHolds?.length) out.push(`${issueRef(c.source, j.issue)} holds: ${j.mergeHolds.join(', ')}`);
   } else if (id === 'board') {
     const src = c.source;
-    out.push(src.kind === 'github-project' ? `${src.owner}, project ${src.number}, "${src.status.ready}" is ready` : `fixture ${src.dir}`, `${c.concurrency} jobs at once`);
+    out.push(src.kind === 'github-project' ? `${src.owner}, project ${src.number}, "${src.status.ready}" is ready` : src.kind === 'files' ? 'files .werk/issues: one Markdown file per issue' : `fixture ${src.dir}`, `${c.concurrency} jobs at once`);
     if (runner) out.push(`worktrees: runner ${runner}`);
   } else if (id === 'done') {
     out.push(`${st.merges.reduce((n, m) => n + m.by_person + m.by_werk, 0)} merged (${st.merges.reduce((n, m) => n + m.by_werk, 0)} by werk)`);
@@ -439,7 +439,7 @@ export function boxLines(s: Snapshot, d: Diagram, id: string, runner?: string): 
     const titles = new Map<number, string>();
     for (const e of s.entries) if (e.kind === 'claimed') titles.set(e.issue, e.title);
     out.push('', 'here now (click a job in the diagram for its detail):');
-    for (const j of here) out.push(`  #${j.issue} ${titles.get(j.issue) ?? ''}${j.reason ? ` · ${j.reason}` : ''}`);
+    for (const j of here) out.push(`  ${issueRef(c.source, j.issue)} ${titles.get(j.issue) ?? ''}${j.reason ? ` · ${j.reason}` : ''}`);
   }
   return out;
 }

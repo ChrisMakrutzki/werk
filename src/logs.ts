@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { type Ctx, UsageError } from './engine.js';
 import { clean } from './stream.js';
+import { issueRef } from './types.js';
 import { logKey, runningAgents } from './views/model.js';
 
 const POLL_MS = 500;
@@ -55,7 +56,7 @@ export async function logs(ctx: Ctx, issue: number, opts: { stage?: string; foll
     const last = ctx.journal
       .read()
       .findLast((e) => e.issue === issue && e.kind === 'started' && e.stage !== 'gate' && !(e.stage === 'review' && ctx.config.reviewers.find((r) => r.name === e.reviewer)?.check !== undefined));
-    if (!last || last.kind !== 'started') throw new UsageError(`no agent has run for #${issue}`);
+    if (!last || last.kind !== 'started') throw new UsageError(`no agent has run for ${issueRef(ctx.config.source, issue)}`);
     target = { stage: last.stage as 'intake' | 'spec' | 'build' | 'review', ...(last.reviewer ? { reviewer: last.reviewer } : {}) };
   }
   const path = ctx.store.liveLogFile(issue, logKey(target.stage, target.reviewer));

@@ -8,7 +8,7 @@ import { firstWord } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
 import { reviewerProfile, werkMerges } from '../routing.js';
-import type { Job, Stage } from '../types.js';
+import { issueRef, type Job, type Stage } from '../types.js';
 import { age, type Live, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
 /** How a cell is drawn: `p:<profile>` in that profile's colour, `lit` for a reviewer of the current round. */
@@ -123,17 +123,17 @@ export function textMeter(value: number, n: number): string {
   return ('█'.repeat(full) + (part ? EIGHTHS[part] : '')).padEnd(n, '░');
 }
 
-function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null, as?: Role): Span[] {
+function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile: string, narrow: boolean, tick?: number, usual?: number | null, as?: Role, ref: (n: number) => string = (n) => `#${n}`): Span[] {
   const tone: Role = as ?? `p:${profile}`;
-  if (!a) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
-  if (narrow) return [{ text: `#${job.issue}`, role: 'bold' }, { text: ` ${age(a.started, now)}`, role: tone }];
+  if (!a) return [{ text: ref(job.issue), role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
+  if (narrow) return [{ text: ref(job.issue), role: 'bold' }, { text: ` ${age(a.started, now)}`, role: tone }];
   if (usual) {
     // Its run against the stage's usual time, full at twice that: past it gold, past twice it red, and a ▲
     // after the bar once it is past, so it reads without colour too.
     const ratio = (now - Date.parse(a.started)) / usual;
     const role: Role = ratio < 1 ? tone : ratio < 2 ? 'warn' : 'bad';
     return [
-      { text: `#${job.issue}`, role: 'bold' },
+      { text: ref(job.issue), role: 'bold' },
       { text: ` ${spin(tick)} `, role: tone },
       { text: `${age(a.started, now)} ` },
       { text: textMeter(ratio / 2, 5), role },
@@ -141,7 +141,7 @@ function agentMarker(job: Job, a: RunningAgent | undefined, now: number, profile
     ];
   }
   return [
-    { text: `#${job.issue}`, role: 'bold' },
+    { text: ref(job.issue), role: 'bold' },
     { text: ` ${age(a.started, now)} ` },
     { text: `${spin(tick)} running`, role: tone },
   ];
@@ -152,6 +152,8 @@ interface Ctx {
   running: RunningAgent[];
   byStage: (s: Stage) => Job[];
   bw: number;
+  /** An issue number as the project's source shows it: `W-12` or `#12`. */
+  ref: (n: number) => string;
   /** Narrow boxes: models without their profile (the border's colour and the legend say it), shorter markers. */
   narrow: boolean;
 }
@@ -166,21 +168,21 @@ function agentStageBox(c: Ctx, stage: 'intake' | 'spec' | 'build'): Box {
   const profile = config.stages[stage].agent;
   const jobs = c.byStage(stage);
   const usual = usualTime(c.input.entries, stage);
-  const markers = jobs.map((j) => agentMarker(j, c.running.find((a) => a.issue === j.issue && a.stage === stage), now, profile, c.narrow, c.input.tick, usual));
+  const markers = jobs.map((j) => agentMarker(j, c.running.find((a) => a.issue === j.issue && a.stage === stage), now, profile, c.narrow, c.input.tick, usual, undefined, c.ref));
   return box(stage, stage, `p:${profile}`, [[profileSpan(config, profile, c.narrow)], ...capped(markers)], c.bw, markers.length > 0);
 }
 
-function personMarkers(jobs: Job[], now: number, since: Map<number, string>): Span[][] {
+function personMarkers(jobs: Job[], now: number, since: Map<number, string>, ref: (n: number) => string): Span[][] {
   return jobs.map((j) => [
-    { text: `#${j.issue}`, role: 'bold' as Role },
+    { text: ref(j.issue), role: 'bold' as Role },
     { text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role },
   ]);
 }
 
 /** A job waiting in the side lane: what unblocks it first, so a long reason is what gets cut. */
-function waitMarker(j: Job): Span[] {
+function waitMarker(j: Job, ref: (n: number) => string): Span[] {
   const unblock = j.stage === 'needs-info' ? 'answer, card to ready' : `werk resume ${j.issue}`;
-  return [{ text: `#${j.issue}`, role: 'bold' }, { text: ` ${unblock}`, role: 'text' }, ...(j.reason ? [{ text: ` · ${j.reason}`, role: 'muted' as Role }] : [])];
+  return [{ text: ref(j.issue), role: 'bold' }, { text: ` ${unblock}`, role: 'text' }, ...(j.reason ? [{ text: ` · ${j.reason}`, role: 'muted' as Role }] : [])];
 }
 
 function gateBox(c: Ctx): Box {
@@ -190,7 +192,7 @@ function gateBox(c: Ctx): Box {
   const jobs = c.byStage('gate');
   const markers = jobs.map((j): Span[] => {
     const a = c.running.find((x) => x.issue === j.issue && x.stage === 'gate');
-    return a ? [{ text: `#${j.issue}`, role: 'bold' }, { text: ` ${spin(c.input.tick)} running ${age(a.started, now)}`, role: 'text' }] : [{ text: `#${j.issue}`, role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
+    return a ? [{ text: c.ref(j.issue), role: 'bold' }, { text: ` ${spin(c.input.tick)} running ${age(a.started, now)}`, role: 'text' }] : [{ text: c.ref(j.issue), role: 'bold' }, { text: ' ◌ queued', role: 'muted' }];
   });
   // The last runs, oldest first, as many as fit beside the totals; the command is in the box's dialog.
   const totals = c.narrow ? ` ${pass}/${runs.length}` : ` ${pass}/${runs.length} passed`;
@@ -210,14 +212,14 @@ function reviewerBoxes(c: Ctx): Box[] {
       if (!pending) continue;
       const a = c.running.find((x) => x.issue === j.issue && x.stage === 'review' && x.reviewer === r.name);
       if (a) {
-        markers.push(agentMarker(j, a, now, a.profile ?? r.agent ?? '', c.narrow, c.input.tick, usual, r.check !== undefined ? 'werk' : undefined));
+        markers.push(agentMarker(j, a, now, a.profile ?? r.agent ?? '', c.narrow, c.input.tick, usual, r.check !== undefined ? 'werk' : undefined, c.ref));
         continue;
       }
       // Reported in this round: a valid report since the job entered review.
       const entered = c.input.entries.findLast((e) => e.issue === j.issue && e.kind === 'transition')?.at ?? '';
       const reported = c.input.entries.some((e) => e.issue === j.issue && e.kind === 'report' && e.valid && e.reviewer === r.name && e.at >= entered);
       const failed = (j.review.failed ?? []).includes(r.name);
-      markers.push([{ text: `#${j.issue}`, role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
+      markers.push([{ text: c.ref(j.issue), role: 'bold' }, failed ? { text: ' ✗ failed', role: 'bad' } : reported ? { text: ' ✓ reported', role: 'ok' } : { text: ' ◌ queued', role: 'muted' }]);
     }
     // What runs it and, for an advisory one, that it never blocks; when it runs is in the box's dialog.
     const advisory = r.mode === 'advisory' ? [[{ text: 'advisory', role: 'muted' as Role }]] : [];
@@ -239,7 +241,7 @@ function mergeBox(c: Ctx): Box {
     const state = checks?.kind === 'checks' ? checks.state : null;
     // What it waits on, then for how long, in the dashboard's words: its CI checks while werk may merge it, else you.
     const waits: Span = !werkMerges(j, config) ? { text: ' ◌ you', role: 'you' } : { text: ` ${{ passing: '✓ pass', failing: '✗ fail', pending: '◌ wait' }[state ?? 'pending']}`, role: state === 'passing' ? 'ok' : state === 'failing' ? 'bad' : 'warn' };
-    return [{ text: `#${j.issue}`, role: 'bold' }, waits, ...(c.narrow ? [] : [{ text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role }])];
+    return [{ text: c.ref(j.issue), role: 'bold' }, waits, ...(c.narrow ? [] : [{ text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role }])];
   });
   // Cyan while werk is to merge a PR here, magenta while one waits on you, as on the dashboard.
   const here = c.byStage('ready-to-merge');
@@ -248,7 +250,7 @@ function mergeBox(c: Ctx): Box {
 
 function boardBox(c: Ctx): Box {
   const s = c.input.config.source;
-  return box('board', 'board', 'muted', [[{ text: s.kind === 'github-project' ? `${s.owner}/#${s.number}` : `fixture ${s.dir}` }]], c.bw);
+  return box('board', 'board', 'muted', [[{ text: s.kind === 'github-project' ? `${s.owner}/#${s.number}` : s.kind === 'files' ? 'files .werk/issues' : `fixture ${s.dir}` }]], c.bw);
 }
 
 // ── layout ─────────────────────────────────────────────────────────────────
@@ -340,13 +342,13 @@ export function layout(input: FactoryInput): Diagram {
   const W = Math.max(60, width);
   const bw = W >= 118 ? 21 : W >= 100 ? 20 : 18;
   const running = runningAgents(entries, input.live);
-  const c: Ctx = { input, running, byStage: (s) => jobs.filter((j) => j.stage === s), bw, narrow: bw < 20 };
+  const c: Ctx = { input, running, byStage: (s) => jobs.filter((j) => j.stage === s), bw, narrow: bw < 20, ref: (n) => issueRef(config.source, n) };
   const since = new Map<number, string>();
   for (const e of entries) if (e.kind === 'transition') since.set(e.issue, e.at);
 
   const nodes: FlowNode[] = [{ kind: 'box', box: boardBox(c) }, { kind: 'box', box: agentStageBox(c, 'intake') }, { kind: 'box', box: agentStageBox(c, 'spec') }];
   if (config.spec.approval === 'human') {
-    const m = personMarkers(c.byStage('spec-review'), now, since);
+    const m = personMarkers(c.byStage('spec-review'), now, since, c.ref);
     nodes.push({ kind: 'box', box: box('spec-review', 'spec review', m.length ? 'you' : 'muted', [[{ text: 'a person approves' }], ...capped(m)], bw, m.length > 0) });
   }
   nodes.push({ kind: 'box', box: agentStageBox(c, 'build') }, { kind: 'box', box: gateBox(c) });
@@ -413,7 +415,7 @@ export function layout(input: FactoryInput): Diagram {
   for (const n of nodes) boxes.push(...(n.kind === 'box' ? [n.box] : n.boxes));
   let contentBottom: number;
   if (waiting.length) {
-    const you = box('needs-you', 'waiting on you', 'you', capped(waiting.map(waitMarker)), (perRow - 1) * pitch + bw, true);
+    const you = box('needs-you', 'waiting on you', 'you', capped(waiting.map((j) => waitMarker(j, c.ref))), (perRow - 1) * pitch + bw, true);
     you.x = left;
     you.y = sy;
     boxes.push(you);
@@ -449,7 +451,7 @@ export function layout(input: FactoryInput): Diagram {
     }
     return e.kind === 'transition' ? 'text' : 'muted';
   };
-  const log = box('log', 'Log', 'muted', tail.length ? tail.map((e) => logSpans(describe(e).slice(11), profileOf(e))) : [[{ text: 'no journal entries yet', role: 'muted' }]], W);
+  const log = box('log', 'Log', 'muted', tail.length ? tail.map((e) => logSpans(describe(e, config.source).slice(11), profileOf(e))) : [[{ text: 'no journal entries yet', role: 'muted' }]], W);
   log.x = 0;
   log.y = ly;
   log.card = true;

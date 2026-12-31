@@ -1,10 +1,11 @@
 // werk doctor: every precondition, each failure named.
 
-import { accessSync, constants, existsSync } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
+import { ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX } from './files.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
@@ -176,21 +177,63 @@ export function conventionsCheck(config: Config, root: string): Check {
   return { name: 'conventions', ok: true, warn: true, detail: `not found in ${root}: ${missing.join(', ')}` };
 }
 
-async function ignoredCheck(root: string): Promise<Check> {
+/** `.werk/state/` and the local config must be gitignored; with the files source, `.werk/issues/` too. */
+export async function ignoredCheck(root: string, files = false): Promise<Check> {
   const notIgnored: string[] = [];
-  for (const p of ['.werk/state/', '.werk/config.local.toml']) {
+  const paths = ['.werk/state/', ...(files ? ['.werk/issues/'] : []), '.werk/config.local.toml'];
+  for (const p of paths) {
     try {
       await run('git', ['-C', root, 'check-ignore', '-q', p], { env: gitEnv() });
     } catch {
       notIgnored.push(p);
     }
   }
-  return notIgnored.length ? { name: 'gitignore', ok: false, detail: `not gitignored: ${notIgnored.join(', ')}` } : { name: 'gitignore', ok: true, detail: '.werk/state/ and .werk/config.local.toml are ignored' };
+  return notIgnored.length ? { name: 'gitignore', ok: false, detail: `not gitignored: ${notIgnored.join(', ')}` } : { name: 'gitignore', ok: true, detail: files ? '.werk/state/, .werk/issues/ and .werk/config.local.toml are ignored' : '.werk/state/ and .werk/config.local.toml are ignored' };
+}
+
+/**
+ * The files source's directory: every file is `<n>-<slug>.md` with valid frontmatter, `<n>.log.md` or a `.tmp-` leftover of an
+ * interrupted write, and no number is used twice. Problems fail the check; a log without its issue only warns.
+ */
+export function issuesCheck(root: string): Check {
+  const name = 'issues';
+  const dir = join(root, ISSUES_DIR);
+  if (!existsSync(dir)) return { name, ok: true, detail: 'no issues yet' };
+  const problems: string[] = [];
+  const warnings: string[] = [];
+  const files = new Map<number, string[]>();
+  const logs: { n: number; file: string }[] = [];
+  for (const file of readdirSync(dir).sort()) {
+    if (file.startsWith(TEMP_PREFIX)) continue;
+    const log = logFileNumber(file);
+    if (log !== null) {
+      logs.push({ n: log, file });
+      continue;
+    }
+    const n = issueFileNumber(file);
+    if (n === null) {
+      problems.push(`${file}: not named <n>-<slug>.md or <n>.log.md`);
+      continue;
+    }
+    files.set(n, [...(files.get(n) ?? []), file]);
+    if (n === 0 || file.startsWith('0')) problems.push(`${file}: the number must be a positive integer without leading zeros`);
+    try {
+      const { fm } = parseIssueFile(file, readFileSync(join(dir, file), 'utf8'));
+      if (fm.closed_as !== undefined && fm.status !== 'done' && fm.status !== 'rejected') problems.push(`${file}: closed_as is "${fm.closed_as}" but the status is "${fm.status}"; closed_as belongs to done and rejected`);
+    } catch (e) {
+      problems.push((e as Error).message);
+    }
+  }
+  for (const [n, names] of files) if (names.length > 1) problems.push(`issue number ${n} is used by ${names.join(' and ')}`);
+  for (const l of logs) if (!files.has(l.n)) warnings.push(`${l.file}: no issue file ${l.n}-<slug>.md`);
+  if (problems.length) return { name, ok: false, detail: [...problems, ...warnings].join('; ') };
+  if (warnings.length) return { name, ok: true, warn: true, detail: warnings.join('; ') };
+  return { name, ok: true, detail: `${files.size} issues in .werk/issues/` };
 }
 
 /** Checks that need no config: git, gh and its auth, the repo. */
-async function environmentChecks(root: string): Promise<{ checks: Check[]; ghReady: boolean }> {
-  const checks: Check[] = [await ignoredCheck(root)];
+async function environmentChecks(root: string, files = false): Promise<{ checks: Check[]; ghReady: boolean }> {
+  const checks: Check[] = [await ignoredCheck(root, files)];
   checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim()));
   checks.push(
     await attempt('git config', async () => {
@@ -365,12 +408,14 @@ export async function doctor(root: string): Promise<Check[]> {
     return checks;
   }
   const source = config.source;
+  const files = source.kind === 'files';
 
   checks.push(await attempt('runner', async () => resolveRunner(config).why));
   checks.push(...modelSandboxChecks(config));
-  const env = await environmentChecks(root);
+  const env = await environmentChecks(root, files);
   checks.push(...env.checks);
-  if (!env.ghReady) return checks;
+  if (files) checks.push(issuesCheck(root));
+  if (!env.ghReady || source.kind === 'files') return checks;
 
   const board = await resolveBoard(source, config.review.should === 'file');
   if (board.ids) {

@@ -16,7 +16,7 @@ werk is my attempt to hand that bookkeeping to a CLI. It runs the project's chec
 
 ## How it works
 
-The input is a GitHub Project board. A person moves a card to the Ready column, and werk claims it. Only someone with write access to the board can do that, so this is the pipeline's trust boundary. An issue whose body says `Depends on #N` is not claimed while that issue is open.
+The input is a GitHub Project board (or, as an alternative for public repos, one Markdown file per issue in `.werk/issues/` with `[source] kind = "files"`; PRs stay on GitHub, issues show as `W-12`). A person moves a card to the Ready column, and werk claims it. Only someone with write access to the board can do that, so this is the pipeline's trust boundary. An issue whose body says `Depends on #N` is not claimed while that issue is open.
 
 A job is one issue on its way through the pipeline: one worktree, one branch, one pull request that closes the issue. It moves through these stages:
 
