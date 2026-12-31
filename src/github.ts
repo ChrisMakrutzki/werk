@@ -8,8 +8,6 @@ import { gitEnv } from './git.js';
 import { type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
 
-/** The label every routine's issue carries. */
-
 export type GitHubSourceConfig = Extract<Config['source'], { kind: 'github-project' }>;
 
 export interface BoardIds {

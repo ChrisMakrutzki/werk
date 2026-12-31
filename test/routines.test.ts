@@ -242,10 +242,36 @@ describe('sanitizing', () => {
   it('wraps a mention whatever backticks surround it: a stray backtick, an unclosed fence, an escaped backtick', () => {
     assert.equal(cleanBody('see `foo @octo here'), 'see &#96;foo `@octo` here');
     assert.equal(cleanBody('```\n@octo\nno close'), '&#96;&#96;&#96;\n`@octo`\nno close');
-    assert.equal(cleanBody('\\`@octo\\`'), '\\``@octo`\\`');
+    assert.equal(cleanBody('\\`@octo\\`'), '\\` `@octo`\\`');
     assert.equal(cleanBody('\\\\`@octo`'), '\\\\`@octo`', 'an even run of backslashes escapes nothing: a real code span');
     assert.equal(cleanBody('a `b` @c `d'), 'a `b` `@c` &#96;d');
-    assert.equal(cleanBody('`a\nb @octo`'), '&#96;a\nb `@octo`&#96;', 'a single-backtick span ends at the line');
+    assert.equal(cleanBody('`a\nb @octo`'), '`a\nb @octo`', 'a span may run over a line break inside one paragraph');
+  });
+
+  it('never lets a code span cross a blank line, a heading, a list item, a quote or a fence', () => {
+    assert.equal(cleanBody('``a\n\n@octo ``'), '&#96;&#96;a\n\n`@octo` &#96;&#96;');
+    assert.equal(cleanBody('``x\n\n<!-- hidden --> ``'), '&#96;&#96;x\n\n&lt;!-- hidden --> &#96;&#96;');
+    assert.equal(cleanBody('a ``` b\n\n@octo'), 'a &#96;&#96;&#96; b\n\n`@octo`', 'a mid-line ``` is no fence');
+    assert.equal(cleanBody('`a\n# head\n@octo `'), '&#96;a\n# head\n`@octo` &#96;');
+    assert.equal(cleanBody('`a\n- item @octo `'), '&#96;a\n- item `@octo` &#96;');
+    assert.equal(cleanBody('`a\n> @octo `'), '&#96;a\n> `@octo` &#96;');
+    assert.equal(cleanBody('`a\n~~~\n@octo `'), '&#96;a\n~~~\n`@octo` &#96;');
+    assert.equal(cleanBody('`a\n```\ncode\n```\n@octo `'), '&#96;a\n```\ncode\n```\n`@octo` &#96;');
+    assert.equal(cleanBody('``a\r\n\r\n@octo ``'), '&#96;&#96;a\n\n`@octo` &#96;&#96;', 'CRLF is a blank line too');
+  });
+
+  it('leaves a closed fence alone, with either fence character, and does not trust an unclosed one', () => {
+    assert.equal(cleanBody('```js\n@octo <!-- x -->\n```\n@a'), '```js\n@octo <!-- x -->\n```\n`@a`');
+    assert.equal(cleanBody('~~~\n@octo\n~~~'), '~~~\n@octo\n~~~');
+    assert.equal(cleanBody('~~~\n@octo\n```'), '~~~\n`@octo`\n&#96;&#96;&#96;');
+    assert.equal(cleanBody('```\n@octo\n~~~\n```'), '```\n@octo\n~~~\n```', 'a different fence character does not close');
+  });
+
+  it('keeps a wrapped mention apart from a neighbouring backtick run', () => {
+    assert.equal(cleanBody('``a``@octo'), '``a`` `@octo`');
+    assert.equal(cleanBody('@octo``a``'), '`@octo` ``a``');
+    assert.equal(cleanBody('`a`@octo`b`'), '`a` `@octo` `b`');
+    assert.equal(cleanBody('\\`@octo'), '\\` `@octo`');
   });
 
   it('cuts first, so the cut never splits a wrapped mention', () => {
