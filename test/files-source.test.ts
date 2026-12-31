@@ -248,6 +248,85 @@ describe('fileIssue', () => {
   });
 });
 
+describe('fileIssue bytes', () => {
+  it('writes exactly the backlog file it always wrote', async () => {
+    await src.fileIssue('Fix it', 'The body.');
+    assert.equal(read('1-fix-it.md').replace(/created: \S+/, 'created: T'), '---\nstatus: backlog\nlabels: []\ncreated: T\nauthor: werk\nclosed_as:\n---\n# Fix it\n\nThe body.\n');
+  });
+});
+
+describe('create', () => {
+  it('allocates the highest number plus one and writes a file parseIssueFile accepts', async () => {
+    put('4-a.md', issueText('ready'));
+    put('9-z.md', issueText('done'));
+    const { number, path } = await src.create('Add  x\nnow', { status: 'ready', labels: ['a', 'b'], author: 'chris' });
+    assert.equal(number, 10);
+    assert.equal(path, join(dir, '10-add-x-now.md'));
+    const text = read('10-add-x-now.md');
+    assert.equal(text.replace(/created: \S+/, 'created: T'), '---\nstatus: ready\nlabels: [a, b]\ncreated: T\nauthor: chris\nclosed_as:\n---\n# Add  x now\n\n');
+    const p = parseIssueFile('10-add-x-now.md', text);
+    assert.equal(p.fm.status, 'ready');
+    assert.deepEqual(p.fm.labels, ['a', 'b']);
+    assert.equal(p.fm.author, 'chris');
+    assert.equal(p.title, 'Add  x now');
+    assert.equal(p.body, '');
+  });
+
+  it('writes status backlog and empty labels as a flow list', async () => {
+    const { number } = await src.create('Y', { status: 'backlog', labels: [], author: 'u' });
+    assert.equal(number, 1);
+    assert.match(read('1-y.md'), /^---\nstatus: backlog\nlabels: \[\]\n/);
+    assert.equal((await src.get(1)).status, null);
+  });
+
+  it('numbers concurrent calls apart', async () => {
+    const all = await Promise.all([1, 2, 3].map(() => new FilesSource(root).create('A', { status: 'backlog', labels: [], author: 'u' })));
+    assert.deepEqual(all.map((r) => r.number).sort(), [1, 2, 3]);
+  });
+});
+
+describe('setFrontmatterStatus', () => {
+  const BODY = '# Add the thing\n\nA body with a rule\n---\nand a "status: done" line.\n';
+  const FILE = (status: string, closed = '') => `---\nstatus: ${status}\nlabels: [enhancement]\n# a comment\ncreated: 2026-12-31T14:00:00Z\nauthor: chris\nowner: bob\nclosed_as:${closed}\n---\n${BODY}`;
+
+  it('moves ready to backlog and returns the old status, changing only the status line', async () => {
+    put('1-a.md', FILE('ready'));
+    assert.equal(src.setFrontmatterStatus(1, 'backlog'), 'ready');
+    assert.equal(read('1-a.md'), FILE('backlog'));
+  });
+
+  it('closes as duplicate over an existing closed_as: completed, changing only those two lines', async () => {
+    put('1-a.md', FILE('done', ' completed'));
+    assert.equal(src.setFrontmatterStatus(1, 'rejected', 'duplicate'), 'done');
+    assert.equal(read('1-a.md'), FILE('rejected', ' duplicate'));
+  });
+
+  it('keeps an existing closed_as without an explicit one, like setStatus', async () => {
+    put('1-a.md', FILE('ready', ' duplicate'));
+    src.setFrontmatterStatus(1, 'rejected');
+    assert.equal(read('1-a.md'), FILE('rejected', ' duplicate'));
+    src.setFrontmatterStatus(1, 'ready');
+    assert.equal(read('1-a.md'), FILE('ready'));
+  });
+
+  it('keeps CRLF line endings and writes nothing when nothing changes', async () => {
+    const crlf = FILE('ready').replace(/\n/g, '\r\n');
+    put('1-a.md', crlf);
+    src.setFrontmatterStatus(1, 'rejected', 'not_planned');
+    assert.equal(read('1-a.md'), crlf.replace('status: ready', 'status: rejected').replace('closed_as:', 'closed_as: not_planned'));
+    put('2-b.md', FILE('approved'));
+    src.setFrontmatterStatus(2, 'approved');
+    assert.equal(read('2-b.md'), FILE('approved'));
+    assert.ok(readdirSync(dir).every((f) => !f.startsWith('.tmp-')));
+  });
+
+  it('refuses a file whose frontmatter does not parse and leaves it', async () => {
+    put('1-a.md', 'no frontmatter\n');
+    assert.throws(() => src.setFrontmatterStatus(1, 'ready'), /1-a\.md/);
+    assert.equal(read('1-a.md'), 'no frontmatter\n');
+  });
+});
+
 describe('mentions', () => {
   it('returns issues created at or after since, ascending, with their bodies; none without created', async () => {
     put('3-c.md', issueText('ready').replace('2026-12-31T14:00:00Z', '2026-12-31T16:00:00Z'));

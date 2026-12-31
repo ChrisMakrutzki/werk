@@ -112,6 +112,7 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 | `werk logs [-f] <issue>` | the readable live log of a model agent |
 | `werk resume <issue> [--answer <text>]` | takes a job out of `needs-human` |
 | `werk drop <issue>` | removes the job's worktree and state; leaves the issue, PR and branch alone |
+| `werk issue new\|list\|show\|move\|close\|edit` | with the `files` source: manage the issue files in `.werk/issues/` without typing frontmatter |
 | `werk dashboard [<dir>...]` | jobs, running agents and the journal, live in the terminal |
 | `werk factory [<dir>...] [--print]` | the pipeline drawn from the config, with live jobs in it |
 

@@ -23,7 +23,8 @@ export const TEMP_PREFIX = '.tmp-';
 const ISSUE_FILE = /^(\d+)-.+\.md$/;
 const LOG_FILE = /^(\d+)\.log\.md$/;
 const COMMENT_MARKER = /^<!-- werk:comment (\S+) (.+?) -->[ \t]*$/;
-const CLOSED_AS = ['completed', 'not_planned', 'duplicate'] as const;
+export const CLOSED_AS = ['completed', 'not_planned', 'duplicate'] as const;
+const DEFAULT_CLOSED_AS = { done: 'completed', rejected: 'not_planned' } as const;
 
 /** The number of an issue file's name, or null for any other file (a log file, a temp file, a stray). */
 export function issueFileNumber(name: string): number | null {
@@ -164,8 +165,28 @@ export class FilesSource implements Source {
     return e;
   }
 
-  private logPath(n: number): string {
+  /** The path of an issue's log file (`<n>.log.md`); the file may not exist. */
+  logPath(n: number): string {
     return join(this.dir, `${n}.log.md`);
+  }
+
+  /** The path of an issue's file; throws when there is none. */
+  path(n: number): string {
+    return join(this.dir, this.entry(n).file);
+  }
+
+  /** The status an issue file says; throws when the file does not parse. */
+  frontmatterStatus(n: number): Status | 'backlog' {
+    const e = this.entry(n);
+    return parseIssueFile(e.file, readFileSync(join(this.dir, e.file), 'utf8')).fm.status;
+  }
+
+  /** Every issue with its frontmatter status, closed ones and `backlog` included, ascending by number. Throws on a file that does not parse. */
+  list(): { number: number; title: string; status: Status | 'backlog'; labels: string[] }[] {
+    return this.entries().map((e) => {
+      const p = parseIssueFile(e.file, readFileSync(join(this.dir, e.file), 'utf8'));
+      return { number: e.number, title: p.title, status: p.fm.status, labels: p.fm.labels };
+    });
   }
 
   private write(path: string, text: string): void {
@@ -237,6 +258,19 @@ export class FilesSource implements Source {
   }
 
   async setStatus(n: number, status: Status): Promise<void> {
+    this.rewrite(n, status, (fm) => fm.closed_as ?? DEFAULT_CLOSED_AS[status as 'done' | 'rejected']);
+  }
+
+  /**
+   * Sets the `status:` and `closed_as:` lines of an issue file, as `setStatus` does, and returns the status it had. `closedAs` is
+   * written for `done` and `rejected` (it overwrites an existing one); without it an existing `closed_as` is kept. Other statuses empty it.
+   */
+  setFrontmatterStatus(n: number, status: Status | 'backlog', closedAs?: (typeof CLOSED_AS)[number]): Status | 'backlog' {
+    return this.rewrite(n, status, (fm) => closedAs ?? fm.closed_as ?? DEFAULT_CLOSED_AS[status as 'done' | 'rejected']);
+  }
+
+  /** `closedFor` gives the `closed_as` a `done` or `rejected` file ends with. Returns the status the file had. */
+  private rewrite(n: number, status: Status | 'backlog', closedFor: (fm: Frontmatter) => (typeof CLOSED_AS)[number] | undefined): Status | 'backlog' {
     const e = this.entry(n);
     const path = join(this.dir, e.file);
     const text = readFileSync(path, 'utf8');
@@ -262,11 +296,11 @@ export class FilesSource implements Source {
       else lines.splice(close++, 0, line);
     };
     if (fm.status !== status || find('status') < 0) set('status', status);
-    const closedAs = fm.closed_as ?? (status === 'done' ? 'completed' : status === 'rejected' ? 'not_planned' : undefined);
-    const want = status === 'done' || status === 'rejected' ? closedAs! : '';
+    const want = status === 'done' || status === 'rejected' ? closedFor(fm)! : '';
     if ((fm.closed_as ?? '') !== want) set('closed_as', want);
     const next = lines.join('\n');
     if (next !== text) this.write(path, next);
+    return fm.status;
   }
 
   async comment(n: number, body: string): Promise<void> {
@@ -287,13 +321,24 @@ export class FilesSource implements Source {
   }
 
   async fileIssue(title: string, body: string): Promise<number> {
+    return (await this.create(title, { status: 'backlog', labels: [], author: 'werk', body })).number;
+  }
+
+  /**
+   * Writes a new issue file under the number allocation lock: the highest existing number plus 1. Without `body` the file ends
+   * with the title line and a blank line. Labels must already fit a flow list (no `,`, `[`, `]`, quotes or newlines).
+   */
+  async create(title: string, opts: { status: Status | 'backlog'; labels: string[]; author: string; body?: string }): Promise<{ number: number; path: string }> {
     mkdirSync(join(this.lock, '..'), { recursive: true });
     return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
       const n = Math.max(0, ...this.entries().map((e) => e.number)) + 1;
       const one = title.replace(/\s*\n\s*/g, ' ').trim();
-      const text = `---\nstatus: backlog\nlabels: []\ncreated: ${new Date().toISOString()}\nauthor: werk\nclosed_as:\n---\n# ${one}\n\n${body}${body.endsWith('\n') ? '' : '\n'}`;
-      this.write(join(this.dir, `${n}-${slugOf(one)}.md`), text);
-      return n;
+      const { body } = opts;
+      const tail = body === undefined ? '' : `${body}${body.endsWith('\n') ? '' : '\n'}`;
+      const text = `---\nstatus: ${opts.status}\nlabels: [${opts.labels.join(', ')}]\ncreated: ${new Date().toISOString()}\nauthor: ${opts.author}\nclosed_as:\n---\n# ${one}\n\n${tail}`;
+      const path = join(this.dir, `${n}-${slugOf(one)}.md`);
+      this.write(path, text);
+      return { number: n, path };
     });
   }
 
