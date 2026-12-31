@@ -137,6 +137,9 @@ const Flag = z.unknown().transform((v, ctx): { name: string; when?: string } => 
 /** Globs (repo-relative) of the files that count as tests. */
 export const DEFAULT_TEST_GLOBS = ['**/*.test.*', '**/*.spec.*', '**/*_test.*', '**/test_*.*', '**/__tests__/**', 'test/**', 'tests/**'];
 
+/** Files that steer later agents: a PR that changes one waits for a person, whatever `merge.auto` says. */
+export const DEFAULT_HOLD_PATHS = ['CLAUDE.md', '**/CLAUDE.md', 'AGENTS.md', '**/AGENTS.md', '.werk/**', '.claude/**', '.mcp.json', 'CODEOWNERS', '.github/CODEOWNERS'];
+
 const Reviewer = z
   .object({
     name: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, 'reviewer name must be lowercase letters, digits and dashes'),
@@ -233,6 +236,8 @@ export const Config = z
           .default('never'),
         /** How long werk waits for a ready PR's pending CI checks before handing it to a person. */
         checks_timeout: Duration.default(2 * 3600e3),
+        /** Globs of files that keep werk from merging a PR that changes them (added to the defaults and `conventions`); `[]` turns the hold off. Unset is not `[]`. */
+        hold_paths: z.array(z.string().min(1)).optional(),
         /**
          * A command werk runs on the host in the main checkout after it fast-forwarded it (HEAD moved), e.g. `npm run build`; git hooks do not
          * run there. A failure only warns. Output goes to `.werk/state/<n>/after-update.log`.

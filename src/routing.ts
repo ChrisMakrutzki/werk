@@ -1,6 +1,7 @@
 import { matchesGlob } from 'node:path';
-import type { Config, Reviewer } from './config.js';
+import { type Config, DEFAULT_HOLD_PATHS, type Reviewer } from './config.js';
 import type { IntakeResult } from './results.js';
+import type { Job } from './types.js';
 
 /** What routing knows besides intake and the changed files: the issue's labels and the diff's changed lines. */
 export interface RoutingFacts {
@@ -64,4 +65,21 @@ export function intakeFlagsLine(config: Config): string {
   const flags = reviewerFlags(config);
   if (!flags.length) return '  - `flags`: always empty; no reviewer is routed by flags.';
   return ['  - `flags`: each of these that applies; empty when none.', ...flags.map((f) => `    - \`${f.name}\`${f.when === undefined ? '' : `: ${f.when.replace(/\.$/, '')}.`}`)].join('\n');
+}
+
+/** The globs of the files that keep werk from merging a PR: unset, the defaults and `conventions`; `[]`, none (the hold is off); a list, those plus its own. */
+export function holdGlobs(config: Pick<Config, 'merge' | 'conventions'>): string[] {
+  const own = config.merge.hold_paths;
+  if (own !== undefined && own.length === 0) return [];
+  return [...new Set([...DEFAULT_HOLD_PATHS, ...config.conventions, ...(own ?? [])])];
+}
+
+/** Whether the merge policy lets werk merge this job's PR: `merge.auto` is always, or low-risk and intake rated the job low. */
+export function mergePolicy(job: Job, config: Pick<Config, 'merge'>): boolean {
+  return config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && job.intake?.risk === 'low');
+}
+
+/** Whether werk merges this job's PR itself: the policy allows it and the gate recorded no held paths. */
+export function werkMerges(job: Job, config: Pick<Config, 'merge'>): boolean {
+  return mergePolicy(job, config) && !job.mergeHolds?.length;
 }

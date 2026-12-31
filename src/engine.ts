@@ -14,12 +14,15 @@ import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, tr
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
-import { intakeFlagsLine, reviewerProfile, routeReviewers } from './routing.js';
+import { holdGlobs, intakeFlagsLine, mergePolicy, reviewerProfile, routeReviewers, werkMerges } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { clean } from './stream.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
 import { type Feedback, isActive, type Issue, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
+
+/** Kept here for callers: the decision lives in routing.ts, where the views can reach it. */
+export { werkMerges };
 
 /** A problem with the request or the agent's result: exit 2, state unchanged. */
 export class UsageError extends Error {}
@@ -725,7 +728,8 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
           // Merge only the commit the gate passed on, at the base tip as it is now.
           const tip = await forge.baseTip(job.worktree ?? '');
           const { head } = await forge.revs(job.worktree ?? '');
-          if (job.gated && job.gated.head === head && job.gated.base === tip) {
+          // A job gated before werk recorded holds is gated again, never merged unchecked.
+          if (job.gated && job.mergeHolds !== undefined && job.gated.head === head && job.gated.base === tip) {
             if (!merged) event = { type: 'auto-merge' };
           } else {
             behind.push(job);
@@ -1475,9 +1479,20 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
     ? `${mutation.survived.length} mutant${mutation.survived.length === 1 ? '' : 's'} survived on the changed lines: ${mutation.survived.map((s) => `${s.file}:${s.line} (${s.description})`).join(', ')}`
     : mutationError;
   const log = readFileNoFollow(logFile);
+  // The changed paths that steer later agents, from the status without rename detection: a rename into `.claude/` shows as its added path.
+  let mergeHolds: string[] | undefined;
+  if (pass) {
+    const globs = holdGlobs(ctx.config);
+    mergeHolds = globs.length ? [...new Set((await ctx.forge.changedStatus(job.worktree, gated.base)).map((c) => c.file).filter((f) => globs.some((g) => matchesGlob(f, g))))].sort() : [];
+  }
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
     if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
+    // Only when the hold changes what werk would do: a person merges anyway when the policy does not let werk.
+    if (mergeHolds && mergePolicy(current, ctx.config)) {
+      const before = current.mergeHolds ?? [];
+      if (before.length !== mergeHolds.length || before.some((p, i) => p !== mergeHolds[i])) ctx.journal.append(n, { kind: 'merge-hold', paths: mergeHolds });
+    }
     // A pass back into review ends the builds that answer the last round: judge its findings now.
     const answering = current.review.answering;
     const unaddressed: (ReviewFinding & { reviewer: string })[] = [];
@@ -1503,7 +1518,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
       }
     }
     // Keep the feedback compact; the full log stays in gate.log.
-    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}), ...(addressedFindings.length ? { addressed: addressedFindings } : {}), ...(addressedReviewers.length ? { addressedReviewers } : {}) });
+    return advance(ctx, current, { type: 'gate', pass, log: tail(log, 400), ...(mergeHolds ? { mergeHolds } : {}), ...(carried.length ? { carried } : {}), ...(unchanged !== undefined ? { unchanged } : {}), ...(pass ? { gated } : {}), ...(repro ? { repro } : {}), ...(mutation ? { mutation } : {}), ...(mutationError !== undefined ? { mutationError } : {}), ...(unaddressed.length ? { unaddressed } : {}), ...(addressedFindings.length ? { addressed: addressedFindings } : {}), ...(addressedReviewers.length ? { addressedReviewers } : {}) });
   });
   return { issue: n, pass: pass && !carried.length && !repro && !mutationRun, log: logFile, stage: after.stage, ...(carried.length ? { carried } : {}), ...(repro ? { repro: repro.reason } : {}), ...(mutationLine !== undefined ? { mutation: mutationLine } : {}) };
 }
@@ -1580,11 +1595,6 @@ async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): 
   return { issue: n, reviewer: reviewerName, pass, log: logFile, stage: outcome.stage, ...(outcome.waiting_for ? { waiting_for: outcome.waiting_for } : {}) };
 }
 
-/** Whether werk merges this job's PR itself: always, or low-risk and intake rated it low. */
-export function werkMerges(job: Job, config: Config): boolean {
-  return config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && job.intake?.risk === 'low');
-}
-
 /** Issue numbers (ascending) of the jobs in `ready-to-merge` that werk will not merge itself: they wait for a person. */
 export function awaitingReview(ctx: Ctx): number[] {
   return ctx.store
@@ -1628,7 +1638,8 @@ export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
-      return werkMerges(job, config) ? 'the gate to have passed on the branch at the current base, and the PR\'s CI checks; werk merges once they pass' : 'a person to merge the PR';
+      if (werkMerges(job, config)) return 'the gate to have passed on the branch at the current base, and the PR\'s CI checks; werk merges once they pass';
+      return mergePolicy(job, config) && job.mergeHolds?.length ? `a person to merge the PR (holds: ${job.mergeHolds.join(', ')})` : 'a person to merge the PR';
     case 'needs-info':
       return `an answer on the issue, then the card moved back to ready (${job.reason ?? ''})`;
     case 'needs-human':

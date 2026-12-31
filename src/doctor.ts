@@ -8,7 +8,7 @@ import { firstWord, run, which } from './exec.js';
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
-import { reviewerFlags } from './routing.js';
+import { holdGlobs, reviewerFlags } from './routing.js';
 import { containerfileMissing, hostListeners } from './sandbox.js';
 import { StateStore } from './state.js';
 import { resolveToken, TokenStoreError, tokenStorePath } from './token.js';
@@ -158,6 +158,14 @@ export function flagCheck(config: Config): Check {
   if (!unexplained.length) return { name: 'flags', ok: true, detail: 'every reviewer flag has a meaning' };
   const detail = unexplained.map((f) => `no meaning for flag "${f.name}" (reviewer ${f.reviewers.join(', ')}); write it as { name = "${f.name}", when = "..." }`).join('; ');
   return { name: 'flags', ok: true, warn: true, detail };
+}
+
+/** Warns when werk may merge PRs that change files steering later agents without a person. */
+export function holdCheck(config: Config): Check {
+  if (config.merge.auto === 'never') return { name: 'merge hold', ok: true, detail: 'merge.auto = "never": people merge every PR' };
+  const globs = holdGlobs(config);
+  if (!globs.length) return { name: 'merge hold', ok: true, warn: true, detail: 'merge.hold_paths = []: werk may merge PRs that change CLAUDE.md, .werk/ or .claude/ without a person' };
+  return { name: 'merge hold', ok: true, detail: `a PR that changes ${globs.join(', ')} waits for a person` };
 }
 
 /** Warns about conventions files missing from the main checkout; they may arrive later, so it never fails. */
@@ -348,7 +356,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root));
+  checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root), holdCheck(config));
 
   checks.push(...(await sandboxChecks(config, root)));
 

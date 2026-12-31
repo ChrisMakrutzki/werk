@@ -13,7 +13,7 @@ export type Event =
   /** A held job's blockers are gone and a slot is free: create its worktree. */
   | { type: 'release' }
   | { type: 'build'; result: BuildResult }
-  | { type: 'gate'; pass: boolean; log: string; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[]; /** Reviewers with at least one finding of the answered round that the build did not leave unaddressed. */ addressedReviewers?: string[] }
+  | { type: 'gate'; pass: boolean; log: string; /** On a pass: the changed paths that match the hold globs, `[]` for none. */ mergeHolds?: string[]; carried?: { issue: number; branch: string }[]; /** After an automatic rebase: the patch is the same as before it. */ unchanged?: boolean; /** What the gate checked: HEAD and the base commit it contained. */ gated?: { head: string; base: string }; /** The check passed but no test the branch added or changed fails without the change. */ repro?: { reason: string; log: string }; /** The check passed but mutants of the changed lines survived the tests (only set when survivors remain). */ mutation?: { survived: { file: string; line: number; description: string }[]; log: string }; /** The mutation run failed (no valid result): a setup problem for a person. */ mutationError?: string; /** `must` findings of the round this gate ends that the build did not address. */ unaddressed?: (ReviewFinding & { reviewer: string })[]; /** Findings of the round this gate ends that the build addressed. */ addressed?: (ReviewFinding & { reviewer: string })[]; /** Reviewers with at least one finding of the answered round that the build did not leave unaddressed. */ addressedReviewers?: string[] }
   | { type: 'review'; results: Record<string, ReviewResult>; /** Advisory reviewers reported failed this round. */ failed?: string[]; /** The branch head the reviewers saw. */ head?: string; /** Findings of blocking reviewers outside the branch's diff: on the PR only, never blocking. */ outside?: Record<string, ReviewFinding[]> }
   | { type: 'merged' }
   | { type: 'conflict' }
@@ -251,6 +251,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'gate':
+      if (event.pass && event.mergeHolds !== undefined) job.mergeHolds = event.mergeHolds;
       if (event.pass && event.gated && !event.repro && !event.mutation && !event.mutationError) job.gated = event.gated;
       else delete job.gated;
       if (event.pass && event.repro && !event.carried?.length) {

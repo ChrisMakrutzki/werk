@@ -30,6 +30,8 @@ export type JournalEvent =
   | { kind: 'abandoned'; stage: Stage; reviewer?: string; error: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number; files?: string[] }
   | { kind: 'dropped' }
+  /** The gate's changed paths that match the hold globs changed while the merge policy would let werk merge: a person merges while any is listed. */
+  | { kind: 'merge-hold'; paths: string[] }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
   | { kind: 'git-config'; path: string; keys: string[] };
 
@@ -201,6 +203,9 @@ export function describe(e: JournalEntry): string {
       break;
     case 'dropped':
       what = 'dropped';
+      break;
+    case 'merge-hold':
+      what = e.paths.length ? `merge held for a person: changes ${e.paths.join(', ')}` : 'merge hold released';
       break;
     case 'git-config':
       what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;

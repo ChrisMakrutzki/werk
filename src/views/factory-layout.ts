@@ -7,7 +7,7 @@ import { type Config } from '../config.js';
 import { firstWord } from '../exec.js';
 import type { JournalEntry } from '../journal.js';
 import { describe } from '../journal.js';
-import { reviewerProfile } from '../routing.js';
+import { reviewerProfile, werkMerges } from '../routing.js';
 import type { Job, Stage } from '../types.js';
 import { age, type Live, type RunningAgent, runningAgents, spin, usualTime } from './model.js';
 
@@ -232,19 +232,18 @@ function reviewerBoxes(c: Ctx): Box[] {
 function mergeBox(c: Ctx): Box {
   const { config, entries, now } = c.input;
   const policy = { never: 'a person merges', 'low-risk': 'werk: low risk', always: 'werk merges' }[config.merge.auto];
-  const byWerk = (j: Job) => config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && j.intake?.risk === 'low');
   const since = new Map<number, string>();
   for (const e of entries) if (e.kind === 'transition') since.set(e.issue, e.at);
   const markers = c.byStage('ready-to-merge').map((j): Span[] => {
     const checks = entries.findLast((e) => e.issue === j.issue && e.kind === 'checks');
     const state = checks?.kind === 'checks' ? checks.state : null;
     // What it waits on, then for how long, in the dashboard's words: its CI checks while werk may merge it, else you.
-    const waits: Span = !byWerk(j) ? { text: ' ◌ you', role: 'you' } : { text: ` ${{ passing: '✓ pass', failing: '✗ fail', pending: '◌ wait' }[state ?? 'pending']}`, role: state === 'passing' ? 'ok' : state === 'failing' ? 'bad' : 'warn' };
+    const waits: Span = !werkMerges(j, config) ? { text: ' ◌ you', role: 'you' } : { text: ` ${{ passing: '✓ pass', failing: '✗ fail', pending: '◌ wait' }[state ?? 'pending']}`, role: state === 'passing' ? 'ok' : state === 'failing' ? 'bad' : 'warn' };
     return [{ text: `#${j.issue}`, role: 'bold' }, waits, ...(c.narrow ? [] : [{ text: ` ${age(since.get(j.issue) ?? null, now)}`, role: 'muted' as Role }])];
   });
   // Cyan while werk is to merge a PR here, magenta while one waits on you, as on the dashboard.
   const here = c.byStage('ready-to-merge');
-  return box('merge', 'merge', here.some((j) => !byWerk(j)) ? 'you' : 'werk', [[{ text: policy }], ...capped(markers)], c.bw, markers.length > 0);
+  return box('merge', 'merge', here.some((j) => !werkMerges(j, config)) ? 'you' : 'werk', [[{ text: policy }], ...capped(markers)], c.bw, markers.length > 0);
 }
 
 function boardBox(c: Ctx): Box {

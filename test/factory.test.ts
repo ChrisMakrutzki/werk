@@ -136,6 +136,22 @@ describe('factory layout', () => {
     assert.match(boxText(by('log')), /report review \(code\): valid; waiting for security/);
   });
 
+  it('shows a held job as waiting on you under merge.auto = always, and lists its paths in the dialog', () => {
+    const { snap, root } = fixtureProject();
+    roots.push(root);
+    const c = custom();
+    c.merge.auto = 'always';
+    const jobs = snap.jobs.map((j) => (j.stage === 'ready-to-merge' ? { ...j, mergeHolds: ['CLAUDE.md', '.werk/config.toml'] } : j));
+    const d = layout({ config: c, jobs, entries: snap.entries, width: 120, now: snap.now, runner: 'fixture' });
+    const merge = d.boxes.find((b) => b.id === 'merge')!;
+    assert.match(boxText(merge), /^werk merges\n#16 ◌ you /);
+    assert.equal(merge.border, 'you');
+    const lines = boxLines({ ...snap, config: c, jobs } as typeof snap, d, 'merge');
+    assert.ok(lines.includes('#16 holds: CLAUDE.md, .werk/config.toml'));
+    const free = layout({ config: c, jobs: snap.jobs, entries: snap.entries, width: 120, now: snap.now, runner: 'fixture' });
+    assert.equal(free.boxes.find((b) => b.id === 'merge')!.border, 'werk');
+  });
+
   it('narrows at 80 columns: models without profiles, shorter markers', (t) => {
     const d = live(80);
     t.assert.snapshot(text(d).split('\n'));
