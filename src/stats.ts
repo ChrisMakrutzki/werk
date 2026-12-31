@@ -52,8 +52,31 @@ export interface Stats {
   tokens: { stages: TokenStat[]; models: TokenStat[] };
   /** Review findings per reviewer and severity, by what became of them. */
   findings: FindingStat[];
+  /** Themes coming back: findings per file and per reviewer, in distinct jobs, and gates or checks that failed repeatedly. */
+  recurring: Recurring;
   /** Merged jobs by rounds and gate runs, and which needed a later fix; absent when no lookup was made. */
   outcomes?: Outcomes | { error: string };
+}
+
+export interface RecurringFile {
+  file: string;
+  /** Distinct jobs with a finding on the file. */
+  jobs: number;
+  issues: number[];
+  findings: { issue: number; reviewer: string; severity: 'must' | 'should'; summary: string }[];
+}
+
+export interface RecurringLane {
+  reviewer: string;
+  jobs: number;
+  issues: number[];
+}
+
+export interface Recurring {
+  files: RecurringFile[];
+  lanes: RecurringLane[];
+  /** Jobs whose gate (`name` gate) or a check reviewer failed more than once. */
+  failures: { issue: number; kind: 'gate' | 'check'; name: string; failures: number }[];
 }
 
 export interface OutcomeRow {
@@ -130,6 +153,44 @@ function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): 
   }
   const rows = (m: Map<number, OutcomeRow>) => [...m.values()].sort((a, b) => a.count - b.count);
   return { by_review_rounds: rows(byRounds), by_gate_runs: rows(byGates), fixed };
+}
+
+function recurring(entries: JournalEntry[]): Recurring {
+  const files = new Map<string, RecurringFile>();
+  const lanes = new Map<string, Set<number>>();
+  const failed = new Map<string, { issue: number; kind: 'gate' | 'check'; name: string; failures: number }>();
+  const fail = (issue: number, kind: 'gate' | 'check', name: string) => {
+    const key = `${issue}|${kind}|${name}`;
+    const r = failed.get(key) ?? { issue, kind, name, failures: 0 };
+    r.failures++;
+    failed.set(key, r);
+  };
+  for (const e of entries) {
+    if (e.kind === 'finding') {
+      if (e.file) {
+        const f = files.get(e.file) ?? { file: e.file, jobs: 0, issues: [], findings: [] };
+        f.findings.push({ issue: e.issue, reviewer: e.reviewer, severity: e.severity, summary: e.summary });
+        files.set(e.file, f);
+      }
+      const l = lanes.get(e.reviewer) ?? new Set<number>();
+      l.add(e.issue);
+      lanes.set(e.reviewer, l);
+    } else if (e.kind === 'gate' && !e.pass) fail(e.issue, 'gate', 'gate');
+    else if (e.kind === 'check' && !e.pass) fail(e.issue, 'check', e.reviewer);
+  }
+  const asc = (a: number, b: number) => a - b;
+  return {
+    files: [...files.values()]
+      .map((f) => {
+        const issues = [...new Set(f.findings.map((x) => x.issue))].sort(asc);
+        return { ...f, jobs: issues.length, issues };
+      })
+      .sort((a, b) => b.jobs - a.jobs || a.file.localeCompare(b.file)),
+    lanes: [...lanes]
+      .map(([reviewer, set]) => ({ reviewer, jobs: set.size, issues: [...set].sort(asc) }))
+      .sort((a, b) => b.jobs - a.jobs || a.reviewer.localeCompare(b.reviewer)),
+    failures: [...failed.values()].filter((r) => r.failures >= 2).sort((a, b) => b.failures - a.failures || a.issue - b.issue || a.name.localeCompare(b.name)),
+  };
 }
 
 export function stats(entries: JournalEntry[], fixes?: LaterFixes): Stats {
@@ -237,6 +298,7 @@ export function stats(entries: JournalEntry[], fixes?: LaterFixes): Stats {
       models: [...byModel.values()].sort((a, b) => b.tokens - a.tokens),
     },
     findings: [...byFinding.values()].sort((a, b) => a.reviewer.localeCompare(b.reviewer) || (a.severity === b.severity ? 0 : a.severity === 'must' ? -1 : 1)),
+    recurring: recurring(entries),
     ...(fixes ? { outcomes: outcomes(entries, jobStats, fixes) } : {}),
   };
 }
@@ -307,6 +369,23 @@ export function describeStats(s: Stats, source: { kind: string } = { kind: 'gith
         ).map((l) => `  ${l}`)
       : ['  none yet']),
   );
+  const refs = (issues: number[]) => issues.map((i) => issueRef(source, i)).join(', ');
+  out.push('', 'Recurring findings per file (jobs with a must or should finding, 2 or more)');
+  const files = s.recurring.files.filter((f) => f.jobs >= 2);
+  if (!files.length) out.push('  none yet');
+  else {
+    const lines = table(['file', 'jobs', 'issues'], files.map((f) => [f.file, String(f.jobs), refs(f.issues)]), [1]);
+    out.push(`  ${lines[0]}`);
+    files.forEach((f, i) => {
+      out.push(`  ${lines[i + 1]}`);
+      for (const x of f.findings) out.push(`    ${issueRef(source, x.issue)} ${x.reviewer} [${x.severity}]: ${x.summary}`);
+    });
+  }
+  out.push('', 'Recurring findings per reviewer (2 jobs or more)');
+  const lanes = s.recurring.lanes.filter((l) => l.jobs >= 2);
+  out.push(...(lanes.length ? table(['reviewer', 'jobs', 'issues'], lanes.map((l) => [l.reviewer, String(l.jobs), refs(l.issues)]), [1]).map((l) => `  ${l}`) : ['  none yet']));
+  out.push('', 'Repeated failures (gate or check failed more than once for a job)');
+  out.push(...(s.recurring.failures.length ? table(['issue', 'name', 'failures'], s.recurring.failures.map((r) => [issueRef(source, r.issue), r.name, String(r.failures)]), [0, 2]).map((l) => `  ${l}`) : ['  none yet']));
   if (s.outcomes) {
     const o = s.outcomes;
     const rule = 'fixed later: reverted, or a later issue or PR says Fixes/Follow-up to';

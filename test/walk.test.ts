@@ -355,6 +355,14 @@ describe('walk from ready to done', () => {
     assert.deepEqual(s.tokens.stages.map((t: any) => [t.key, t.runs, t.tokens]), [['build', 1, 6000], ['review', 1, 1234]]);
   });
 
+  it('log --stats lists the walk\'s finding as recurring, and --since scopes it', () => {
+    const r = ok('log', '--stats').recurring;
+    const f = r.files.find((x: any) => x.file === 'src/ui/button.tsx');
+    assert.deepEqual([f.jobs, f.issues], [1, [7]]);
+    assert.equal(r.lanes.find((l: any) => l.reviewer === 'code').jobs, 1);
+    assert.deepEqual(ok('log', '--stats', '--since', '2999-01-01T00:00:00Z').recurring, { files: [], lanes: [], failures: [] });
+  });
+
   it('log --stats marks the merged job by a later follow-up issue or a revert, and not otherwise', () => {
     const outcomes = () => ok('log', '--stats').outcomes;
     const clean = outcomes();
