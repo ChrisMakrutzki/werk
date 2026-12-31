@@ -62,7 +62,7 @@ import {
   usualTime,
 } from './model.js';
 import { ACTOR_STYLE, ANSI, NEON, STAGE_ACTOR, STATUS_STYLE, stageStyle } from './theme.js';
-import type { Stage } from '../types.js';
+import { issueRef, type Stage } from '../types.js';
 
 export interface DashModel {
   snap: Snapshot;
@@ -381,7 +381,7 @@ function drawJobs(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, rows: 
   const tableRows: TableRow[] = rows.map((r) => ({
     value: String(r.issue),
     cells: [
-      `#${r.issue}`,
+      issueRef(model.snap.config.source, r.issue),
       r.title,
       r.stage,
       age(r.since, model.snap.now),
@@ -465,7 +465,7 @@ function drawAgents(frame: Frame, rect: Rect, model: DashModel, ui: DashUi, agen
       rows: agents.map((a) => ({
         value: agentKey(a),
         cells: [
-          `#${a.issue}`,
+          issueRef(model.snap.config.source, a.issue),
           agentName(a, model.snap.config),
           wide ? agentWho(a) : (a.model ?? a.command ?? ''),
           ui.tick === undefined ? age(a.started, model.snap.now) : `${spin(ui.tick)} ${age(a.started, model.snap.now)}`,
@@ -539,7 +539,7 @@ function drawLog(frame: Frame, rect: Rect, model: DashModel, ui: DashUi): void {
   const body = paneBody(rect);
   let focused = false;
   // One column for the scrollbar.
-  const all = logLines(model.snap.entries);
+  const all = logLines(model.snap.entries, undefined, model.snap.config.source);
   const shown = all.filter((l) => matches(l.slice(11), ui.filter));
   const lines = shown.flatMap((l) => wrapLogLine(l.slice(11), body.columns - 1));
   ScrollArea.Root(frame, { id: 'log', label: 'Log', lines, stickToEnd: true, onFocus: () => (ui.pane = 'log') }, (area) => {
@@ -579,7 +579,7 @@ export function drawJobDetail(frame: Frame, model: DashModel, issue: number | nu
   drawScrollDialog(
     frame,
     'detail',
-    row ? `#${row.issue}` : '',
+    row ? issueRef(model.snap.config.source, row.issue) : '',
     row !== undefined && open,
     row ? (columns) => detailView(frame, detailSections(model.snap, row), columns) : [],
     onClose,
@@ -713,7 +713,7 @@ function drawStats(frame: Frame, model: DashModel, open: boolean, onClose: () =>
 export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, actions: DashActions, area: Rect = frame.rect, moreKeys: [string, string][] = []): void {
   noteMoves(model, ui);
   const all = jobRows(model.snap, model.live, ui.finished);
-  const rows = all.filter((r) => matches(`#${r.issue} ${r.title} ${r.stage}`, ui.filter));
+  const rows = all.filter((r) => matches(`${issueRef(model.snap.config.source, r.issue)} ${r.title} ${r.stage}`, ui.filter));
   const agents = runningAgents(model.snap.entries, model.live);
   // The tiles only where they leave the tables room.
   const tiles = area.rows >= TILES_FROM ? TILE_CARD_ROWS : 0;
@@ -735,7 +735,7 @@ export function drawDashboard(frame: Frame, model: DashModel, ui: DashUi, action
   else drawKeys(frame, footer!, ui.filter ? [['esc', `clear /${ui.filter}`], ...footerHints(footer!.columns - 20, moreKeys)] : footerHints(footer!.columns, moreKeys));
 
   drawJobDetail(frame, model, ui.detail, () => (ui.detail = null), (key) => commandKey(action(key), model, ui, actions), ui.gateLog === null);
-  drawScrollDialog(frame, 'gatelog', ui.gateLog === null ? '' : `#${ui.gateLog} gate log`, ui.gateLog !== null, ui.gateLog === null ? [] : fullGateLog(model.snap.root, ui.gateLog), () => (ui.gateLog = null));
+  drawScrollDialog(frame, 'gatelog', ui.gateLog === null ? '' : `${issueRef(model.snap.config.source, ui.gateLog)} gate log`, ui.gateLog !== null, ui.gateLog === null ? [] : fullGateLog(model.snap.root, ui.gateLog), () => (ui.gateLog = null));
   drawScrollDialog(frame, 'help', 'keys', ui.help, HELP, () => (ui.help = false), undefined, true);
   drawStats(frame, model, ui.stats, () => (ui.stats = false));
 }
@@ -780,7 +780,7 @@ function commandKey(action: Action | null, model: DashModel, ui: DashUi, actions
   switch (action) {
     case 'pr':
       if (job?.pr) actions.openUrl(job.pr.url);
-      else ui.message = issue === null ? 'no job selected' : `#${issue} has no PR yet`;
+      else ui.message = issue === null ? 'no job selected' : `${issueRef(model.snap.config.source, issue)} has no PR yet`;
       return true;
     case 'gatelog':
       if (issue !== null) ui.gateLog = issue;

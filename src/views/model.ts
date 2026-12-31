@@ -10,7 +10,7 @@ import type { JournalEntry } from '../journal.js';
 import { describe, runningActions } from '../journal.js';
 import { stats, type Stats } from '../stats.js';
 import { formatTokens } from '../usage.js';
-import { type Job, STAGE_KIND, type Stage } from '../types.js';
+import { issueRef, type Job, STAGE_KIND, type Stage } from '../types.js';
 
 /** Who acts next on a job: its agent, werk itself (gate, slot, checks), a person, or nobody (finished). */
 export type Actor = 'agent' | 'werk' | 'person' | 'none';
@@ -172,8 +172,8 @@ export function age(fromIso: string | null, now: number): string {
 }
 
 /** The latest journal lines as text, oldest first. */
-export function logLines(entries: JournalEntry[], n = 500): string[] {
-  return entries.slice(-n).map(describe);
+export function logLines(entries: JournalEntry[], n = 500, source?: { kind: string }): string[] {
+  return entries.slice(-n).map((e) => describe(e, source));
 }
 
 function readTail(file: string, lines: number): string[] | null {
@@ -204,7 +204,7 @@ export interface DetailSection {
 export function detailSections(s: Snapshot, row: JobRow): DetailSection[] {
   const j = row.job;
   const out: string[] = [];
-  out.push(`#${j.issue} ${row.title}`);
+  out.push(`${issueRef(s.config.source, j.issue)} ${row.title}`);
   out.push(`stage ${j.stage}${row.since ? ` for ${age(row.since, s.now)}` : ''} · gate ${row.gate} · review ${row.review}`);
   const why = waitingFor(j, s.config, s.jobs);
   if (why) out.push(`waiting for ${why}`);

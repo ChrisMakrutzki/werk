@@ -3,7 +3,7 @@
 
 concurrency = 3                      # jobs working at once
 runner = "auto"                      # auto | plain (the same: worktrees through wt when it is on PATH, else git worktree)
-branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue}
+branch = "{type}/{slug}-#{issue}"    # {type}, {slug} from intake; {issue} is the bare number. Unset: this for a board, {type}/{slug}-W-{issue} for the files source
 # conventions = []                   # convention files the builder and code reviewer read first, paths in the repo, e.g. ["CLAUDE.md", "AGENTS.md"]
 
 # Agent profiles, named by role. Each has exactly one of:
@@ -21,6 +21,11 @@ model = ""
 model = ""
 [agents.strong]
 model = ""
+
+# Instead of a board, issues can be Markdown files in .werk/issues/ (gitignore it; never in .worktreeinclude).
+# Shown as W-12, status in the file's frontmatter; PRs, CI and merging stay on GitHub. No other keys, no [source.status].
+# [source]
+# kind = "files"
 
 [source]
 kind = "github-project"

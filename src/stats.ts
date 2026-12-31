@@ -2,7 +2,7 @@
 // job, merges per day. Pure: entries in, numbers out.
 
 import type { JournalEntry } from './journal.js';
-import { STAGE_KIND, type Stage } from './types.js';
+import { issueRef, STAGE_KIND, type Stage } from './types.js';
 import { formatTokens } from './usage.js';
 
 export interface StageStat {
@@ -119,7 +119,7 @@ function outcomes(entries: JournalEntry[], jobs: JobStat[], fixes: LaterFixes): 
       if (c) by = { kind: 'revert', sha: c.sha };
     }
     if (!by) {
-      const refs = [j.issue, ...(pr === null ? [] : [pr])].map((n) => `#${n}(?!\\d)`).join('|');
+      const refs = [`(?:#|W-)${j.issue}(?!\\d)`, ...(pr === null ? [] : [`#${pr}(?!\\d)`])].join('|');
       const re = new RegExp(`\\b(?:follow[- ]up to|fixes) (?:${refs})`, 'i');
       const m = fixes.mentions.find((x) => x.number !== pr && Date.parse(x.created) > Date.parse(at) && re.test(x.body));
       if (m) by = { kind: 'follow-up', number: m.number };
@@ -261,7 +261,7 @@ function table(head: string[], rows: string[][], right: number[]): string[] {
   return [line(head), ...rows.map(line)];
 }
 
-export function describeStats(s: Stats): string {
+export function describeStats(s: Stats, source: { kind: string } = { kind: 'github-project' }): string {
   const out: string[] = [];
   out.push('Time per stage (finished stays)');
   out.push(...(s.stages.length ? table(['stage', 'stays', 'mean', 'max', 'total'], s.stages.map((x) => [x.stage, String(x.stays), duration(x.mean_ms), duration(x.max_ms), duration(x.total_ms)]), [1, 2, 3, 4]).map((l) => `  ${l}`) : ['  none yet']));
@@ -270,7 +270,7 @@ export function describeStats(s: Stats): string {
     ...(s.jobs.length
       ? table(
           ['issue', 'now', 'builds', 'gate runs', 'gate failed', 'review rounds', 'claim to done', 'tokens', 'title'],
-          s.jobs.map((j) => [`#${j.issue}`, j.stage ?? '', String(j.builds), String(j.gate_runs), String(j.gate_failures), String(j.review_rounds), duration(j.lead_ms), j.tokens ? formatTokens(j.tokens) : '', j.title]),
+          s.jobs.map((j) => [issueRef(source, j.issue), j.stage ?? '', String(j.builds), String(j.gate_runs), String(j.gate_failures), String(j.review_rounds), duration(j.lead_ms), j.tokens ? formatTokens(j.tokens) : '', j.title]),
           [2, 3, 4, 5, 6, 7],
         ).map((l) => `  ${l}`)
       : ['  none yet']),

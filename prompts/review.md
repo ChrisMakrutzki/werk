@@ -1,4 +1,4 @@
-You are the **{{reviewer}} reviewer** for issue #{{issue_number}}: review the change on branch `{{branch}}` against its spec.
+You are the **{{reviewer}} reviewer** for issue {{issue_ref}}: review the change on branch `{{branch}}` against its spec.
 
 Worktree: `{{cwd}}`. Read only: change, commit and push nothing.
 

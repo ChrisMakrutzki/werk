@@ -185,6 +185,8 @@ const Source = z.discriminatedUnion('kind', [
     .strict(),
   // Test source: issues, PRs and worktrees live in a fixture directory.
   z.object({ kind: z.literal('fixture'), dir: z.string() }).strict(),
+  // Issues are Markdown files in <root>/.werk/issues/; PRs, CI and merging stay on GitHub.
+  z.object({ kind: z.literal('files') }).strict(),
 ]);
 
 export const Config = z
@@ -199,7 +201,8 @@ export const Config = z
         return z.NEVER;
       })
       .default('auto'),
-    branch: z.string().default('{type}/{slug}-#{issue}'),
+    /** Unset: `{type}/{slug}-W-{issue}` for the files source, `{type}/{slug}-#{issue}` otherwise (resolved after parsing). */
+    branch: z.string().optional(),
     conventions: z.array(RepoPath).default([]),
     agents: z.record(z.string(), Profile),
     sandboxes: z.record(z.string(), Sandbox).default({}),
@@ -308,7 +311,8 @@ export const Config = z
       }
     }
     if (!names.has('code')) ctx.addIssue({ code: 'custom', path: ['reviewers'], message: 'a reviewer named "code" is required; it always runs' });
-  });
+  })
+  .transform((c) => ({ ...c, branch: c.branch ?? (c.source.kind === 'files' ? '{type}/{slug}-W-{issue}' : '{type}/{slug}-#{issue}') }));
 export type Config = z.infer<typeof Config>;
 
 type Table = Record<string, unknown>;

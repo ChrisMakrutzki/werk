@@ -14,7 +14,11 @@ const CLAIM_ATTEMPTS = 5;
 export class StateStore {
   readonly dir: string;
 
-  constructor(root: string) {
+  /** `ref` names an issue in messages (`W-12` or `#12`). */
+  constructor(
+    root: string,
+    private readonly ref: (n: number) => string = (n) => `#${n}`,
+  ) {
     this.dir = join(root, '.werk', 'state');
   }
 
@@ -111,7 +115,7 @@ export class StateStore {
   async withLock<T>(issue: number, fn: () => Promise<T>): Promise<T> {
     mkdirSync(this.dir, { recursive: true });
     const lock = join(this.dir, `${issue}.lock`);
-    return withPidLock(lock, 30_000, `issue #${issue} is locked (${lock}); remove it if no werk process is running`, fn);
+    return withPidLock(lock, 30_000, `issue ${this.ref(issue)} is locked (${lock}); remove it if no werk process is running`, fn);
   }
 
   /** Where a live `werk agent` of an action leaves its pid (`.werk/state/live/<n>/<key>.pid`): in the host-only live folder, so no container can plant or remove one. */

@@ -8,6 +8,7 @@ import { agentInJobContainer, buildSandbox, type Config, type Profile, profileFo
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
+import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, transition, unposted } from './machine.js';
@@ -19,7 +20,7 @@ import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, contai
 import { EXCHANGE_DIR, StateStore } from './state.js';
 import { clean } from './stream.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
-import { type Feedback, isActive, type Issue, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
+import { type Feedback, isActive, type Issue, issueRef, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
 /** Kept here for callers: the decision lives in routing.ts, where the views can reach it. */
 export { werkMerges };
@@ -39,7 +40,7 @@ export interface Ctx {
 }
 
 export function makeCtx(root: string, config: Config): Ctx {
-  const store = new StateStore(root);
+  const store = new StateStore(root, (n) => issueRef(config.source, n));
   const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
@@ -49,7 +50,7 @@ export function makeCtx(root: string, config: Config): Ctx {
   const runner = resolveRunner(config);
   const defaultBranch = () => forge.defaultBranch();
   const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
-  return { root, config, store, journal, source: new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
+  return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
 }
 
 export interface RunnerChoice {
@@ -86,8 +87,16 @@ export async function excludeExchangeDir(worktree: string): Promise<void> {
   appendFileSync(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`);
 }
 
-function prBody(job: Job): string {
-  return `${job.prText!.pr_body.trimEnd()}\n\nCloses #${job.issue}`;
+/** The ref a person or GitHub sees for an issue of this project's source: `W-12` or `#12`. */
+function ref(ctx: Pick<Ctx, 'config'>, n: number): string {
+  return issueRef(ctx.config.source, n);
+}
+
+/** The PR body: the agent's text and, last, `Closes #n` (GitHub closes the issue on merge) or, for the files source, `werk: W-n <title>`, which closes nothing. */
+async function prBody(ctx: Ctx, job: Job): Promise<string> {
+  const text = job.prText!.pr_body.trimEnd();
+  if (ctx.config.source.kind !== 'files') return `${text}\n\nCloses #${job.issue}`;
+  return `${text}\n\nwerk: ${ref(ctx, job.issue)} ${(await ctx.source.get(job.issue)).title}`;
 }
 
 /** What `update-checkout` came to: the forge's answer, and `after_update` when `merge.after_update` ran (`ok` or why it failed). */
@@ -114,10 +123,10 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
     case 'push':
       return ctx.forge.push(job.worktree!, job.branch!);
     case 'create-pr':
-      job.pr = await ctx.forge.createDraftPr(job.worktree!, job.branch!, job.prText!.pr_title, prBody(job));
+      job.pr = await ctx.forge.createDraftPr(job.worktree!, job.branch!, job.prText!.pr_title, await prBody(ctx, job));
       return;
     case 'update-pr':
-      return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, prBody(job));
+      return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, await prBody(ctx, job));
     case 'pr-ready':
       return ctx.forge.markReady(job.pr!.number);
     case 'pr-comment':
@@ -127,18 +136,18 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
     case 'merge':
       return ctx.forge.merge(job.pr!.number);
     case 'remove-sandbox':
-      for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: #${n}: ${w}`);
+      for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: ${ref(ctx, n)}: ${w}`);
       return;
     case 'remove-worktree':
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
     case 'update-checkout': {
       const r = await ctx.forge.updateCheckout();
-      if (r.reason) console.error(`werk: warning: #${n}: main checkout not updated: ${r.reason}`);
+      if (r.reason) console.error(`werk: warning: ${ref(ctx, n)}: main checkout not updated: ${r.reason}`);
       const command = ctx.config.merge.after_update;
       if (r.reason || !r.moved || !command) return { branch: r.branch, ...(r.reason ? { reason: r.reason } : {}) };
       const after_update = await runAfterUpdate(ctx, n, command);
-      if (after_update !== 'ok') console.error(`werk: warning: #${n}: after-update command failed: ${after_update}`);
+      if (after_update !== 'ok') console.error(`werk: warning: ${ref(ctx, n)}: after-update command failed: ${after_update}`);
       return { branch: r.branch, after_update };
     }
   }
@@ -242,7 +251,7 @@ function noteHeld(ctx: Ctx, job: Job): void {
 
 /** The usage error for a command that needs a build that has not started. */
 function heldMessage(ctx: Ctx, job: Job, what: string): string {
-  return `issue #${job.issue} is held: its build has not started and ${what}; ${waitingFor(job, ctx.config, ctx.store.all())}`;
+  return `issue ${ref(ctx, job.issue)} is held: its build has not started and ${what}; ${waitingFor(job, ctx.config, ctx.store.all())}`;
 }
 
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
@@ -368,24 +377,25 @@ export function modelCommand(
   return spec;
 }
 
-function issueData(issue: Issue): string {
-  const head = `#${issue.number} ${issue.title}\nauthor: ${issue.author}\nlabels: ${issue.labels.join(', ') || '(none)'}`;
+function issueData(source: { kind: string }, issue: Issue): string {
+  const head = `${issueRef(source, issue.number)} ${issue.title}\nauthor: ${issue.author}\nlabels: ${issue.labels.join(', ') || '(none)'}`;
   const comments = issue.comments.map((c) => data('comment', `author: ${c.author}\n\n${c.body}`)).join('\n\n');
   return data('issue', `${head}\n\n${issue.body}`) + (comments ? `\n\nComments on the issue:\n\n${comments}` : '');
 }
 
 /** The intake prompt's list of other open issues and werk's jobs, as one data tag. */
-export function othersData(issue: number, open: { number: number; title: string; status: Status | null }[], jobs: Job[], claimedTitle: (n: number) => string | undefined): string {
+export function othersData(issue: number, open: { number: number; title: string; status: Status | null }[], jobs: Job[], claimedTitle: (n: number) => string | undefined, source: { kind: string } = { kind: 'github-project' }): string {
+  const r = (n: number) => issueRef(source, n);
   const lines: string[] = [];
   for (const o of open) {
     if (o.number === issue || o.status === 'done' || o.status === 'rejected') continue;
-    lines.push(`#${o.number} [${o.status ?? '-'}] ${o.title}`);
+    lines.push(`${r(o.number)} [${o.status ?? '-'}] ${o.title}`);
   }
   const titles = new Map(open.map((o) => [o.number, o.title]));
   for (const j of jobs) {
     if (j.issue === issue || j.stage === 'done' || j.stage === 'rejected' || j.stage === 'ready') continue;
     const title = titles.get(j.issue) ?? claimedTitle(j.issue) ?? '(title unknown)';
-    lines.push(`#${j.issue} ${title} — stage ${j.stage}${j.branch ? `, branch ${j.branch}` : ''}${j.pr ? `, PR #${j.pr.number}${j.prText?.pr_title ? ` "${j.prText.pr_title}"` : ''}` : ''}`);
+    lines.push(`${r(j.issue)} ${title} — stage ${j.stage}${j.branch ? `, branch ${j.branch}` : ''}${j.pr ? `, PR #${j.pr.number}${j.prText?.pr_title ? ` "${j.prText.pr_title}"` : ''}` : ''}`);
   }
   return data('open-issues', lines.length ? lines.join('\n') : '(none)');
 }
@@ -426,9 +436,9 @@ async function feedbackText(ctx: Ctx, job: Job, f: Exclude<Feedback, { kind: 'an
   }
   if (f.kind === 'carried') {
     const base = await ctx.forge.diffBase();
-    const jobs = f.jobs.map((c) => `- #${c.issue} (\`${c.branch}\`)`).join('\n');
+    const jobs = f.jobs.map((c) => `- ${ref(ctx, c.issue)} (\`${c.branch}\`)`).join('\n');
     const first = f.jobs[0]!;
-    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on #N\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
+    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on ${ctx.config.source.kind === 'files' ? 'W-N' : '#N'}\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
   }
   if (f.kind === 'repro') {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'repro.log')}):\n\n${data('repro-log', tail(f.log, 200))}` : '';
@@ -535,7 +545,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
     const testChanges = todo.some((name) => config.reviewers.find((x) => x.name === name)?.check === undefined) ? await testChangesSection(ctx, cwd, diffBase) : '';
     return todo.map((name): Action => {
       const r = config.reviewers.find((x) => x.name === name);
-      if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue #${n}`);
+      if (!r) throw new UsageError(`reviewer "${name}" is no longer in the config; edit the config or drop issue ${ref(ctx, n)}`);
       // A check reviewer is run and reported by the CLI itself: an exec action, no prompt.
       if (r.check !== undefined) {
         return { ...base, stage: job.stage, kind: 'exec', reviewer: name, ...(r.mode === 'advisory' ? { advisory: true as const } : {}), command: `werk -C ${shellQuote(root)} check ${n} --reviewer ${shellQuote(name)}`, cwd: root, session: null, return: null };
@@ -546,6 +556,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
           reviewer: name,
           focus: readFileSync(findTemplate(root, [`review-${name}`]), 'utf8').trim(),
           issue_number: String(n),
+          issue_ref: ref(ctx, n),
           cwd,
           branch: job.branch ?? '',
           spec: readSpec(ctx, job),
@@ -584,8 +595,9 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
   const result_file = store.resultFile(n, stage, undefined, job.worktree);
   const vars: Record<string, string> = {
     issue_number: String(n),
+    issue_ref: ref(ctx, n),
     cwd,
-    issue: issueData(issue),
+    issue: issueData(config.source, issue),
     skills: skillsLine(stageConf.skills),
     result_file,
     schema: JSON.stringify(resultJsonSchema(stage), null, 2),
@@ -597,7 +609,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
     const open = await ctx.source.open();
     const claimed = new Map<number, string>();
     for (const e of ctx.journal.read()) if (e.kind === 'claimed') claimed.set(e.issue, e.title);
-    vars.others = othersData(n, open, store.all(), (i) => claimed.get(i));
+    vars.others = othersData(n, open, store.all(), (i) => claimed.get(i), config.source);
   }
   if (stage === 'spec') vars.intake = `Intake result:\n\n\`\`\`json\n${JSON.stringify(job.intake, null, 2)}\n\`\`\``;
   if (stage === 'build') {
@@ -873,7 +885,7 @@ export function sandboxedAsExec(actions: Action[], config: Pick<Config, 'run'>, 
 export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promise<Action> {
   return refusing(ctx, () => n, async () => {
     const job = jobOrFail(ctx, n);
-    if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+    if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", which runs no agent`);
     if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no agent to run yet'));
     let profileName: string;
     if (job.stage === 'review') {
@@ -882,7 +894,7 @@ export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promi
       if (r?.check !== undefined) throw new UsageError(checkReviewerMessage(r.name));
       if (!reviewer || !r || !pending.includes(reviewer)) throw new UsageError(`in the review stage, agent needs --reviewer with one of: ${pending.join(', ')}`);
       profileName = reviewerProfile(r, job.intake);
-    } else if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+    } else if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue ${ref(ctx, n)} is in "${job.stage}"`);
     else profileName = ctx.config.stages[job.stage as 'intake' | 'spec' | 'build'].agent;
     // Before agentActions, which writes the prompt file: a usage error must leave the prompt of a running agent alone.
     const p = profileFor(ctx.config, profileName);
@@ -891,7 +903,7 @@ export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promi
     const entries = ctx.journal.read();
     const state: Running = { entries, journal: new Set(runningActions(entries).keys()) };
     const a = (await agentActions(ctx, job, withLive(ctx, job, state), reviewer))[0];
-    if (!a) throw new UsageError(`issue #${n} has no ${job.stage} action to run`);
+    if (!a) throw new UsageError(`issue ${ref(ctx, n)} has no ${job.stage} action to run`);
     return a;
   });
 }
@@ -904,11 +916,11 @@ export function movedOn(ctx: Ctx, a: Pick<Action, 'issue' | 'stage' | 'reviewer'
   return there ? null : { issue: a.issue, stage: job.stage };
 }
 
-/** The same-repo issues a body says it `Depends on #N` (one phrase may list several), ascending, without `self`. */
+/** The same-repo issues a body says it `Depends on #N` or `Depends on W-N` (one phrase may list several), ascending, without `self`. */
 export function dependsOn(body: string, self: number): number[] {
   const found = new Set<number>();
-  for (const m of body.matchAll(/depends on((?:[\s,&]|\band\b|#\d+(?![\w/]))+)/gi)) {
-    for (const n of (m[1] ?? '').matchAll(/#(\d+)/g)) found.add(Number(n[1]));
+  for (const m of body.matchAll(/depends on((?:[\s,&]|\band\b|(?:#|W-)\d+(?![\w/]))+)/gi)) {
+    for (const n of (m[1] ?? '').matchAll(/(?:#|W-)(\d+)/gi)) found.add(Number(n[1]));
   }
   found.delete(self);
   return [...found].sort((a, b) => a - b);
@@ -945,7 +957,7 @@ export interface ReportOutcome {
 
 function jobOrFail(ctx: Ctx, n: number): Job {
   const job = ctx.store.get(n);
-  if (!job) throw new UsageError(`no job for issue #${n}`);
+  if (!job) throw new UsageError(`no job for issue ${ref(ctx, n)}`);
   return job;
 }
 
@@ -1015,7 +1027,7 @@ function refuseNonRegularPrompt(ctx: Ctx, job: Job, stage: Stage, reviewer?: str
   if (!at || at.isFile()) return;
   const error = `${prompt_file} is not a regular file`;
   ctx.journal.append(job.issue, { kind: 'abandoned', stage, ...(reviewer ? { reviewer } : {}), error });
-  throw new Error(`${error}: an agent may have replaced it, so #${job.issue} ${stage}${reviewer ? ` (${reviewer})` : ''} is given up and its result is not read. Remove it, then run werk next`);
+  throw new Error(`${error}: an agent may have replaced it, so ${ref(ctx, job.issue)} ${stage}${reviewer ? ` (${reviewer})` : ''} is given up and its result is not read. Remove it, then run werk next`);
 }
 
 /** Like `refuseNonRegularPrompt`, for another reviewer whose result a report is about to read: journals `abandoned` and returns true instead of throwing. */
@@ -1065,7 +1077,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
   const entry = { kind: 'report' as const, stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), ...(reviewerSession ? { session: reviewerSession } : {}), ...(usage ? { usage } : {}) };
   if (errors.length) {
     ctx.journal.append(n, { ...entry, valid: false, error: errors.join(' | ') });
-    throw new UsageError(`invalid review result for #${n}: ${errors.join(' | ')}`);
+    throw new UsageError(`invalid review result for ${ref(ctx, n)}: ${errors.join(' | ')}`);
   }
   ctx.journal.append(n, { ...entry, valid: true, ...(opts.failed ? { failed: true as const } : {}), ...(missing.length ? { waiting_for: missing } : {}) });
   if (failed.length) job.review.failed = failed;
@@ -1134,7 +1146,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
     const { store } = ctx;
 
     if (opts.failed) {
-      if (job.stage !== 'review') throw new UsageError(`--failed only applies to the review stage; issue #${n} is in "${job.stage}"`);
+      if (job.stage !== 'review') throw new UsageError(`--failed only applies to the review stage; issue ${ref(ctx, n)} is in "${job.stage}"`);
       if (!opts.reviewer) throw new UsageError('--failed needs --reviewer <name>');
       const pending = job.review.pending ?? [];
       if (!pending.includes(opts.reviewer)) throw new UsageError(`reviewer "${opts.reviewer}" is not in this round (${pending.join(', ')})`);
@@ -1148,7 +1160,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
     if (late) return reportCounted(ctx, job, opts, opts.reviewer!);
 
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {
-      if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+      if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue ${ref(ctx, n)} is in "${job.stage}"`);
       refuseNonRegularPrompt(ctx, job, job.stage);
       const file = store.resultFile(n, job.stage, undefined, job.worktree);
       const r = readResult(file, job.stage);
@@ -1157,7 +1169,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       const entry = { kind: 'report' as const, stage: job.stage, ...(session ? { session } : {}), ...(usage ? { usage } : {}) };
       if (!r.ok) {
         ctx.journal.append(n, { ...entry, valid: false, error: r.error });
-        throw new UsageError(`invalid ${job.stage} result for #${n}: ${r.error}`);
+        throw new UsageError(`invalid ${job.stage} result for ${ref(ctx, n)}: ${r.error}`);
       }
       const returned = returnKind(job.feedback);
       const back = returned === 'conflict' ? 'from a conflict' : returned === 'behind' ? 'because the base moved' : null;
@@ -1183,7 +1195,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       return reportReview(ctx, job, opts, false);
     }
 
-    throw new UsageError(`issue #${n} is in stage "${job.stage}"; there is no result to report`);
+    throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}"; there is no result to report`);
   });
 }
 
@@ -1412,8 +1424,8 @@ export async function gate(ctx: Ctx, n: number): Promise<{ issue: number; pass: 
 
 async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: boolean; log: string; stage: Stage; carried?: { issue: number; branch: string }[]; repro?: string; mutation?: string }> {
   const job = jobOrFail(ctx, n);
-  if (job.stage !== 'gate') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "gate"`);
-  if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
+  if (job.stage !== 'gate') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", not "gate"`);
+  if (!job.worktree) throw new Error(`issue ${ref(ctx, n)} has no worktree`);
   const logFile = join(ctx.store.jobDir(n), 'gate.log');
   // WERK_ISSUE tells the check it runs as werk's gate, e.g. to switch on CI-only rules.
   const werkVars = { WERK_ISSUE: String(n) };
@@ -1487,7 +1499,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   }
   const after = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
-    if (current.stage !== 'gate') throw new UsageError(`issue #${n} left the gate stage while the gate ran`);
+    if (current.stage !== 'gate') throw new UsageError(`issue ${ref(ctx, n)} left the gate stage while the gate ran`);
     // Only when the hold changes what werk would do: a person merges anyway when the policy does not let werk.
     if (mergeHolds && mergePolicy(current, ctx.config)) {
       const before = current.mergeHolds ?? [];
@@ -1549,13 +1561,13 @@ export async function check(ctx: Ctx, n: number, reviewerName: string | undefine
 
 async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): Promise<{ issue: number; reviewer: string; pass: boolean; log: string; stage: Stage; waiting_for?: string[] }> {
   const job = jobOrFail(ctx, n);
-  if (job.stage !== 'review') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "review"`);
+  if (job.stage !== 'review') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", not "review"`);
   if (!reviewerName) throw new UsageError('check needs --reviewer <name>');
   const r = ctx.config.reviewers.find((x) => x.name === reviewerName);
   if (!r) throw new UsageError(`no reviewer named "${reviewerName}"`);
   if (r.check === undefined) throw new UsageError(`reviewer "${reviewerName}" is an agent, not a check`);
   if (!(job.review.pending ?? []).includes(reviewerName)) throw new UsageError(`reviewer "${reviewerName}" is not in this round (${(job.review.pending ?? []).join(', ')})`);
-  if (!job.worktree) throw new Error(`issue #${n} has no worktree`);
+  if (!job.worktree) throw new Error(`issue ${ref(ctx, n)} has no worktree`);
   const worktree = job.worktree;
   const logFile = join(ctx.store.jobDir(n), `check.${reviewerName}.log`);
   const vars: Record<string, string> = {
@@ -1588,7 +1600,7 @@ async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): 
   const result: ReviewResult = pass ? { verdict: 'approve', findings: [] } : { verdict: 'changes', findings: [{ file: '', line: 0, severity: 'must', summary: output ? `${head}\n${output}` : head }] };
   const outcome = await ctx.store.withLock(n, async () => {
     const current = jobOrFail(ctx, n);
-    if (current.stage !== 'review' || !(current.review.pending ?? []).includes(reviewerName)) throw new UsageError(`issue #${n} left the review round while the check ran`);
+    if (current.stage !== 'review' || !(current.review.pending ?? []).includes(reviewerName)) throw new UsageError(`issue ${ref(ctx, n)} left the review round while the check ran`);
     writeFileNoFollow(ctx.store.resultFile(n, 'review', reviewerName, current.worktree), JSON.stringify(result, null, 2) + '\n');
     return reportReview(ctx, current, { reviewer: reviewerName }, true);
   });
@@ -1630,7 +1642,7 @@ export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null
     const blockers = config.limits.serialize_overlapping ? blockersOf(job, jobs) : [];
     if (!blockers.length) return 'a free slot';
     const files = [...new Set(blockers.flatMap((b) => b.files))].sort();
-    return `${blockers.map((b) => `#${b.issue}`).join(', ')} to merge first (overlapping files: ${files.join(', ')})`;
+    return `${blockers.map((b) => issueRef(config.source, b.issue)).join(', ')} to merge first (overlapping files: ${files.join(', ')})`;
   }
   switch (job.stage) {
     case 'ready':
@@ -1702,7 +1714,7 @@ export function findingLines(findings: StatusFinding[]): string[] {
 export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
   const job = jobOrFail(ctx, n);
   if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no agent to start yet'));
-  if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue #${n} is in stage "${job.stage}", which runs no agent`);
+  if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", which runs no agent`);
   let profile: string;
   if (job.stage === 'review') {
     const r = ctx.config.reviewers.find((x) => x.name === opts.reviewer);
@@ -1712,7 +1724,7 @@ export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?
     if (r.check !== undefined) throw new UsageError(checkReviewerMessage(r.name));
     profile = reviewerProfile(r, job.intake);
   } else {
-    if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue #${n} is in "${job.stage}"`);
+    if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; issue ${ref(ctx, n)} is in "${job.stage}"`);
     profile = ctx.config.stages[job.stage as 'intake' | 'spec' | 'build'].agent;
   }
   const p = profileFor(ctx.config, profile);
@@ -1736,10 +1748,10 @@ export async function stopped(ctx: Ctx, n: number, opts: { stage?: Stage; review
     ctx.store.withLock(n, async () => {
       const job = jobOrFail(ctx, n);
       if (STAGE_KIND[job.stage] !== 'agent' || (opts.stage !== undefined && job.stage !== opts.stage)) {
-        throw new UsageError(`issue #${n} is in stage "${job.stage}"${opts.stage ? `, no longer in "${opts.stage}"` : ', which runs no agent'}; the stopped agent's result is not reported`);
+        throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}"${opts.stage ? `, no longer in "${opts.stage}"` : ', which runs no agent'}; the stopped agent's result is not reported`);
       }
       if (job.stage === 'review' && !(opts.reviewer && (job.review.pending ?? []).includes(opts.reviewer))) {
-        throw new UsageError(`reviewer "${opts.reviewer ?? ''}" is not in the review round of #${n} any more`);
+        throw new UsageError(`reviewer "${opts.reviewer ?? ''}" is not in the review round of ${ref(ctx, n)} any more`);
       }
       if (opts.session) job.sessions[job.stage === 'review' ? `review:${opts.reviewer}` : job.stage] = opts.session;
       ctx.journal.append(n, { kind: 'stopped', stage: job.stage, ...(opts.reviewer ? { reviewer: opts.reviewer } : {}), why: opts.why, reason: opts.reason, ...(opts.session ? { session: opts.session } : {}) });
@@ -1756,7 +1768,7 @@ export async function resume(ctx: Ctx, n: number, answer?: string): Promise<{ is
 async function resumeJob(ctx: Ctx, n: number, answer: string | undefined): Promise<{ issue: number; stage: Stage }> {
   return ctx.store.withLock(n, async () => {
     const job = jobOrFail(ctx, n);
-    if (job.stage !== 'needs-human') throw new UsageError(`issue #${n} is in stage "${job.stage}", not "needs-human"`);
+    if (job.stage !== 'needs-human') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", not "needs-human"`);
     if (answer !== undefined) {
       if (job.left !== 'build') throw new UsageError('--answer only applies to a job that left build');
       if (answer.trim() === '') throw new UsageError('--answer needs a non-empty answer');
@@ -1776,10 +1788,10 @@ async function dropJob(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: n
     const steps: string[] = [];
     if (usesSandbox(ctx.config)) {
       steps.push(`remove container ${containerName(ctx.root, n)}`);
-      if (!dryRun) for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: #${n}: ${w}`);
+      if (!dryRun) for (const w of await removeJobSandbox(ctx.root, n)) console.error(`werk: warning: ${ref(ctx, n)}: ${w}`);
     }
     if (job.worktree) steps.push(await ctx.worktrees.remove(job.worktree, job.branch, { dryRun, deleteBranch: false }));
-    steps.push(`clear state for #${n}`);
+    steps.push(`clear state for ${ref(ctx, n)}`);
     if (!dryRun) {
       ctx.store.remove(n);
       ctx.journal.append(n, { kind: 'dropped' });

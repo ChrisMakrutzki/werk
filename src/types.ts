@@ -177,3 +177,15 @@ export function newJob(issue: number): Job {
     sessions: {},
   };
 }
+
+/** How a person or GitHub sees a werk issue number: `W-12` for the files source (no GitHub issue behind it), `#12` otherwise. */
+export function issueRef(source: { kind: string }, n: number): string {
+  return source.kind === 'files' ? `W-${n}` : `#${n}`;
+}
+
+/** The issue number in `12`, `#12`, `W-12` or `w-12`; null for anything else (and for 0). */
+export function parseIssueRef(raw: string): number | null {
+  const m = /^(?:#|W-)?(\d+)$/i.exec(raw.trim());
+  const n = m ? Number(m[1]) : 0;
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
