@@ -9,13 +9,14 @@ import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js
 import { gitEnv } from './git.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
-import { describe, type JournalEntry } from './journal.js';
+import { clock, describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
 import { runIssue } from './issues.js';
 import { issueRef, parseIssueRef } from './types.js';
-import { run, runAgent } from './run.js';
+import { describeRoutineReport } from './routines.js';
+import { run, runAgent, runRoutine } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
 import { removeToken, tokenStorePath, writeToken } from './token.js';
 
@@ -30,8 +31,13 @@ Commands:
   doctor                                   check config, gh auth, board, runner, gate; names every failure
   sandbox build [<name>]                   build werk's base image and each [sandboxes.<name>] image (or just <name>) with Apple container;
                                            the build context is the Containerfile's folder; the BuildKit VM is stopped after
-  next [--only <issue>]                    reconcile, claim ready issues, print ready actions
-  run [--only <issue>] [--once]            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass
+  next [--only <issue>] [--no-routines] [--run-start <time>]
+                                           reconcile, claim ready issues, print ready actions; with none left, the due routines (not with --only or --no-routines);
+                                           --run-start: when your run began (an ISO time), so [routines] per_run counts what it started
+  run [--only <issue>] [--once] [--no-routines]
+                                           drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass, no routines
+  routines [show <name>]                   the routines: origin, kind, every, state, last attempt, due, open issues; show: the effective file
+  routine run <name> [--dry-run]           run one routine now, ignoring when it is due; --dry-run: change nothing, say what it would file (an agent routine: its prompt)
   agent <subject> [--reviewer <name>]      run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
   report <subject> [--session <handle>] [--reviewer <name> [--failed]] [--tokens <n>]
                                            validate the stage's result file and transition
@@ -172,6 +178,14 @@ function onlyArg(raw: string | undefined): number | undefined {
   return n;
 }
 
+/** `--run-start`: an ISO time, as `/werk` notes it before its first `werk next`. */
+function runStartArg(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
+  const t = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d/.test(raw) ? Date.parse(raw.replace(' ', 'T')) : NaN;
+  if (Number.isNaN(t)) throw new UsageError(`--run-start needs an ISO time like "2026-12-12T09:30:00Z", got "${raw}"`);
+  return t;
+}
+
 function tokensArg(raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const n = Number(raw);
@@ -212,8 +226,12 @@ function printHuman(cmd: string, out: unknown, source: { kind: string }): void {
     return;
   }
   if (cmd === 'started') {
-    const r = out as { issue: number; stage: string; reviewer?: string };
-    return console.log(`${ref(r.issue)}: started ${r.stage}${r.reviewer ? ` (${r.reviewer})` : ''}`);
+    const r = out as { issue?: number; routine?: string; stage: string; reviewer?: string };
+    if (r.routine !== undefined) return console.log(`routine ${r.routine}: started`);
+    return console.log(`${ref(r.issue!)}: started ${r.stage}${r.reviewer ? ` (${r.reviewer})` : ''}`);
+  }
+  if (cmd === 'report' && (out as { routine?: string }).routine !== undefined) {
+    return console.log(describeRoutineReport(out as Parameters<typeof describeRoutineReport>[0], ref));
   }
   if (cmd === 'drop') {
     const d = out as Awaited<ReturnType<typeof engine.drop>>;
@@ -238,6 +256,9 @@ async function main(argv: string[]): Promise<number> {
         json: { type: 'boolean' },
         only: { type: 'string' },
         once: { type: 'boolean' },
+        'no-routines': { type: 'boolean' },
+        'run-start': { type: 'string' },
+        attempt: { type: 'string' },
         session: { type: 'string' },
         follow: { type: 'boolean', short: 'f' },
         stage: { type: 'string' },
@@ -331,12 +352,11 @@ async function main(argv: string[]): Promise<number> {
     let out: unknown;
     switch (cmd) {
       case 'next': {
-        out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only)), ctx.config, root);
+        out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only), undefined, { routines: !values['no-routines'], ...(values['run-start'] !== undefined ? { runStart: runStartArg(values['run-start'])! } : {}) }), ctx.config, root);
         break;
       }
       case 'agent': {
-        const n = engine.issueOf(subjectArg(positionals, cmd));
-        const r = await runAgent(ctx, await engine.agentAction(ctx, n, values.reviewer));
+        const r = await runAgent(ctx, await engine.agentAction(ctx, subjectArg(positionals, cmd), values.reviewer));
         if (r.out) print('report', r.out, json, ctx.config.source);
         else if (r.error !== undefined) {
           if (json) console.log(JSON.stringify({ error: r.error }));
@@ -345,9 +365,58 @@ async function main(argv: string[]): Promise<number> {
         return r.code;
       }
       case 'run':
-        return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json });
+        return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json, noRoutines: values['no-routines'] ?? false });
+      case 'routines': {
+        if (positionals[1] === 'show') {
+          const name = positionals[2];
+          if (name === undefined || positionals.length > 3) throw new UsageError('usage: werk routines show <name>');
+          const r = ctx.routines.find((x) => x.name === name);
+          if (!r) throw new UsageError(`no routine "${name}"`);
+          if (json) console.log(JSON.stringify({ name, origin: r.origin, file: r.shown, text: r.text }, null, 2));
+          else process.stdout.write(r.text.endsWith('\n') ? r.text : `${r.text}\n`);
+          return 0;
+        }
+        if (positionals.length > 1) throw new UsageError('usage: werk routines [show <name>]');
+        const rows = await engine.routinesTable(ctx);
+        if (json) console.log(JSON.stringify(rows, null, 2));
+        else if (!rows.length) console.log('no routines');
+        else {
+          const table = [
+            ['name', 'origin', 'kind', 'every', 'state', 'last attempt', 'due', 'open issues'],
+            ...rows.map((r) => [r.name, r.origin, r.kind === 'agent' ? `agent ${r.agent}` : 'command', r.every, r.state === 'off' ? `off: ${r.reason}` : r.state, r.last_attempt ? clock(r.last_attempt) : 'never', r.due ? 'yes' : 'no', r.issues.map((n) => issueRef(ctx.config.source, n)).join(', ') || '-']),
+          ];
+          const widths = table[0]!.map((_, i) => Math.max(...table.map((row) => row[i]!.length)));
+          for (const row of table) console.log(row.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd());
+        }
+        return 0;
+      }
+      case 'routine': {
+        const name = positionals[2];
+        if (positionals[1] !== 'run' || name === undefined || positionals.length > 3) throw new UsageError('usage: werk routine run <name> [--dry-run]');
+        if (values['dry-run']) {
+          if (values.attempt !== undefined) throw new UsageError('--attempt does not go with --dry-run');
+          const d = await engine.routineDryRun(ctx, name);
+          if (json) console.log(JSON.stringify({ routine: name, dry_run: true, ...d }, null, 2));
+          else if (d.error !== undefined) console.error(`werk: routine ${name} would fail: ${d.error}`);
+          else if (d.prompt !== undefined) console.log(d.prompt);
+          else {
+            console.log(`routine ${name} (dry run): would file ${d.file!.length} issue${d.file!.length === 1 ? '' : 's'}${d.file!.length ? ':' : ''}`);
+            for (const f of d.file!) console.log(`  "${f.title}" (fp ${f.fp})`);
+            if (d.skipped!.length) console.log(`skipped ${d.skipped!.length}:`);
+            for (const s of d.skipped!) console.log(`  "${s.title}": ${s.why}`);
+          }
+          return d.error !== undefined ? 1 : 0;
+        }
+        const r = await runRoutine(ctx, name, values.attempt === undefined ? {} : { attempt: values.attempt });
+        if (r.out) print('report', r.out, json, ctx.config.source);
+        else if (r.error !== undefined) {
+          if (json) console.log(JSON.stringify({ error: r.error }));
+          else console.error(`werk: ${r.error}`);
+        }
+        return r.code;
+      }
       case 'report':
-        out = await engine.report(ctx, engine.issueOf(subjectArg(positionals, cmd)), { session: values.session, reviewer: values.reviewer, failed: values.failed, tokens: tokensArg(values.tokens) });
+        out = await engine.report(ctx, subjectArg(positionals, cmd), { session: values.session, reviewer: values.reviewer, failed: values.failed, tokens: tokensArg(values.tokens) });
         break;
       case 'gate': {
         const r = await engine.gate(ctx, issueArg(positionals, cmd));
@@ -362,7 +431,7 @@ async function main(argv: string[]): Promise<number> {
         return r.pass ? 0 : 1;
       }
       case 'started':
-        out = engine.started(ctx, engine.issueOf(subjectArg(positionals, cmd)), { session: values.session, reviewer: values.reviewer });
+        out = engine.started(ctx, subjectArg(positionals, cmd), { session: values.session, reviewer: values.reviewer });
         break;
       case 'logs': {
         if (json) throw new UsageError('logs does not support --json');

@@ -6,12 +6,12 @@ import { STATUSES } from './types.js';
 
 export class ConfigError extends Error {}
 
-const DURATION = /^(\d+)(ms|s|m|h)$/;
+const DURATION = /^(\d+)(ms|s|m|h|d|w)$/;
 
-/** "90s", "20m", "1h" in milliseconds; null for anything else. */
+/** "90s", "20m", "1h", "2d", "1w" in milliseconds (a day is 24 hours, a week 7 days); null for anything else. */
 export function durationMs(s: string): number | null {
   const m = DURATION.exec(s);
-  return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3 }[m[2] as 'ms' | 's' | 'm' | 'h'] : null;
+  return m ? Number(m[1]) * { ms: 1, s: 1e3, m: 60e3, h: 3600e3, d: 86400e3, w: 604800e3 }[m[2] as 'ms' | 's' | 'm' | 'h' | 'd' | 'w'] : null;
 }
 
 const ISO_TIME = /^\d{4}-\d\d-\d\d([T ]\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:\d\d)?)?$/;
@@ -30,11 +30,11 @@ export function sinceMs(s: string, now = Date.now()): number | null {
 }
 
 /** The usage error for a bad `--since` value, shared by `log` and `status`. */
-export const SINCE_HELP = '--since needs a duration like "90s", "20m" or "1h", or a date or time like "2026-12-12", "2026-12-12 21:04" or "2026-12-12T09:30:00Z" (local time unless it has Z or an offset)';
+export const SINCE_HELP = '--since needs a duration like "90s", "20m", "1h", "2d" or "1w", or a date or time like "2026-12-12", "2026-12-12 21:04" or "2026-12-12T09:30:00Z" (local time unless it has Z or an offset)';
 
-const Duration = z
+export const Duration = z
   .string()
-  .regex(DURATION, 'duration like "90s", "20m" or "1h"')
+  .regex(DURATION, 'duration like "90s", "20m", "1h", "2d" or "1w"')
   .transform((s) => durationMs(s)!);
 
 const Profile = z
@@ -267,6 +267,20 @@ export const Config = z
           ctx.addIssue({ code: 'custom', path: ['model_resume'], message: '"model_resume" needs "model_command"' });
         }
       })
+      .prefault({}),
+    /** Routines: Markdown files in `.werk/routines/` (and werk's built-ins) that file proposals into the Backlog. Usually set in `.werk/config.local.toml`. */
+    routines: z
+      .object({
+        /** false switches every routine off. */
+        enabled: z.boolean().default(true),
+        /** How many routines one run may start; 0 starts none. */
+        per_run: z.number().int().nonnegative().default(1),
+        /** Names of built-in routines to switch on; a built-in is off until named here. */
+        enable: z.array(z.string()).default([]),
+        /** Names of any routine to switch off. */
+        disabled: z.array(z.string()).default([]),
+      })
+      .strict()
       .prefault({}),
     stages: z.object({ intake: Stage, spec: Stage, build: Stage }).strict(),
     reviewers: z.array(Reviewer).default([]),

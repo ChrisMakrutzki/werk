@@ -9,6 +9,7 @@ import { ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX
 import { gitEnv, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
+import { collectRoutines } from './routines.js';
 import { holdGlobs, reviewerFlags } from './routing.js';
 import { containerfileMissing, hostListeners } from './sandbox.js';
 import { StateStore } from './state.js';
@@ -98,6 +99,25 @@ function runCheck(config: Config, root: string): Check[] {
     checks.push({ name: 'run model_command session', ok: true, warn: true, detail: "werk cannot continue an agent's session; returns start fresh" });
   }
   return checks;
+}
+
+/** The routines: every load problem (invalid files, unknown profiles, a missing `source.backlog`), each on command routine's program, and the `routine` template when an agent routine is on. */
+export function routinesCheck(config: Config, root: string, shippedDir?: string): Check {
+  const { routines, problems } = collectRoutines(root, config, shippedDir);
+  const on = routines.filter((r) => !r.off);
+  for (const r of on) {
+    const word = r.command !== undefined ? firstWord(r.command) : undefined;
+    if (word !== undefined && !executable(word, root)) problems.push(`${r.shown}: command: ${word} is not on PATH or not an executable file in ${root}`);
+  }
+  if (on.some((r) => r.agent !== undefined)) {
+    try {
+      findTemplate(root, ['routine']);
+    } catch {
+      problems.push('no prompt template routine.md for the agent routines');
+    }
+  }
+  if (problems.length) return { name: 'routines', ok: false, detail: problems.join('; ') };
+  return { name: 'routines', ok: true, detail: on.length ? `on: ${on.map((r) => r.name).join(', ')}` : 'no routines' };
 }
 
 function promptCheck(config: Config, root: string): Check {
@@ -399,7 +419,7 @@ export async function doctor(root: string): Promise<Check[]> {
       ? { name: 'gate', ok: true, detail: config.gate.command }
       : { name: 'gate', ok: false, detail: `${gateWord} is not on PATH or not an executable file in ${root}` },
   );
-  checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root), holdCheck(config));
+  checks.push(...reproCheck(config, root), ...mutationCheck(config, root), promptCheck(config, root), reviewerCheckCheck(config, root), flagCheck(config), conventionsCheck(config, root), holdCheck(config), routinesCheck(config, root));
 
   checks.push(...(await sandboxChecks(config, root)));
 

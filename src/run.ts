@@ -14,11 +14,12 @@ import { dirname, join } from 'node:path';
 import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
-import { isIssue, type Subject, subjectKey, subjectLabel } from './subject.js';
+import { isIssue, isRoutine, type Subject, subjectKey, subjectLabel } from './subject.js';
 import { issueRef, type Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
-import { parseResult, type ResultStage } from './results.js';
+import { parseResult, parseRoutineResult, type ResultStage } from './results.js';
+import { describeRoutineReport, type Skipped } from './routines.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
 import type { Usage } from './usage.js';
 import { logKey } from './views/model.js';
@@ -34,6 +35,8 @@ export interface RunOptions {
   checksIntervalMs?: number;
   /** Where SIGINT and SIGTERM come from. */
   signals?: NodeJS.EventEmitter;
+  /** Start no routine (`--no-routines`); `once` and `only` start none either. */
+  noRoutines?: boolean;
 }
 
 interface Child {
@@ -76,7 +79,7 @@ interface Running {
 type StopResult = { kind: 'stopped'; stage: string } | { kind: 'moved' } | { kind: 'failed'; message: string };
 
 /** What a report of an action returns: `werk report --json` for an issue; a routine has no issue to name. */
-export type ActionOutcome = Omit<engine.ReportOutcome, 'issue' | 'stage'> & { issue?: number; stage: string };
+export type ActionOutcome = Omit<engine.ReportOutcome, 'issue' | 'stage'> & { issue?: number; stage: string; routine?: string; filed?: number[]; skipped?: Skipped[] };
 
 /**
  * What the per-action code asks of whoever owns the subject: an issue is the engine's job code, a routine is #264's.
@@ -105,12 +108,17 @@ function issueHandler(ctx: Ctx): SubjectHandler {
   };
 }
 
-/** The handler of a routine until #264 defines routines: none exists. */
-function routineHandler(name: string): SubjectHandler {
-  const no = (): never => {
-    throw new UsageError(`no routine "${name}"`);
+/** The handler of a routine: the hand-out journaled its start; its result is a `RoutineResult`, filed by the report; a stop abandons the attempt. */
+function routineHandler(ctx: Ctx, name: string): SubjectHandler {
+  return {
+    started: () => {},
+    parseResult: (_a, text) => {
+      const r = parseRoutineResult(text);
+      return r.ok ? { ok: true } : { ok: false, error: r.error };
+    },
+    report: (_a, o) => engine.routineOps.report(ctx, name, { ...(o.session ? { session: o.session } : {}), ...(o.usage ? { usage: o.usage } : {}) }),
+    stopped: (_a, o) => engine.routineOps.stopped(ctx, name, o),
   };
-  return { started: no, parseResult: no, report: no, stopped: no };
 }
 
 /** The handler of a subject: the engine for an issue, the routine's own for a routine. */
@@ -145,6 +153,8 @@ interface ModelPlan {
 
 const key = (a: Action): string => (a.kind === 'exec' ? a.command! : a.result_file!);
 const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` : a.stage);
+/** An action as a person sees it: `#12 build`, `#12 review (code)`, `routine deps`. */
+const who = (ctx: Pick<Ctx, 'config'>, a: Action): string => [labelOf(ctx, a.subject), isRoutine(a.subject) ? '' : label(a)].filter(Boolean).join(' ');
 const mtime = (file: string): number | null => (existsSync(file) ? statSync(file).mtimeMs : null);
 const say = (text: string): void => console.error(text);
 
@@ -241,7 +251,7 @@ export interface Hooks {
  * sandbox), a model agent's stream with its stall and loop stops, and handling its result. The drivers differ only in what
  * they start and what they do with each outcome.
  */
-export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) => (isIssue(s) ? issueHandler(ctx) : routineHandler(s.routine))) {
+export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) => (isIssue(s) ? issueHandler(ctx) : routineHandler(ctx, s.routine))) {
   const running = new Map<string, Running>();
   const handled = new Map<string, number | null>();
   const givenUp = new Set<string>();
@@ -293,7 +303,7 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
     try {
       handlers(a.subject).started(a, session);
     } catch (e) {
-      say(`${labelOf(ctx, a.subject)} ${label(a)}: started not journaled: ${(e as Error).message}`);
+      say(`${who(ctx, a)}: started not journaled: ${(e as Error).message}`);
     }
   }
 
@@ -380,12 +390,12 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
       let result: StopResult;
       try {
         const out = await handlers(a.subject).stopped(a, { ...(r.model && (r.model.seen ?? r.model.session) ? { session: r.model.seen ?? r.model.session } : {}), why, reason });
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: stopped (${why}): ${reason}; now needs-human`);
+        say(`${who(ctx, a)}: stopped (${why}): ${reason}; ${isRoutine(a.subject) ? 'the attempt is abandoned' : 'now needs-human'}`);
         result = { kind: 'stopped', stage: out.stage };
       } catch (e) {
         givenUp.add(r.key);
         if (!(e instanceof UsageError)) hooks.fail();
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: ${(e as Error).message}`);
+        say(`${who(ctx, a)}: ${(e as Error).message}`);
         result = e instanceof UsageError ? { kind: 'moved' } : { kind: 'failed', message: (e as Error).message };
       }
       if (inContainer) {
@@ -490,7 +500,7 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
         return null;
       }
       r.refused = `sandbox ${sandbox}: ${(e as Error).message}`;
-      say(`${labelOf(ctx, a.subject)} ${label(a)}: ${r.refused}`);
+      say(`${who(ctx, a)}: ${r.refused}`);
       givenUp.add(r.key);
       hooks.fail();
       return null;
@@ -506,7 +516,7 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
 
   function sayStarted(a: Action): void {
     const how = a.kind === 'agent' ? (a.agent!.model !== undefined ? `model ${a.agent!.model}` : `command ${(a.agent!.resume ?? a.agent!.command!).split(/\s+/)[0]}`) : '';
-    say(a.kind === 'exec' ? `${labelOf(ctx, a.subject)} ${a.stage}: started` : `${labelOf(ctx, a.subject)} ${label(a)}: started (${how})`);
+    say(a.kind === 'exec' ? `${who(ctx, a)}: started` : `${who(ctx, a)}: started (${how})`);
   }
 
   // ── model profiles ───────────────────────────────────────────────────────
@@ -559,6 +569,17 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
 
   const markHandled = (a: Action) => handled.set(key(a), mtime(a.result_file!));
 
+  /** A routine's result file is missing or blank. */
+  function resultAbsent(a: Action): boolean {
+    if (!isRoutine(a.subject)) return false;
+    if (!lstatSync(a.result_file!, { throwIfNoEntry: false })) return true;
+    try {
+      return readFileNoFollow(a.result_file!).trim() === '';
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Reports a finished agent action; a first rejection says so in its prompt and asks the caller to start it again, a second
    * leaves it for a person. `moved` (`werk agent`) says whether the job went on without the action: then nothing is reported,
@@ -569,12 +590,14 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
     const own = checkOwn(a);
     const gone = moved?.();
     if (gone) return { kind: 'moved', at: gone };
-    if (own === null) {
+    // A routine with no result (missing or blank) failed its attempt: the report says so, and it is not rejected for a rerun.
+    if (own === null || resultAbsent(a)) {
       try {
         const out = await handlers(a.subject).report(a, { ...(session ? { session } : {}), ...(usage ? { usage } : {}) });
         markHandled(a);
-        if (out.counted) say(`${labelOf(ctx, a.subject)} ${label(a)}: already counted with the round, now ${out.stage}`);
-        else say(`${labelOf(ctx, a.subject)} ${label(a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        if (out.routine !== undefined) say(describeRoutineReport({ routine: out.routine, filed: out.filed ?? [], skipped: out.skipped ?? [] }, (n) => refOf(ctx, n)));
+        else if (out.counted) say(`${who(ctx, a)}: already counted with the round, now ${out.stage}`);
+        else say(`${who(ctx, a)}: reported, now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
         return { kind: 'reported', out };
       } catch (e) {
         if (e instanceof UsageError) {
@@ -582,12 +605,12 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
           if (gone) return { kind: 'moved', at: gone };
           // Our own file is valid; another reviewer's is not, or the job moved on. Their handling decides.
           markHandled(a);
-          say(`${labelOf(ctx, a.subject)} ${label(a)}: ${(e as Error).message}`);
+          say(`${who(ctx, a)}: ${(e as Error).message}`);
           return { kind: 'refused', message: (e as Error).message };
         }
         givenUp.add(k);
         hooks.fail();
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: ${(e as Error).message}`);
+        say(`${who(ctx, a)}: ${(e as Error).message}`);
         return { kind: 'failed', message: (e as Error).message };
       }
     }
@@ -598,7 +621,7 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
     if (!rejected.has(k)) {
       const paragraph = `werk rejected your result: ${message}. Fix the result file, then stop.`;
       if (hooks.halted()) {
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: ${message}`);
+        say(`${who(ctx, a)}: ${message}`);
         return { kind: 'halted' };
       }
       rejected.set(k, paragraph);
@@ -609,10 +632,10 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
       } catch (e) {
         givenUp.add(k);
         hooks.fail();
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: ${(e as Error).message}`);
+        say(`${who(ctx, a)}: ${(e as Error).message}`);
         return { kind: 'failed', message: (e as Error).message };
       }
-      say(`${labelOf(ctx, a.subject)} ${label(a)}: result rejected, starting again`);
+      say(`${who(ctx, a)}: result rejected, starting again`);
       return { kind: 'rerun', paragraph };
     }
 
@@ -621,11 +644,11 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
       givenUp.add(k);
       try {
         const out = await handlers(a.subject).report(a, { failed: true });
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
+        say(`${who(ctx, a)}: no valid result twice, reported failed; now ${out.stage}${out.waiting_for?.length ? `; waiting for ${out.waiting_for.join(', ')}` : ''}`);
         return { kind: 'advisory', out };
       } catch (e) {
         if (!(e instanceof UsageError)) hooks.fail();
-        say(`${labelOf(ctx, a.subject)} ${label(a)}: ${(e as Error).message}`);
+        say(`${who(ctx, a)}: ${(e as Error).message}`);
         if (e instanceof UsageError) {
           const gone = moved?.();
           return gone ? { kind: 'moved', at: gone } : { kind: 'advisory-refused', message: (e as Error).message };
@@ -635,9 +658,10 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
     }
 
     ctx.journal.append(a.subject, { kind: 'abandoned', stage: a.stage, ...(a.reviewer ? { reviewer: a.reviewer } : {}), error: message });
+    if (isRoutine(a.subject)) await engine.routineOps.endCheckout(ctx, a.subject.routine);
     givenUp.add(k);
     hooks.fail();
-    say(`${labelOf(ctx, a.subject)} ${label(a)}: result rejected twice, left for a person: ${message}`);
+    say(`${who(ctx, a)}: result rejected twice, left for a person: ${message}`);
     return { kind: 'abandoned', message };
   }
 
@@ -646,11 +670,13 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
 
 export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const startedAt = Date.now();
-  const { only, once = false, json = false } = opts;
+  const { only, once = false, json = false, noRoutines = false } = opts;
   const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
   const signals = opts.signals ?? process;
   const mine = (n: number) => only === undefined || n === only;
 
+  /** The routines this run started. */
+  const routinesRun = new Set<string>();
   let cleanup: Promise<void> | null = null;
   let failed = false;
   let fatal: number | null = null;
@@ -705,7 +731,15 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     if (r.refused) return;
     const a = r.action;
     if (a.kind === 'exec') {
-      if (code === 0 || code === 1) say(`${labelOf(ctx, a.subject)} ${a.stage}: done`);
+      if (isRoutine(a.subject)) {
+        // `werk routine run` exits 0 when the routine ran, 1 when it failed (journaled), more for a werk error.
+        if (code === 0) say(`${who(ctx, a)}: done`);
+        else if (code === 1) say(`${who(ctx, a)}: failed, see ${r.log}`);
+        else {
+          failed = true;
+          say(`${who(ctx, a)}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
+        }
+      } else if (code === 0 || code === 1) say(`${labelOf(ctx, a.subject)} ${a.stage}: done`);
       else {
         failed = true;
         say(`${labelOf(ctx, a.subject)} ${a.stage}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
@@ -739,7 +773,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       let reported = false;
       let actions: Action[];
       try {
-        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)));
+        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines, runStart: startedAt });
       } catch (e) {
         fail((e as Error).message, errorCode(e));
         break;
@@ -748,6 +782,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
         if (stopped()) break;
         const k = key(a);
         if (running.has(k) || givenUp.has(k)) continue;
+        if (isRoutine(a.subject)) routinesRun.add(a.subject.routine);
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
           let plan: ModelPlan | undefined;
@@ -804,7 +839,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
   const jobs = engine.status(ctx, true, startedAt).filter((j) => mine(j.issue));
   if (json) console.log(JSON.stringify(jobs, null, 2));
-  else if (!jobs.length) console.log('nothing to do');
+  else if (!jobs.length) console.log(routinesRun.size ? `routines run: ${[...routinesRun].join(', ')}` : 'nothing to do');
   else {
     for (const j of jobs) {
       console.log(`${refOf(ctx, j.issue)} ${j.stage}${j.pr ? ` PR ${j.pr.url}` : ''}${j.waiting_for ? ` — waiting for ${j.waiting_for}` : ''}`);
@@ -825,7 +860,7 @@ function movedOnIssue(ctx: Ctx, a: Action): { issue: number; stage: string } | n
 /** What `werk agent` ends with: its exit code, and what it prints (the object `werk report --json` prints, or an error). Both are absent for an interrupt. */
 export interface AgentOutcome {
   code: number;
-  out?: { issue?: number; routine?: string; stage: string; waiting_for?: string[]; counted?: true };
+  out?: { issue?: number; routine?: string; stage: string; waiting_for?: string[]; counted?: true; filed?: number[]; skipped?: Skipped[] };
   error?: string;
 }
 
@@ -962,4 +997,19 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
       // gone with the job
     }
   }
+}
+
+/**
+ * `werk routine run <name>`: starts an attempt (or continues the one `werk next` handed out), then runs a command routine's command or
+ * runs the agent routine through `runAgent`. The code is 0 when it ran (filed or noop), 1 when the routine failed (journaled), more for a werk error (a usage error is thrown).
+ */
+export async function runRoutine(ctx: Ctx, name: string, opts: { attempt?: string; signals?: NodeJS.EventEmitter } = {}): Promise<{ code: number; out?: engine.RoutineOutcome; error?: string }> {
+  const begun = await engine.routineBegin(ctx, name, opts.attempt === undefined ? {} : { attempt: opts.attempt });
+  if (begun.failed !== undefined) return { code: 1, error: `routine ${name} failed: ${begun.failed}` };
+  if (!begun.action) return engine.routineCommand(ctx, name);
+  const r = await runAgent(ctx, begun.action, opts.signals ? { signals: opts.signals } : {});
+  if (r.out?.routine !== undefined) return { code: 0, out: { routine: r.out.routine, stage: 'routine', filed: r.out.filed ?? [], skipped: r.out.skipped ?? [] } };
+  // A routine that failed is journaled `abandoned`; that is the routine's failure (1), not a werk error (2).
+  const abandoned = ctx.journal.read().findLast((e) => e.routine === name)?.kind === 'abandoned';
+  return { code: r.code === 2 && abandoned ? 1 : r.code, ...(r.error !== undefined ? { error: r.error } : {}) };
 }

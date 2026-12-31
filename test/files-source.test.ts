@@ -339,3 +339,32 @@ describe('mentions', () => {
     assert.deepEqual((await src.mentions('2026-12-31T15:00:00Z')).map((m) => m.number), [3]);
   });
 });
+
+describe('fileIssue and states', () => {
+  it('files a Backlog issue with its labels, the body as given, and the next number', async () => {
+    put('4-four.md', issueText('ready'));
+    const n = await src.fileIssue('Flaky: test, "quoted"', 'The body.\n\n<!-- werk:routine name=r fp=f -->', ['routine', 'a,b', '[c]']);
+    assert.equal(n, 5);
+    const text = read(readdirSync(dir).find((f) => f.startsWith('5-'))!);
+    assert.match(text, /^---\nstatus: backlog\nlabels: \[routine, a b, c\]\ncreated: .*\nauthor: werk\nclosed_as:\n---\n# Flaky: test, "quoted"\n\nThe body\.\n/);
+    assert.ok(text.includes('<!-- werk:routine name=r fp=f -->'));
+    assert.deepEqual((await src.open()).map((i) => [i.number, i.status]), [[4, 'ready'], [5, null]]);
+    assert.deepEqual((await src.ready()).map((i) => i.number), [4]);
+  });
+
+  it('reports open and closed_as of the numbers asked for, and leaves out a number with no file', async () => {
+    put('1-a.md', issueText('ready'));
+    put('2-b.md', issueText('done'));
+    put('3-c.md', issueText('rejected'));
+    put('4-d.md', issueText('done', '', 'Body.\n').replace('closed_as:', 'closed_as: duplicate'));
+    put('5-e.md', issueText('backlog'));
+    assert.deepEqual([...(await src.states([1, 2, 3, 4, 5, 9]))], [
+      [1, { open: true }],
+      [2, { open: false, closedAs: 'completed' }],
+      [3, { open: false, closedAs: 'not_planned' }],
+      [4, { open: false, closedAs: 'duplicate' }],
+      [5, { open: true }],
+    ]);
+    assert.deepEqual([...(await src.states([]))], []);
+  });
+});

@@ -46,6 +46,12 @@ case "$name" in
     else
       echo '{"verdict":"done","pr_title":"Add thing","pr_body":"It adds the thing."}' > "$result"
     fi ;;
+  routine)
+    # A routine's result follows the marker files: none writes nothing, routine-noop a noop, routine-invalid-first one invalid result, else one proposal.
+    if [ -e "$FIXTURE/routine-none" ]; then :
+    elif [ -e "$FIXTURE/routine-noop" ]; then echo '{"noop":true}' > "$result"
+    elif [ -e "$FIXTURE/routine-invalid" ] || { [ -e "$FIXTURE/routine-invalid-first" ] && ! grep -q 'werk rejected your result' "$prompt"; }; then echo '{"proposals":[]}' > "$result"
+    else echo '{"proposals":[{"title":"Flaky test","body":"It flakes.","fingerprint":"flaky"},{"title":"Slow test","body":"It is slow."}]}' > "$result"; fi ;;
   review.code)
     if [ -e "$FIXTURE/changes-once" ]; then
       rm "$FIXTURE/changes-once"

@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, type Ctx, makeCtx, UsageError } from '../src/engine.js';
+import { type Action, type Ctx, makeCtx } from '../src/engine.js';
 import type { JournalEntry } from '../src/journal.js';
 import { createRunner, type Handlers, type SubjectHandler } from '../src/run.js';
 import { config } from './helpers.js';
@@ -175,12 +175,13 @@ describe('a routine action through createRunner', () => {
     assert.deepEqual(jsonFiles(), []);
   });
 
-  it('refuses a routine with the default handler: no routine "stub"', async () => {
+  it('hands a routine to the real handler: a result file that is not a routine result is rejected, no `no routine` refusal', async () => {
     const c = setup();
     const rt = createRunner(c, hooks());
     mkdirSync(dir(), { recursive: true });
     const a = routineAction({ agent: { profile: 'p', command: 'true' } });
     writeFileSync(a.result_file!, '{}');
-    await assert.rejects(rt.finishAgent(a), (e: Error) => e instanceof UsageError && e.message === 'no routine "stub"');
+    const f = await rt.finishAgent(a);
+    assert.equal(f.kind, 'rerun', 'the first invalid result is rerun once');
   });
 });

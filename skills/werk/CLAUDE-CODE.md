@@ -15,7 +15,7 @@ With another mechanism, start the agent in the action's `cwd`, and make the hand
 
 ## With the Agent tool
 
-- **Start**: the Agent tool, `subagent_type: "general-purpose"`, `model` set to the profile's model, `description` like `werk #12 build` or `werk #12 review code`, and the brief from `SKILL.md` as the prompt. The agent ID the tool returns is the session handle.
+- **Start**: the Agent tool, `subagent_type: "general-purpose"`, `model` set to the profile's model, `description` like `werk #12 build`, `werk #12 review code` or `werk routine flaky-tests`, and the brief from `SKILL.md` as the prompt. The agent ID the tool returns is the session handle.
 - **Hear**: its completion notification.
 - **Continue**: SendMessage to the handle (the `session` field of the action, or the agent you are correcting after an invalid result).
 - **Stop**: TaskStop on its agent ID.

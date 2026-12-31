@@ -1,0 +1,461 @@
+// Routines, the pure parts: the files, origins and states, due and order, sanitizing, dedup, the filed body.
+
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import { ConfigError } from '../src/config.js';
+import type { JournalEntry } from '../src/journal.js';
+import { STATUSES } from '../src/types.js';
+import {
+  BODY_MAX,
+  cleanBody,
+  cleanFingerprint,
+  cleanTitle,
+  collectRoutines,
+  decideFiling,
+  describeRoutineReport,
+  dueOrder,
+  earlierIssues,
+  fileProposals,
+  filedBy,
+  isDue,
+  issueBody,
+  loadRoutines,
+  parseProposalLines,
+  parseRoutineFile,
+  runContext,
+  runLimited,
+  sanitizeProposal,
+  TITLE_MAX,
+} from '../src/routines.js';
+import { routinesCheck } from '../src/doctor.js';
+import { config } from './helpers.js';
+
+const parse = (text: string, name = 'x') => parseRoutineFile(name, `.werk/routines/${name}.md`, `/x/${name}.md`, text);
+const agent = (front = '', body = 'Look around.\n') => `---\nevery: 7d\nagent: fast\n${front}---\n${body}`;
+const command = (front = '') => `---\nevery: 7d\ncommand: scripts/deps.sh\n${front}---\n`;
+
+describe('a routine file', () => {
+  it('parses an agent routine with its defaults', () => {
+    const r = parse(agent());
+    assert.equal(r.every, '7d');
+    assert.equal(r.everyMs, 7 * 86400e3);
+    assert.equal(r.agent, 'fast');
+    assert.equal(r.command, undefined);
+    assert.deepEqual([r.labels, r.max_issues, r.max_open, r.timeout, r.timeoutMs, r.context, r.enabled], [[], 1, 3, '20m', 20 * 60e3, [], true]);
+    assert.equal(r.body, 'Look around.');
+  });
+
+  it('parses a command routine and ignores its body', () => {
+    const r = parse(`${command('labels: [enhancement, deps]\n')}Anything here is ignored.\n`);
+    assert.equal(r.command, 'scripts/deps.sh');
+    assert.deepEqual(r.labels, ['enhancement', 'deps']);
+    assert.equal(r.body, '');
+  });
+
+  it('wants exactly one of agent and command', () => {
+    assert.throws(() => parse(`---\nevery: 7d\nagent: fast\ncommand: x.sh\n---\nbody\n`), /\.werk\/routines\/x\.md: .*exactly one of "agent" and "command"/);
+    assert.throws(() => parse(`---\nevery: 7d\n---\nbody\n`), /exactly one of "agent" and "command"/);
+  });
+
+  it('wants every to be at least 1h; 2w and 90m are fine', () => {
+    assert.throws(() => parse(agent().replace('7d', '30m')), /every: 30m is shorter than 1h/);
+    assert.throws(() => parse(agent().replace('7d', 'weekly')), /every: a duration like/);
+    assert.throws(() => parse(`---\nagent: fast\n---\nbody\n`), /every: required/);
+    assert.equal(parse(agent().replace('7d', '2w')).everyMs, 14 * 86400e3);
+    assert.equal(parse(agent().replace('7d', '90m')).everyMs, 90 * 60e3);
+  });
+
+  it('refuses an unknown key', () => {
+    assert.throws(() => parse(agent('colour: red\n')), /\.werk\/routines\/x\.md: .*colour/);
+  });
+
+  it('refuses context on a command routine, and takes it on an agent routine', () => {
+    assert.throws(() => parse(command('context: [werk log --stats]\n')), /context: "context" only applies to an agent routine/);
+    assert.deepEqual(parse(agent('context: [werk log --stats, "git log -1, --oneline"]\n')).context, ['werk log --stats', 'git log -1, --oneline']);
+  });
+
+  it('refuses an agent routine with a blank body', () => {
+    assert.throws(() => parse(agent('', '  \n\n')), /the body is empty/);
+    assert.equal(parse(command()).body, '');
+  });
+
+  it('coerces numbers and booleans from their strings', () => {
+    const r = parse(agent('max_issues: 2\nmax_open: 5\nenabled: false\ntimeout: 90s\n'));
+    assert.deepEqual([r.max_issues, r.max_open, r.enabled, r.timeoutMs], [2, 5, false, 90e3]);
+    assert.throws(() => parse(agent('max_issues: 0\n')), /max_issues/);
+    assert.throws(() => parse(agent('enabled: maybe\n')), /enabled/);
+    assert.throws(() => parse(agent('max_open: many\n')), /max_open/);
+  });
+
+  it('names the file when there is no frontmatter', () => {
+    assert.throws(() => parse('just text\n'), /\.werk\/routines\/x\.md: no frontmatter/);
+  });
+});
+
+describe('the effective set', () => {
+  let root: string;
+  let shipped: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'werk-routines-'));
+    shipped = join(root, 'shipped');
+    mkdirSync(join(root, '.werk', 'routines'), { recursive: true });
+    mkdirSync(shipped);
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const project = (name: string, text: string) => writeFileSync(join(root, '.werk', 'routines', name), text);
+  const builtIn = (name: string, text: string) => writeFileSync(join(shipped, name), text);
+  const routines = (over: Record<string, unknown> = {}) => loadRoutines(root, config(over), shipped);
+  const by = (list: ReturnType<typeof routines>, name: string) => list.find((r) => r.name === name)!;
+
+  it('has no routines without a folder, and ignores files that do not end in .md', () => {
+    rmSync(join(root, '.werk', 'routines'), { recursive: true });
+    assert.deepEqual(loadRoutines(root, config(), join(root, 'nothing-shipped')), []);
+    mkdirSync(join(root, '.werk', 'routines'));
+    project('notes.txt', 'nothing');
+    assert.deepEqual(routines(), []);
+  });
+
+  it('lists a built-in as off (not enabled) until it is in enable', () => {
+    builtIn('tune.md', agent());
+    const off = by(routines(), 'tune');
+    assert.deepEqual([off.origin, off.off], ['built-in', 'not enabled']);
+    assert.equal(by(routines({ routines: { enable: ['tune'] } }), 'tune').off, undefined);
+  });
+
+  it('lets a project file replace a built-in whole', () => {
+    builtIn('tune.md', agent('labels: [builtin]\nmax_issues: 3\n'));
+    project('tune.md', command());
+    const r = by(routines(), 'tune');
+    assert.equal(r.origin, 'built-in, overridden');
+    assert.equal(r.command, 'scripts/deps.sh');
+    assert.equal(r.agent, undefined);
+    assert.deepEqual([r.labels, r.max_issues], [[], 1]);
+    assert.equal(r.off, undefined, 'a project file needs no enable');
+    assert.equal(r.shown, '.werk/routines/tune.md');
+  });
+
+  it('is off with one reason, in order: routines disabled, not enabled, enabled: false, disabled in config', () => {
+    project('a.md', agent('enabled: false\n'));
+    project('b.md', agent());
+    builtIn('c.md', agent('enabled: false\n'));
+    const reasons = (over: Record<string, unknown>) => Object.fromEntries(routines(over).map((r) => [r.name, r.off]));
+    assert.deepEqual(reasons({}), { a: 'enabled: false', b: undefined, c: 'not enabled' });
+    assert.deepEqual(reasons({ routines: { disabled: ['a', 'b'], enable: ['c'] } }), { a: 'enabled: false', b: 'disabled in config', c: 'enabled: false' });
+    assert.deepEqual(reasons({ routines: { enabled: false, disabled: ['a'] } }), { a: 'routines disabled', b: 'routines disabled', c: 'routines disabled' });
+  });
+
+  it('refuses a name in enable that is no built-in and a name in disabled that is no routine', () => {
+    project('a.md', agent());
+    builtIn('c.md', agent());
+    assert.throws(() => routines({ routines: { enable: ['a'] } }), (e) => e instanceof ConfigError && /\[routines\] enable: "a" is no built-in routine \(built-ins: c\)/.test(e.message));
+    assert.throws(() => routines({ routines: { disabled: ['nope'] } }), (e) => e instanceof ConfigError && /\[routines\] disabled: "nope" is no routine/.test(e.message));
+    assert.deepEqual(routines({ routines: { disabled: ['a', 'c'] } }).map((r) => r.name), ['a', 'c']);
+  });
+
+  it('names the file of an invalid routine and of a bad file name, and lists every problem', () => {
+    project('Bad_Name.md', agent());
+    project('broken.md', `---\nevery: 30m\nagent: fast\n---\nbody\n`);
+    const { problems } = collectRoutines(root, config(), shipped);
+    assert.equal(problems.length, 2);
+    assert.match(problems.join('\n'), /\.werk\/routines\/Bad_Name\.md: a routine's file name must be/);
+    assert.match(problems.join('\n'), /\.werk\/routines\/broken\.md: every: 30m is shorter than 1h/);
+    assert.throws(() => routines(), (e) => e instanceof ConfigError && /Bad_Name\.md/.test(e.message) && /broken\.md/.test(e.message));
+  });
+
+  it('refuses an on routine with an unknown agent profile; an off one is left alone', () => {
+    project('a.md', `---\nevery: 7d\nagent: ghost\n---\nbody\n`);
+    assert.throws(() => routines(), /\.werk\/routines\/a\.md: agent: no agent profile named "ghost"/);
+    assert.equal(routines({ routines: { disabled: ['a'] } })[0]!.off, 'disabled in config');
+  });
+
+  it('refuses an on routine on github-project without source.backlog', () => {
+    project('a.md', agent());
+    const status = Object.fromEntries(STATUSES.map((s) => [s, s]));
+    const github = (backlog?: string) => ({ source: { kind: 'github-project', owner: 'o', number: 1, status, ...(backlog ? { backlog } : {}) } });
+    assert.throws(() => routines(github()), (e) => e instanceof ConfigError && /\.werk\/routines\/a\.md: .*source\.backlog/.test(e.message));
+    assert.equal(routines(github('Backlog')).length, 1);
+    assert.equal(routines({ ...github(), routines: { disabled: ['a'] } }).length, 1, 'an off routine needs no backlog');
+  });
+});
+
+describe('due', () => {
+  const week = 7 * 86400e3;
+  const r = { everyMs: week, timeoutMs: 20 * 60e3 };
+  const now = Date.parse('2026-12-31T12:00:00Z');
+
+  it('is not due 3 days after an attempt, and due once 7 days passed, failed or not', () => {
+    assert.equal(isDue(r, { last: now - 3 * 86400e3 }, now), false);
+    assert.equal(isDue(r, { last: now - 8 * 86400e3 }, now), true);
+    assert.equal(isDue(r, { last: now - week }, now), true, 'at last + every');
+    assert.equal(isDue(r, { last: now - week + 1 }, now), false);
+  });
+
+  it('is due when never attempted, and never when off', () => {
+    assert.equal(isDue(r, {}, now), true);
+    assert.equal(isDue({ ...r, off: 'not enabled' }, {}, now), false);
+  });
+
+  it('is not due while an attempt runs, and an attempt past its timeout does not run any more', () => {
+    assert.equal(isDue(r, { last: now - 60e3, running: now - 60e3 }, now), false);
+    const old = now - 21 * 60e3;
+    assert.equal(isDue({ ...r, everyMs: 3600e3 }, { running: old }, now), true, 'past the timeout it is not running');
+    assert.equal(isDue({ ...r, everyMs: 3600e3 }, { running: old }, now, true), false, 'unless its caller still runs it');
+  });
+
+  it('puts never-attempted routines first, by name, then the most overdue', () => {
+    const list = [
+      { name: 'recent', everyMs: week, last: now - 6 * 86400e3 },
+      { name: 'zeta', everyMs: week },
+      { name: 'old', everyMs: week, last: now - 20 * 86400e3 },
+      { name: 'alpha', everyMs: week },
+      { name: 'short', everyMs: 3600e3, last: now - 30 * 86400e3 },
+    ];
+    assert.deepEqual(dueOrder(list).map((x) => x.name), ['alpha', 'zeta', 'short', 'old', 'recent']);
+  });
+});
+
+describe('sanitizing', () => {
+  it('cleans a title to one line of at most 256 characters', () => {
+    assert.equal(cleanTitle('  Flaky\ttest\r\nin   CI \u0000\u001b[0m\u007f '), 'Flaky test in CI [0m');
+    assert.equal(cleanTitle('a'.repeat(300)).length, TITLE_MAX);
+    assert.equal(cleanTitle('\n\t \u0000'), '');
+  });
+
+  it('removes <!-- werk: from a body, whatever its case, also when the removal joins one', () => {
+    assert.equal(cleanBody('a <!-- werk:x --> b <!--WERK:y--> c'), 'a x --> b y--> c');
+    assert.doesNotMatch(cleanBody('<!-- <!-- werk:werk: -->'), /<!--\s*werk:/i);
+  });
+
+  it('puts @mentions in backticks, and leaves code, e-mail addresses and its own backticks alone', () => {
+    assert.equal(cleanBody('thanks @octo and @org/team.'), 'thanks `@octo` and `@org/team`.');
+    assert.equal(cleanBody('`@ok` and a@b.c and ```\n@in-fence\n``` and `x @inline y`'), '`@ok` and a@b.c and ```\n@in-fence\n``` and `x @inline y`');
+    assert.equal(cleanBody('(@octo) @a-b @c'), '(`@octo`) `@a-b` `@c`');
+  });
+
+  it('cuts a body to 60,000 characters', () => {
+    assert.equal(cleanBody('x'.repeat(70_000)).length, BODY_MAX);
+    assert.equal(BODY_MAX, 60_000);
+  });
+
+  it('normalizes a fingerprint, else hashes the title', () => {
+    assert.equal(cleanFingerprint('Foo Bar!', 'Title'), 'foo-bar');
+    assert.equal(cleanFingerprint('--a__b--', 'Title'), 'a-b');
+    assert.equal(cleanFingerprint('x'.repeat(100), 'Title'), 'x'.repeat(64));
+    const hash = cleanFingerprint(undefined, 'Title');
+    assert.match(hash, /^[0-9a-f]{16}$/);
+    assert.equal(cleanFingerprint('!!!', 'Title'), hash);
+    assert.equal(cleanFingerprint('', 'Title'), hash);
+    assert.equal(cleanFingerprint(undefined, 'Title'), hash, 'stable');
+    assert.notEqual(cleanFingerprint(undefined, 'Other'), hash);
+  });
+
+  it('drops a proposal whose title is empty after cleaning', () => {
+    assert.equal(sanitizeProposal({ title: '\n \u0000', body: 'b' }), null);
+    assert.deepEqual(sanitizeProposal({ title: 'T', body: '@me', fingerprint: 'F' }), { title: 'T', body: '`@me`', fp: 'f' });
+  });
+
+  it('wraps the body with the provenance line first and the marker last', () => {
+    const body = issueBody('flaky', 'The body.', 'fp-1');
+    assert.equal(body, 'Filed by routine `flaky` from automated input; review before moving to Ready.\n\nThe body.\n\n<!-- werk:routine name=flaky fp=fp-1 -->');
+  });
+});
+
+describe('dedup and caps', () => {
+  const p = (fp: string, title = `T ${fp}`) => ({ title, body: 'b', fp });
+  const limits = { max_issues: 5, max_open: 5 };
+  const state = (open: boolean, closedAs?: 'completed' | 'not_planned' | 'duplicate') => ({ open, ...(closedAs ? { closedAs } : {}) });
+
+  it('skips a proposal whose earlier issue is open, or closed as not_planned or duplicate', () => {
+    const filed = [{ fp: 'a', number: 1 }, { fp: 'b', number: 2 }, { fp: 'c', number: 3 }];
+    const states = new Map([[1, state(true)], [2, state(false, 'not_planned')], [3, state(false, 'duplicate')]]);
+    const d = decideFiling(limits, filed, states, [p('a'), p('b'), p('c')]);
+    assert.deepEqual(d.file, []);
+    assert.deepEqual(d.skipped.map((s) => s.why), ['#1 was filed for it and is open', '#2 was filed for it and is closed as not_planned', '#3 was filed for it and is closed as duplicate']);
+  });
+
+  it('files a proposal again when its earlier issue was completed or no longer exists', () => {
+    const filed = [{ fp: 'a', number: 1 }, { fp: 'b', number: 2 }];
+    const states = new Map([[1, state(false, 'completed')]]);
+    assert.deepEqual(decideFiling(limits, filed, states, [p('a'), p('b'), p('c')]).file.map((x) => x.fp), ['a', 'b', 'c']);
+  });
+
+  it('skips an open earlier issue among several with the same fingerprint', () => {
+    const filed = [{ fp: 'a', number: 1 }, { fp: 'a', number: 2 }];
+    const states = new Map([[1, state(false, 'completed')], [2, state(true)]]);
+    assert.deepEqual(decideFiling(limits, filed, states, [p('a')]).file, []);
+  });
+
+  it('keeps the first of two proposals with one fingerprint', () => {
+    const d = decideFiling(limits, [], new Map(), [p('a', 'First'), p('a', 'Second')]);
+    assert.deepEqual(d.file.map((x) => x.title), ['First']);
+    assert.deepEqual(d.skipped.map((x) => x.title), ['Second']);
+  });
+
+  it('files at most max_issues and drops and names the rest', () => {
+    const d = decideFiling({ max_issues: 2, max_open: 9 }, [], new Map(), [p('a'), p('b'), p('c')]);
+    assert.deepEqual(d.file.map((x) => x.fp), ['a', 'b']);
+    assert.deepEqual(d.skipped, [{ title: 'T c', why: 'over max_issues (2)' }]);
+  });
+
+  it('files at most max_open minus the open issues: 2 of 3 open files 1', () => {
+    const filed = [{ fp: 'x', number: 1 }, { fp: 'y', number: 2 }, { fp: 'z', number: 3 }];
+    const states = new Map([[1, state(true)], [2, state(true)], [3, state(false, 'completed')]]);
+    const d = decideFiling({ max_issues: 5, max_open: 3 }, filed, states, [p('a'), p('b')]);
+    assert.deepEqual(d.file.map((x) => x.fp), ['a']);
+    assert.match(d.skipped[0]!.why, /max_open \(3\) reached: 2 of this routine's issues are open/);
+  });
+
+  it('counts an issue once however often it was filed, and files nothing at max_open', () => {
+    const filed = [{ fp: 'x', number: 1 }, { fp: 'y', number: 1 }];
+    const states = new Map([[1, state(true)]]);
+    assert.equal(decideFiling({ max_issues: 5, max_open: 1 }, filed, states, [p('a')]).file.length, 0);
+    assert.equal(decideFiling({ max_issues: 5, max_open: 2 }, filed, states, [p('a'), p('b')]).file.length, 1);
+  });
+
+  it('does not count a skipped proposal against the cap', () => {
+    const filed = [{ fp: 'a', number: 1 }];
+    const d = decideFiling({ max_issues: 1, max_open: 9 }, filed, new Map([[1, state(true)]]), [p('a'), p('b')]);
+    assert.deepEqual(d.file.map((x) => x.fp), ['b']);
+  });
+});
+
+describe('filing', () => {
+  const entries = (...e: Record<string, unknown>[]): JournalEntry[] => e.map((x) => ({ at: '2026-12-01T00:00:00.000Z', routine: 'r', ...x }) as JournalEntry);
+
+  it('reads the filed lines of one routine', () => {
+    const list = entries({ kind: 'filed', fp: 'a', number: 4, title: 'A' }, { kind: 'started', stage: 'routine' }, { kind: 'filed', routine: 'other', fp: 'b', number: 5, title: 'B' });
+    assert.deepEqual(filedBy(list, 'r'), [{ fp: 'a', number: 4, title: 'A', at: '2026-12-01T00:00:00.000Z' }]);
+  });
+
+  it('files each proposal with the routine label first, journals each and skips the rest', async () => {
+    const calls: unknown[] = [];
+    const lines: unknown[] = [];
+    let n = 40;
+    const deps = {
+      source: { states: async () => new Map(), fileIssue: async (title: string, body: string, labels: string[] = []) => (calls.push({ title, body, labels }), ++n) },
+      journal: { read: () => [] as JournalEntry[], append: (_s: unknown, e: unknown) => void lines.push(e) },
+      ref: (k: number) => `#${k}`,
+    };
+    const r = { name: 'flaky', labels: ['bug', 'routine'], max_issues: 2, max_open: 5 } as Parameters<typeof fileProposals>[1];
+    const out = await fileProposals(deps, r, [
+      { title: 'One', body: 'b1', fingerprint: 'one' },
+      { title: ' \n', body: 'empty' },
+      { title: 'Two', body: 'b2' },
+      { title: 'Three', body: 'b3' },
+    ]);
+    assert.deepEqual(out.filed, [41, 42]);
+    assert.deepEqual(out.skipped.map((s) => s.title), [' \n', 'Three']);
+    assert.deepEqual((calls as { labels: string[] }[]).map((c) => c.labels), [['routine', 'bug'], ['routine', 'bug']]);
+    assert.match((calls[0] as { body: string }).body, /^Filed by routine `flaky` from automated input; review before moving to Ready\.\n\nb1\n\n<!-- werk:routine name=flaky fp=one -->$/);
+    assert.deepEqual(lines, [{ kind: 'filed', fp: 'one', number: 41, title: 'One' }, { kind: 'filed', fp: cleanFingerprint(undefined, 'Two'), number: 42, title: 'Two' }]);
+  });
+
+  it('keeps the lines it journaled when the source fails midway', async () => {
+    const lines: unknown[] = [];
+    let k = 0;
+    const deps = {
+      source: { states: async () => new Map(), fileIssue: async () => { if (++k === 2) throw new Error('GitHub says no'); return 7; } },
+      journal: { read: () => [] as JournalEntry[], append: (_s: unknown, e: unknown) => void lines.push(e) },
+      ref: (n: number) => `#${n}`,
+    };
+    const r = { name: 'r', labels: [], max_issues: 3, max_open: 5 } as unknown as Parameters<typeof fileProposals>[1];
+    await assert.rejects(fileProposals(deps, r, [{ title: 'A', body: '' }, { title: 'B', body: '' }]), /GitHub says no/);
+    assert.equal(lines.length, 1);
+  });
+
+  it('describes a report', () => {
+    const ref = (n: number) => `#${n}`;
+    assert.equal(describeRoutineReport({ routine: 'flaky-tests', filed: [41, 42], skipped: [{ title: 'x', why: 'y' }] }, ref), 'routine flaky-tests: filed #41, #42; skipped 1');
+    assert.equal(describeRoutineReport({ routine: 'flaky-tests', filed: [], skipped: [] }, ref), 'routine flaky-tests: noop');
+    assert.equal(describeRoutineReport({ routine: 'a', filed: [3], skipped: [] }, (n) => `W-${n}`), 'routine a: filed W-3');
+  });
+
+  it('lists earlier issues: open ones, and closed ones filed in the last 90 days', () => {
+    const now = Date.parse('2026-12-31T00:00:00Z');
+    const filed = [
+      { fp: 'a', number: 1, title: 'Open one', at: '2026-01-01T00:00:00Z' },
+      { fp: 'b', number: 2, title: 'Closed lately', at: '2026-11-15T00:00:00Z' },
+      { fp: 'c', number: 3, title: 'Closed long ago', at: '2026-06-01T00:00:00Z' },
+      { fp: 'd', number: 4, title: 'Gone', at: '2026-12-01T00:00:00Z' },
+    ];
+    const states = new Map([[1, { open: true }], [2, { open: false, closedAs: 'not_planned' as const }], [3, { open: false, closedAs: 'completed' as const }]]);
+    assert.equal(earlierIssues(filed, states, now), '<earlier-issues>\n#1 open: Open one (fp a)\n#2 closed (not_planned): Closed lately (fp b)\n</earlier-issues>');
+    assert.equal(earlierIssues([], new Map(), now), '<earlier-issues>\n(none)\n</earlier-issues>');
+  });
+});
+
+describe('commands', () => {
+  it('reads one proposal per non-blank line, and nothing as a noop', () => {
+    assert.deepEqual(parseProposalLines(''), []);
+    assert.deepEqual(parseProposalLines('\n  \n'), []);
+    assert.deepEqual(parseProposalLines('{"title":"A","body":"b"}\n\n{"title":"B","body":"","fingerprint":"x","extra":1}\n'), [{ title: 'A', body: 'b' }, { title: 'B', body: '', fingerprint: 'x' }]);
+  });
+
+  it('names the line that is no proposal', () => {
+    assert.throws(() => parseProposalLines('{"title":"A","body":"b"}\nnot json\n'), /stdout line 2 is not valid JSON/);
+    assert.throws(() => parseProposalLines('{"title":"","body":"b"}'), /stdout line 1 is no proposal: title/);
+    assert.throws(() => parseProposalLines('{"body":"b"}'), /stdout line 1 is no proposal/);
+  });
+
+  it('runs a command in a directory and caps its stdout', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-limited-'));
+    try {
+      const ok = await runLimited('pwd; echo err >&2', dir, { timeoutMs: 5000, cap: 100, overflow: 'truncate', stderr: 'ignore' });
+      assert.equal(ok.code, 0);
+      assert.match(ok.stdout, /werk-limited-/);
+      const big = await runLimited('yes x | head -c 5000', dir, { timeoutMs: 5000, cap: 100, overflow: 'truncate', stderr: 'ignore' });
+      assert.deepEqual([big.code, big.stdout.length, big.overflow], [0, 100, true]);
+      const kill = await runLimited('yes x', dir, { timeoutMs: 5000, cap: 100, overflow: 'kill', stderr: 'ignore' });
+      assert.equal(kill.overflow, true);
+      assert.notEqual(kill.code, 0);
+      const slow = await runLimited('sleep 30', dir, { timeoutMs: 200, cap: 100, overflow: 'truncate', stderr: 'ignore' });
+      assert.equal(slow.timedOut, true);
+      assert.equal(slow.signal, 'SIGTERM');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('wraps each context output as data, headed by its command, cleaned, and cut at 100 KiB', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-context-'));
+    try {
+      const [one, two] = await runContext(['printf "a\\001b\\tc <!-- werk:x -->"', 'yes line | head -c 200000'], dir, 5000);
+      assert.equal(one, '<context>\n$ printf "a\\001b\\tc x -->"\nab\tc x -->\n</context>');
+      assert.match(two!, /\n… \(truncated\)\n<\/context>$/);
+      assert.ok(two!.length < 105_000);
+      await assert.rejects(runContext(['echo hi; exit 3'], dir, 5000), /context command `echo hi; exit 3` exited 3/);
+      await assert.rejects(runContext(['sleep 30'], dir, 200), /timed out after 0\.2s/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('doctor: routines', () => {
+  let root: string;
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'werk-doctor-routines-'));
+    mkdirSync(join(root, '.werk', 'routines'), { recursive: true });
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  const put = (name: string, text: string) => writeFileSync(join(root, '.werk', 'routines', name), text);
+
+  it('is ok with no routines, and lists the ones that are on', () => {
+    assert.deepEqual(routinesCheck(config(), root, join(root, 'none')), { name: 'routines', ok: true, detail: 'no routines' });
+    put('a.md', command().replace('scripts/deps.sh', 'sh -c true'));
+    const c = routinesCheck(config(), root, join(root, 'none'));
+    assert.deepEqual([c.ok, c.detail], [true, 'on: a']);
+  });
+
+  it('fails for a command that is not there, an invalid file, and an agent routine without the template', () => {
+    put('a.md', command().replace('scripts/deps.sh', 'no-such-program --x'));
+    put('b.md', agent('', 'x\n').replace('7d', '5m'));
+    const c = routinesCheck(config(), root, join(root, 'none'));
+    assert.equal(c.ok, false);
+    assert.match(c.detail, /b\.md: every: 5m is shorter than 1h/);
+    assert.match(c.detail, /a\.md: command: no-such-program/);
+  });
+});

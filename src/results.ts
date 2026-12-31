@@ -112,3 +112,28 @@ export function resultJsonSchema(stage: ResultStage): unknown {
   delete schema.properties?.session;
   return schema;
 }
+
+/** One issue a routine proposes: a title, a body and optionally a fingerprint that dedups it across runs. */
+export const RoutineProposal = z.object({ title: z.string().min(1), body: z.string(), fingerprint: z.string().optional() });
+export type RoutineProposal = z.infer<typeof RoutineProposal>;
+
+/** What a routine's agent writes: nothing worth filing, or its proposals. Not in `RESULT_SCHEMAS`: a routine has no stage of a job. */
+export const RoutineResult = z.union([z.object({ noop: z.literal(true) }).strict(), z.object({ proposals: z.array(RoutineProposal).min(1) }).strict()]);
+export type RoutineResult = z.infer<typeof RoutineResult>;
+
+export function parseRoutineResult(text: string): Parsed<RoutineResult> {
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch (e) {
+    return { ok: false, error: `not valid JSON: ${(e as Error).message}` };
+  }
+  const r = RoutineResult.safeParse(json);
+  if (r.success) return { ok: true, value: r.data };
+  return { ok: false, error: r.error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`).join('; ') };
+}
+
+/** JSON Schema of a routine's result, for its prompt. */
+export function routineJsonSchema(): unknown {
+  return z.toJSONSchema(RoutineResult);
+}

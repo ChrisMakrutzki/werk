@@ -2,6 +2,7 @@
 // builds actions. Every board, git and PR call goes through the ports.
 
 import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { agentInJobContainer, buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
@@ -10,17 +11,18 @@ import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
-import { actionKey, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
+import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, transition, unposted } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
-import { MutationResult, parseResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
+import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
+import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
 import { holdGlobs, intakeFlagsLine, mergePolicy, reviewerProfile, routeReviewers, werkMerges } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
-import { EXCHANGE_DIR, StateStore } from './state.js';
+import { EXCHANGE_DIR, StateStore, withPidLock } from './state.js';
 import { clean } from './stream.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
-import { type ActionStage, type Subject, subjectKey } from './subject.js';
+import { type ActionStage, isIssue, isRoutine, type Subject, subjectKey } from './subject.js';
 import { type Feedback, isActive, type Issue, issueRef, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
 /** Kept here for callers: the decision lives in routing.ts, where the views can reach it. */
@@ -38,20 +40,23 @@ export interface Ctx {
   worktrees: Worktrees;
   forge: Forge;
   runner: string;
+  /** Every routine, project and built-in, on or off, sorted by name. */
+  routines: Routine[];
 }
 
-export function makeCtx(root: string, config: Config): Ctx {
+/** `routines`: for a test; else the project's and the built-ins are loaded, and a bad one is a ConfigError. */
+export function makeCtx(root: string, config: Config, routines: Routine[] = loadRoutines(root, config)): Ctx {
   const store = new StateStore(root, (n) => issueRef(config.source, n));
   const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
-    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), forge: new FixtureForge(dir), runner: 'fixture' };
+    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), forge: new FixtureForge(dir), runner: 'fixture', routines };
   }
   const forge = new GitHubForge(root);
   const runner = resolveRunner(config);
   const defaultBranch = () => forge.defaultBranch();
   const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
-  return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, forge, runner: runner.name };
+  return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, forge, runner: runner.name, routines };
 }
 
 export interface RunnerChoice {
@@ -690,13 +695,20 @@ async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => P
  * and an action `started` and not yet reported is running too. `next` does not rewrite the prompt file of a running action. An action
  * that ran before and whose prompt path is not a regular file is given up: the job goes to needs-human.
  */
-export async function next(ctx: Ctx, only?: number, running?: ReadonlySet<string>): Promise<Action[]> {
+export async function next(ctx: Ctx, only?: number, running?: ReadonlySet<string>, opts: NextOptions = {}): Promise<Action[]> {
   const at: { issue?: number } = {};
-  return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at, running));
+  return refusing(ctx, () => at.issue, () => nextActions(ctx, only, at, running, opts));
+}
+
+export interface NextOptions {
+  /** false: hand out no routine (`--no-routines`, `werk run --once`). */
+  routines?: boolean;
+  /** When the caller's run began (epoch ms): routine attempts started since then count against `[routines] per_run`. */
+  runStart?: number;
 }
 
 /** `at.issue` is the job being worked on, for journaling a refusal to run git. */
-async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }, running?: ReadonlySet<string>): Promise<Action[]> {
+async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }, running?: ReadonlySet<string>, opts: NextOptions = {}): Promise<Action[]> {
   const { store, source, forge, config } = ctx;
   const mine = (n: number) => only === undefined || n === only;
 
@@ -843,6 +855,11 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
       await giveUpPrompt(ctx, job.issue, e);
     }
   }
+  // Routines come once the board has no work left: no issue action, no job waiting on CI checks, and the call is not limited to one issue.
+  if (!actions.length && only === undefined && opts.routines !== false && !store.all().some((j) => waitingOn(j, config) === 'checks')) {
+    at.issue = undefined;
+    actions.push(...(await routineActions(ctx, opts, running)));
+  }
   return actions;
 }
 
@@ -890,7 +907,10 @@ export function sandboxedAsExec(actions: Action[], config: Pick<Config, 'run'>, 
  * The agent action of job `n` for `werk agent`: built the way `next` builds it (it renders and writes the prompt file) but without
  * reconciling, claiming, merging or rebasing anything. A usage error when the job has no such action, or it is not one werk runs.
  */
-export async function agentAction(ctx: Ctx, n: number, reviewer?: string): Promise<Action> {
+export async function agentAction(ctx: Ctx, subject: Subject | number, reviewer?: string): Promise<Action> {
+  const s: Subject = typeof subject === 'number' ? { issue: subject } : subject;
+  if (isRoutine(s)) return routineAgentActionFor(ctx, s.routine, reviewer);
+  const n = s.issue;
   return refusing(ctx, () => n, async () => {
     const job = jobOrFail(ctx, n);
     if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", which runs no agent`);
@@ -1144,7 +1164,12 @@ function reportCounted(ctx: Ctx, job: Job, opts: ReportOptions, reviewer: string
   return { issue: n, stage: job.stage, counted: true };
 }
 
-export async function report(ctx: Ctx, n: number, opts: ReportOptions): Promise<ReportOutcome> {
+export async function report(ctx: Ctx, subject: number | { issue: number }, opts: ReportOptions): Promise<ReportOutcome>;
+export async function report(ctx: Ctx, subject: Subject, opts: ReportOptions): Promise<ReportOutcome | RoutineOutcome>;
+export async function report(ctx: Ctx, subject: number | Subject, opts: ReportOptions): Promise<ReportOutcome | RoutineOutcome> {
+  const s: Subject = typeof subject === 'number' ? { issue: subject } : subject;
+  if (isRoutine(s)) return reportRoutine(ctx, s.routine, opts);
+  const n = s.issue;
   return refusing(ctx, () => n, () => reportJob(ctx, n, opts));
 }
 
@@ -1719,7 +1744,12 @@ export function findingLines(findings: StatusFinding[]): string[] {
 }
 
 /** The driver started an agent action; the CLI cannot see that otherwise. Only journals. */
-export function started(ctx: Ctx, n: number, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } {
+export function started(ctx: Ctx, subject: number | { issue: number }, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string };
+export function started(ctx: Ctx, subject: Subject, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } | { routine: string; stage: 'routine' };
+export function started(ctx: Ctx, subject: number | Subject, opts: { reviewer?: string; session?: string }): { issue: number; stage: Stage; reviewer?: string } | { routine: string; stage: 'routine' } {
+  const s: Subject = typeof subject === 'number' ? { issue: subject } : subject;
+  if (isRoutine(s)) return startedRoutine(ctx, s.routine, opts);
+  const n = s.issue;
   const job = jobOrFail(ctx, n);
   if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no agent to start yet'));
   if (STAGE_KIND[job.stage] !== 'agent') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}", which runs no agent`);
@@ -1806,4 +1836,441 @@ async function dropJob(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: n
     }
     return { issue: n, dry_run: dryRun, steps };
   });
+}
+
+// ── routines ───────────────────────────────────────────────────────────────
+
+/** What `report` returns for a routine: the issues it filed and the proposals it skipped. */
+export interface RoutineOutcome {
+  routine: string;
+  stage: 'routine';
+  filed: number[];
+  skipped: Skipped[];
+}
+
+const HANDOUT_BUSY = 'the routine hand-out is locked by another werk process';
+const handoutLock = (ctx: Ctx): string => {
+  mkdirSync(ctx.store.dir, { recursive: true });
+  return join(ctx.store.dir, 'routines.lock');
+};
+
+function routineOf(ctx: Ctx, name: string): Routine {
+  const r = ctx.routines.find((x) => x.name === name);
+  if (!r) throw new UsageError(`no routine "${name}"`);
+  return r;
+}
+
+/** `.werk/state/routines/<name>/attempt.json`; nothing is created. */
+const attemptPath = (ctx: Ctx, name: string): string => join(ctx.store.dir, 'routines', name, 'attempt.json');
+
+const filingDeps = (ctx: Ctx): FilingDeps => ({ source: ctx.source, journal: ctx.journal, ref: (n) => ref(ctx, n) });
+
+/** Removes the checkout of a routine's attempt and clears it from the record. A checkout already gone is fine; one that stays is warned about and kept in the record. */
+async function endCheckout(ctx: Ctx, name: string): Promise<void> {
+  const file = attemptPath(ctx, name);
+  const rec = readAttempt(file);
+  if (!rec?.checkout) return;
+  try {
+    await ctx.forge.removeBaseCheckout(ctx.root, rec.checkout);
+  } catch (e) {
+    if (existsSync(rec.checkout)) {
+      console.error(`werk: warning: routine ${name}: could not remove its checkout ${rec.checkout}: ${(e as Error).message}`);
+      return;
+    }
+  }
+  const { checkout: _checkout, ...rest } = rec;
+  writeAttempt(file, rest);
+}
+
+function startedFor(ctx: Ctx, r: Routine, attempt: string): Extract<JournalEvent, { kind: 'started' }> {
+  if (r.agent === undefined) return { kind: 'started', stage: 'routine', attempt, command: firstWord(r.command!) };
+  const p = profileFor(ctx.config, r.agent);
+  return { kind: 'started', stage: 'routine', attempt, profile: r.agent, ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }) };
+}
+
+/** Writes the attempt record, then journals `started`: the attempt is running from here. Returns its id. */
+function beginAttempt(ctx: Ctx, r: Routine): string {
+  const id = randomUUID();
+  writeAttempt(attemptPath(ctx, r.name), { id, started: new Date().toISOString(), kind: r.agent !== undefined ? 'agent' : 'command' });
+  ctx.journal.append({ routine: r.name }, startedFor(ctx, r, id));
+  return id;
+}
+
+/** Ends the attempt as failed: `abandoned`, the checkout removed. */
+async function failAttempt(ctx: Ctx, name: string, error: string): Promise<void> {
+  ctx.journal.append({ routine: name }, { kind: 'abandoned', stage: 'routine', error });
+  await endCheckout(ctx, name);
+}
+
+/**
+ * Under the hand-out lock: removes the checkouts of attempts that ended, then abandons the attempts past their timeout, unless
+ * their caller still runs them (`callerRuns` holds the result files of the actions it runs) or a live process holds them.
+ */
+async function sweepRoutines(ctx: Ctx, now: number, callerRuns?: ReadonlySet<string>): Promise<void> {
+  const live = runningActions(ctx.journal.read());
+  for (const r of ctx.routines) {
+    const rec = readAttempt(attemptPath(ctx, r.name));
+    const run = runningAttempt(live, r.name);
+    if (rec?.checkout && (run === undefined || run.attempt !== rec.id)) await endCheckout(ctx, r.name);
+    if (run === undefined) continue;
+    const held = (rec?.checkout !== undefined && callerRuns?.has(join(rec.checkout, EXCHANGE_DIR, 'routine.result.json')) === true) || ctx.store.liveAgents({ routine: r.name }).length > 0;
+    if (attemptRunning(Date.parse(run.at), r.timeoutMs, now, held)) continue;
+    ctx.journal.append({ routine: r.name }, { kind: 'abandoned', stage: 'routine', error: `no report within ${r.timeout}` });
+    if (rec?.id === run.attempt) await endCheckout(ctx, r.name);
+  }
+}
+
+/** The agent action of a routine whose attempt has a checkout; writes nothing. */
+function routineAgentAction(ctx: Ctx, r: Routine, checkout: string): Action {
+  const subject = { routine: r.name };
+  const prompt_file = ctx.store.promptFile(subject, 'routine', undefined, checkout);
+  const result_file = ctx.store.resultFile(subject, 'routine', undefined, checkout);
+  const vars = { prompt_file, result_file, worktree: checkout, job_dir: ctx.store.exchangeDir(subject, checkout), usage_file: ctx.store.usageFile(subject, 'routine', undefined, checkout) };
+  return { subject, stage: 'routine', kind: 'agent', agent: agentSpec(r.agent!, profileFor(ctx.config, r.agent!), vars, null), worktree: checkout, cwd: checkout, prompt_file, result_file, session: null, return: null, runner: ctx.runner };
+}
+
+/** The earlier issues of a routine for its prompt, with their states from the source. */
+async function earlierOf(ctx: Ctx, name: string): Promise<string> {
+  const filed = filedBy(ctx.journal.read(), name);
+  const states = await ctx.source.states([...new Set(filed.map((f) => f.number))]);
+  return earlierIssues(filed, states, Date.now(), (n) => ref(ctx, n));
+}
+
+/** A fresh detached checkout of the base for a routine's attempt, recorded in its attempt record. Never a job's worktree. */
+async function routineCheckout(ctx: Ctx, name: string): Promise<{ checkout: string; base: string }> {
+  await ctx.forge.fetchBase();
+  const base = await ctx.forge.diffBase();
+  const checkout = await ctx.forge.baseCheckout(ctx.root, base, { write: [], remove: [] });
+  const file = attemptPath(ctx, name);
+  writeAttempt(file, { ...readAttempt(file)!, checkout });
+  await excludeExchangeDir(checkout);
+  return { checkout, base };
+}
+
+/** An agent routine's checkout, its `context` outputs and its prompt file; returns its action. The attempt record must exist. Throws what fails the attempt. */
+async function prepareRoutineAgent(ctx: Ctx, r: Routine): Promise<Action> {
+  const { checkout, base } = await routineCheckout(ctx, r.name);
+  const context = await runContext(r.context, ctx.root, r.timeoutMs);
+  const action = routineAgentAction(ctx, r, checkout);
+  writeFileNoFollow(action.prompt_file!, routinePrompt(ctx.root, r, { cwd: checkout, base, resultFile: action.result_file!, context, earlier: await earlierOf(ctx, r.name) }));
+  return action;
+}
+
+/** Starts an attempt of a due routine and builds its action; undefined when building it failed (journaled, checkout removed). */
+async function startRoutine(ctx: Ctx, r: Routine): Promise<Action | undefined> {
+  const id = beginAttempt(ctx, r);
+  if (r.agent === undefined) {
+    return { subject: { routine: r.name }, stage: 'routine', kind: 'exec', command: `werk -C ${shellQuote(ctx.root)} routine run ${r.name} --attempt ${id}`, worktree: null, cwd: ctx.root, session: null, return: null, runner: ctx.runner };
+  }
+  try {
+    return await prepareRoutineAgent(ctx, r);
+  } catch (e) {
+    const error = (e as Error).message;
+    await failAttempt(ctx, r.name, error);
+    console.error(`werk: routine ${r.name}: ${error}`);
+    return undefined;
+  }
+}
+
+/**
+ * The routine actions of a call: the due routines, most overdue first, as many as `[routines] per_run` allows (minus the attempts started
+ * since the run began, or without a run start the ones running), each started under the non-waiting hand-out lock. A busy lock hands out nothing.
+ */
+async function routineActions(ctx: Ctx, opts: NextOptions, callerRuns?: ReadonlySet<string>): Promise<Action[]> {
+  const perRun = ctx.config.routines.per_run;
+  if (perRun === 0 || !ctx.routines.some((r) => !r.off)) return [];
+  mkdirSync(ctx.store.dir, { recursive: true });
+  try {
+    return await withPidLock(handoutLock(ctx), 0, HANDOUT_BUSY, async () => {
+      const now = Date.now();
+      await sweepRoutines(ctx, now, callerRuns);
+      // Read again after the sweep: what is due now is decided on this journal.
+      const entries = ctx.journal.read();
+      const live = runningActions(entries);
+      const runningNow = [...live.values()].filter((e) => e.routine !== undefined).length;
+      const startedSince = opts.runStart === undefined ? 0 : entries.filter((e) => e.routine !== undefined && e.kind === 'started' && e.stage === 'routine' && Date.parse(e.at) >= opts.runStart!).length;
+      const budget = Math.min(perRun - runningNow, opts.runStart === undefined ? Infinity : perRun - startedSince);
+      const due = dueOrder(
+        ctx.routines
+          .map((r) => ({ r, name: r.name, everyMs: r.everyMs, last: lastAttempt(entries, r.name), running: runningAttempt(live, r.name) }))
+          // A running attempt that is still here after the sweep is running, whatever its age.
+          .filter((x) => isDue(x.r, { ...(x.last !== undefined ? { last: x.last } : {}), ...(x.running ? { running: Date.parse(x.running.at) } : {}) }, now, true)),
+      );
+      const out: Action[] = [];
+      for (const { r } of due) {
+        if (out.length >= budget) break;
+        const a = await startRoutine(ctx, r);
+        if (a) out.push(a);
+      }
+      return out;
+    });
+  } catch (e) {
+    if (e instanceof Error && e.message === HANDOUT_BUSY) return [];
+    throw e;
+  }
+}
+
+/** The running attempt of a routine and its record, or a usage error. */
+function runningRoutine(ctx: Ctx, name: string): { routine: Routine; run: StartedEntryOf; rec: AttemptRecord } {
+  const routine = routineOf(ctx, name);
+  const run = runningAttempt(runningActions(ctx.journal.read()), name);
+  const rec = readAttempt(attemptPath(ctx, name));
+  if (!run || !rec || run.attempt !== rec.id) throw new UsageError(`routine ${name} has no running attempt; werk next hands one out when it is due`);
+  return { routine, run, rec };
+}
+
+type StartedEntryOf = NonNullable<ReturnType<typeof runningAttempt>>;
+
+/** `werk agent routine:<name>`: the agent action of the running attempt, rebuilt from its record and the prompt `next` wrote. */
+async function routineAgentActionFor(ctx: Ctx, name: string, reviewer?: string): Promise<Action> {
+  if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; routine ${name} runs one agent`);
+  const r = routineOf(ctx, name);
+  if (r.agent === undefined) throw new UsageError(`routine ${name} is a command routine: it runs no agent`);
+  const p = profileFor(ctx.config, r.agent);
+  if (p.sandbox === undefined) throw new UsageError(`profile "${r.agent}" has no sandbox; a driver runs it itself`);
+  if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(r.agent, p.model));
+  const { rec } = runningRoutine(ctx, name);
+  if (!rec.checkout) throw new UsageError(`routine ${name}: the running attempt has no checkout`);
+  const a = routineAgentAction(ctx, r, rec.checkout);
+  if (!lstatSync(a.prompt_file!, { throwIfNoEntry: false })?.isFile()) throw new UsageError(`routine ${name}: the prompt file ${a.prompt_file} is missing`);
+  return a;
+}
+
+/** `werk started routine:<name>`: the hand-out already journaled the attempt, so this only checks that it runs. */
+export function startedRoutine(ctx: Ctx, name: string, opts: { reviewer?: string }): { routine: string; stage: 'routine' } {
+  if (opts.reviewer) throw new UsageError(`--reviewer only applies to the review stage; routine ${name} runs one agent`);
+  runningRoutine(ctx, name);
+  return { routine: name, stage: 'routine' };
+}
+
+/** What a report of a routine fails with: the attempt is abandoned, its checkout removed, and the command exits 1. */
+async function failReport(ctx: Ctx, name: string, error: string): Promise<never> {
+  await failAttempt(ctx, name, error);
+  throw new Error(`routine ${name} failed: ${error}`);
+}
+
+/**
+ * `werk report routine:<name>`: reads the result the agent wrote in the attempt's checkout. A missing or blank file fails the attempt
+ * (exit 1, no rerun); an invalid one is a usage error and the attempt keeps running; a valid one files its proposals, ends the attempt and removes the checkout.
+ */
+async function reportRoutine(ctx: Ctx, name: string, opts: ReportOptions): Promise<RoutineOutcome> {
+  if (opts.reviewer || opts.failed) throw new UsageError(`--reviewer and --failed only apply to issues; routine ${name} runs one agent`);
+  return ctx.store.withLock({ routine: name }, async () => {
+    const { routine: r, rec } = runningRoutine(ctx, name);
+    if (r.agent === undefined) throw new UsageError(`routine ${name} is a command routine: werk routine run reports it`);
+    if (!rec.checkout) throw new UsageError(`routine ${name}: the running attempt has no checkout`);
+    const file = ctx.store.resultFile({ routine: name }, 'routine', undefined, rec.checkout);
+    if (!lstatSync(file, { throwIfNoEntry: false })) return failReport(ctx, name, `result file ${file} does not exist`);
+    let text: string;
+    try {
+      text = readFileNoFollow(file);
+    } catch (e) {
+      return failReport(ctx, name, `result file ${(e as Error).message}`);
+    }
+    if (text.trim() === '') return failReport(ctx, name, `result file ${file} is empty`);
+    const usage = routineUsage(ctx, name, rec, opts);
+    const entry = { kind: 'report' as const, stage: 'routine' as const, ...(opts.session ? { session: opts.session } : {}), ...(usage ? { usage } : {}) };
+    const parsed = parseRoutineResult(text);
+    if (!parsed.ok) {
+      ctx.journal.append({ routine: name }, { ...entry, valid: false, error: parsed.error });
+      throw new UsageError(`invalid routine result for routine ${name}: ${parsed.error}`);
+    }
+    let out: { filed: number[]; skipped: Skipped[] };
+    try {
+      out = 'noop' in parsed.value ? { filed: [], skipped: [] } : await fileProposals(filingDeps(ctx), r, parsed.value.proposals);
+    } catch (e) {
+      return failReport(ctx, name, `filing failed: ${(e as Error).message}`);
+    }
+    ctx.journal.append({ routine: name }, { ...entry, valid: true });
+    await endCheckout(ctx, name);
+    return { routine: name, stage: 'routine', ...out };
+  });
+}
+
+/** The tokens an agent routine used: what the driver says, else the usage file its command wrote (read once). */
+function routineUsage(ctx: Ctx, name: string, rec: AttemptRecord, opts: ReportOptions): Usage | undefined {
+  if (opts.tokens !== undefined) return { tokens: opts.tokens, source: 'driver' };
+  if (opts.usage !== undefined) return opts.usage;
+  const file = ctx.store.usageFile({ routine: name }, 'routine', undefined, rec.checkout);
+  if (!existsSync(file)) return undefined;
+  let u: Usage | null;
+  try {
+    u = parseUsageFile(readFileNoFollow(file));
+  } catch {
+    u = null;
+  }
+  rmSync(file, { force: true });
+  return u ?? undefined;
+}
+
+/** `werk run` stopped a routine's agent that stalled or looped: the attempt is abandoned and its checkout removed. */
+async function stoppedRoutine(ctx: Ctx, name: string, opts: { session?: string; why: 'stall' | 'loop'; reason: string }): Promise<{ stage: 'routine' }> {
+  return ctx.store.withLock({ routine: name }, async () => {
+    runningRoutine(ctx, name);
+    ctx.journal.append({ routine: name }, { kind: 'stopped', stage: 'routine', why: opts.why, reason: opts.reason, ...(opts.session ? { session: opts.session } : {}) });
+    await failAttempt(ctx, name, opts.reason);
+    return { stage: 'routine' };
+  });
+}
+
+/** The routine's own handling of the actions the runner drives: what `routineHandler` in run.ts calls. */
+export const routineOps = { agentAction: routineAgentActionFor, report: reportRoutine, started: startedRoutine, stopped: stoppedRoutine, endCheckout };
+
+// ── werk routine run ───────────────────────────────────────────────────────
+
+/** The usage error for a hand-out lock that stays busy. */
+const lockBusy = (ctx: Ctx): string => `the routine hand-out is locked (${handoutLock(ctx)}); remove it if no werk process is running`;
+
+/**
+ * `werk routine run <name>`, the part before anything runs: checks that the routine is on, then starts an attempt (under the hand-out lock, waiting up to 30 s, refusing
+ * while one runs) or, with `attempt`, takes the one `werk next` handed out. An agent routine comes with its action, built; a failure to build it ends the attempt
+ * and comes back as `failed`. Throws a usage error for a werk error: nothing is journaled then.
+ */
+export async function routineBegin(ctx: Ctx, name: string, opts: { attempt?: string }): Promise<{ routine: Routine; action?: Action; failed?: string }> {
+  const r = routineOf(ctx, name);
+  if (r.off) throw new UsageError(`routine ${name} is off (${r.off})`);
+  if (r.agent !== undefined) {
+    const p = profileFor(ctx.config, r.agent);
+    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(r.agent, p.model));
+  }
+  if (opts.attempt !== undefined) {
+    const run = runningAttempt(runningActions(ctx.journal.read()), name);
+    const rec = readAttempt(attemptPath(ctx, name));
+    if (!run || !rec || rec.id !== opts.attempt || run.attempt !== opts.attempt) throw new UsageError(`--attempt ${opts.attempt} does not name the running attempt of routine ${name}`);
+  } else {
+    try {
+      await withPidLock(handoutLock(ctx), 30_000, HANDOUT_BUSY, async () => {
+        await sweepRoutines(ctx, Date.now());
+        const run = runningAttempt(runningActions(ctx.journal.read()), name);
+        if (run) throw new UsageError(`routine ${name} has a running attempt (started ${clock(run.at)}); wait for its report, or for its timeout (${r.timeout})`);
+        beginAttempt(ctx, r);
+      });
+    } catch (e) {
+      if (e instanceof Error && e.message === HANDOUT_BUSY) throw new UsageError(lockBusy(ctx));
+      throw e;
+    }
+  }
+  if (r.agent === undefined) return { routine: r };
+  const rec = readAttempt(attemptPath(ctx, name))!;
+  if (opts.attempt !== undefined && rec.checkout) return { routine: r, action: routineAgentAction(ctx, r, rec.checkout) };
+  try {
+    return { routine: r, action: await prepareRoutineAgent(ctx, r) };
+  } catch (e) {
+    const failed = (e as Error).message;
+    await failAttempt(ctx, name, failed);
+    return { routine: r, failed };
+  }
+}
+
+/** Runs a command routine's command in a fresh checkout, then files what it printed and reports, or abandons the attempt. The attempt is running. Exit code 0 ran, 1 failed. */
+export async function routineCommand(ctx: Ctx, name: string): Promise<{ code: 0 | 1; out?: RoutineOutcome; error?: string }> {
+  const r = routineOf(ctx, name);
+  // A live marker: the hand-out leaves an attempt this process runs alone, whatever its age.
+  const other = ctx.store.claimLiveMarker({ routine: name }, 'routine');
+  if (other !== undefined) throw new UsageError(`routine ${name} already runs in another werk process${typeof other === 'number' ? ` (pid ${other})` : ''}`);
+  try {
+    let error: string | undefined;
+    let proposals: Extract<Awaited<ReturnType<typeof runRoutineCommand>>, { ok: true }>['proposals'] = [];
+    try {
+      const { checkout } = await routineCheckout(ctx, name);
+      const outcome = await runRoutineCommand(r, checkout, join(ctx.store.subjectDir({ routine: name }), 'routine.run.log'));
+      if (outcome.ok) proposals = outcome.proposals;
+      else error = outcome.error;
+    } catch (e) {
+      error = (e as Error).message;
+    }
+    if (error !== undefined) {
+      await failAttempt(ctx, name, error);
+      return { code: 1, error: `routine ${name} failed: ${error}` };
+    }
+    return await ctx.store.withLock({ routine: name }, async () => {
+      let out: { filed: number[]; skipped: Skipped[] };
+      try {
+        out = proposals.length ? await fileProposals(filingDeps(ctx), r, proposals) : { filed: [], skipped: [] };
+      } catch (e) {
+        const why = `filing failed: ${(e as Error).message}`;
+        await failAttempt(ctx, name, why);
+        return { code: 1 as const, error: `routine ${name} failed: ${why}` };
+      }
+      ctx.journal.append({ routine: name }, { kind: 'report', stage: 'routine', valid: true });
+      await endCheckout(ctx, name);
+      return { code: 0 as const, out: { routine: name, stage: 'routine' as const, ...out } };
+    });
+  } finally {
+    ctx.store.removeLiveMarker({ routine: name }, 'routine');
+  }
+}
+
+/** `werk routine run <name> --dry-run`: changes nothing. A command routine runs in a checkout (removed after) and says what it would file; an agent routine gives its prompt. */
+export async function routineDryRun(ctx: Ctx, name: string): Promise<{ prompt?: string; file?: { title: string; fp: string }[]; skipped?: Skipped[]; error?: string }> {
+  const r = routineOf(ctx, name);
+  if (r.off) throw new UsageError(`routine ${name} is off (${r.off})`);
+  await ctx.forge.fetchBase();
+  const base = await ctx.forge.diffBase();
+  if (r.agent !== undefined) {
+    try {
+      const context = await runContext(r.context, ctx.root, r.timeoutMs);
+      return { prompt: routinePrompt(ctx.root, r, { cwd: `<a fresh checkout of ${base}>`, base, resultFile: `<that checkout>/${EXCHANGE_DIR}/routine.result.json`, context, earlier: await earlierOf(ctx, name) }) };
+    } catch (e) {
+      if (e instanceof ContextFailure) return { error: e.message };
+      throw e;
+    }
+  }
+  const checkout = await ctx.forge.baseCheckout(ctx.root, base, { write: [], remove: [] });
+  try {
+    const outcome = await runRoutineCommand(r, checkout, undefined);
+    if (!outcome.ok) return { error: outcome.error };
+    const plan = await planFiling(filingDeps(ctx), r, outcome.proposals);
+    return { file: plan.file.map((p) => ({ title: p.title, fp: p.fp })), skipped: plan.skipped };
+  } finally {
+    await ctx.forge.removeBaseCheckout(ctx.root, checkout).catch(() => undefined);
+  }
+}
+
+// ── werk routines ──────────────────────────────────────────────────────────
+
+export interface RoutineRow {
+  name: string;
+  origin: Routine['origin'];
+  kind: 'agent' | 'command';
+  /** The agent profile of an agent routine. */
+  agent?: string;
+  every: string;
+  state: 'on' | 'off' | 'running';
+  /** Why a routine is off. */
+  reason?: string;
+  last_attempt: string | null;
+  due: boolean;
+  /** Its open issues. */
+  issues: number[];
+}
+
+/** One row per routine, sorted by name. `now` is for tests. */
+export async function routinesTable(ctx: Ctx, now = Date.now()): Promise<RoutineRow[]> {
+  const entries = ctx.journal.read();
+  const live = runningActions(entries);
+  const filed = new Map(ctx.routines.map((r) => [r.name, filedBy(entries, r.name)]));
+  const states = await ctx.source.states([...new Set([...filed.values()].flatMap((f) => f.map((x) => x.number)))]);
+  return ctx.routines.map((r): RoutineRow => {
+    const run = runningAttempt(live, r.name);
+    const running = run !== undefined && attemptRunning(Date.parse(run.at), r.timeoutMs, now, ctx.store.liveAgents({ routine: r.name }).length > 0);
+    const last = lastAttempt(entries, r.name);
+    return {
+      name: r.name,
+      origin: r.origin,
+      kind: r.agent !== undefined ? 'agent' : 'command',
+      ...(r.agent !== undefined ? { agent: r.agent } : {}),
+      every: r.every,
+      state: running ? 'running' : r.off ? 'off' : 'on',
+      ...(r.off && !running ? { reason: r.off } : {}),
+      last_attempt: last === undefined ? null : new Date(last).toISOString(),
+      due: !running && isDue(r, { ...(last !== undefined ? { last } : {}) }, now),
+      issues: [...new Set(filed.get(r.name)!.map((f) => f.number))].filter((n) => states.get(n)?.open).sort((a, b) => a - b),
+    };
+  });
+}
+
+/** The effective file of a routine, verbatim. */
+export function routineText(ctx: Ctx, name: string): string {
+  return routineOf(ctx, name).text;
 }
