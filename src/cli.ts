@@ -391,7 +391,7 @@ async function main(argv: string[]): Promise<number> {
         else {
           const table = [
             ['name', 'origin', 'kind', 'every', 'state', 'last attempt', 'due', 'open issues'],
-            ...rows.map((r) => [r.name, r.origin, r.kind === 'agent' ? `agent ${r.agent}` : 'command', r.every, r.state === 'off' ? `off: ${r.reason}` : r.state, r.last_attempt ? clock(r.last_attempt) : 'never', r.due ? 'yes' : 'no', r.issues.map((n) => issueRef(ctx.config.source, n)).join(', ') || '-']),
+            ...rows.map((r) => [r.name, r.origin, r.kind === 'agent' ? `agent ${r.agent}` : 'command', r.every, r.state === 'off' ? `off: ${r.reason}` : r.state, r.last_attempt ? clock(r.last_attempt) : 'never', r.due ? 'yes' : 'no', r.issues === null ? 'unknown' : r.issues.map((n) => issueRef(ctx.config.source, n)).join(', ') || '-']),
           ];
           const widths = table[0]!.map((_, i) => Math.max(...table.map((row) => row[i]!.length)));
           for (const row of table) console.log(row.map((c, i) => c.padEnd(widths[i]!)).join('  ').trimEnd());
