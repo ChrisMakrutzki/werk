@@ -72,13 +72,18 @@ function author(root: string): string {
   }
 }
 
-/** Opens `$VISUAL`, else `$EDITOR`, else `vi` on the issue file, then checks that the file still parses. */
-function edit(source: FilesSource, n: number): void {
-  const path = source.path(n);
+/** Opens `$VISUAL`, else `$EDITOR`, else `vi` on the file and waits; throws when the editor cannot start, exits non-zero or is killed. */
+export function openEditor(path: string): void {
   const editor = process.env.VISUAL || process.env.EDITOR || 'vi';
   const r = spawnSync('sh', ['-c', `${editor} "$1"`, 'sh', path], { stdio: 'inherit' });
   if (r.error) throw r.error;
   if (r.status !== 0) throw new Error(`editor exited with ${r.status ?? `signal ${r.signal}`}`);
+}
+
+/** Opens the editor on the issue file, then checks that the file still parses. */
+function edit(source: FilesSource, n: number): void {
+  const path = source.path(n);
+  openEditor(path);
   try {
     parseIssueFile(basename(path), readFileSync(path, 'utf8'));
   } catch (e) {

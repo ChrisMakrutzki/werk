@@ -1858,6 +1858,44 @@ async function resumeJob(ctx: Ctx, n: number, answer: string | undefined): Promi
   });
 }
 
+/** The path of the job's spec.md, the one `readSpec` and the `write-spec` effect use. */
+const specPath = (ctx: Ctx, n: number): string => join(ctx.store.jobDir(n), 'spec.md');
+
+/** Checks that a job can have its spec edited and returns it with the current spec text; throws a usage error otherwise. */
+function editableSpec(ctx: Ctx, n: number): { job: Job; current: string } {
+  const job = jobOrFail(ctx, n);
+  if (job.stage === 'done' || job.stage === 'rejected') throw new UsageError(`issue ${ref(ctx, n)} is in stage "${job.stage}"; its spec cannot be edited`);
+  const p = specPath(ctx, n);
+  // lstat, not exists: a dangling link is an entry, and reading it is refused with an error naming the path.
+  if (!lstatSync(p, { throwIfNoEntry: false })) throw new UsageError(`issue ${ref(ctx, n)} has no spec yet`);
+  return { job, current: readFileNoFollow(p) };
+}
+
+/** The job's current spec.md, for `werk spec edit` to hand to an editor. Same refusals as `editSpec`. */
+export function currentSpec(ctx: Ctx, n: number): string {
+  return editableSpec(ctx, n).current;
+}
+
+/**
+ * `werk spec edit`: replaces the job's spec.md with `markdown`, journals `spec-edited` and posts the new spec on the issue. The stage and
+ * the rest of the job stay as they are. The next prompt werk writes reads the new spec; a prompt already written is not rewritten.
+ */
+export async function editSpec(ctx: Ctx, n: number, markdown: string): Promise<{ issue: number; stage: Stage; path: string; changed: boolean }> {
+  return refusing(ctx, () => n, () =>
+    ctx.store.withLock({ issue: n }, async () => {
+      // The editor ran before the lock: check the job and its stage again.
+      const { job, current } = editableSpec(ctx, n);
+      const path = specPath(ctx, n);
+      if (markdown.trim() === '') throw new UsageError('the spec is empty; nothing changed');
+      if (markdown === current) return { issue: n, stage: job.stage, path, changed: false };
+      writeFileNoFollow(path, markdown);
+      ctx.journal.append({ issue: n }, { kind: 'spec-edited', path });
+      await ctx.source.comment(n, `**werk** · spec edited with \`werk spec edit\`; this replaces the earlier spec.\n\n${markdown}`);
+      return { issue: n, stage: job.stage, path, changed: true };
+    }),
+  );
+}
+
 export async function drop(ctx: Ctx, n: number, dryRun: boolean): Promise<{ issue: number; dry_run: boolean; steps: string[] }> {
   return refusing(ctx, () => n, () => dropJob(ctx, n, dryRun));
 }
