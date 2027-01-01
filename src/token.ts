@@ -21,6 +21,11 @@ export function tokenStorePath(env: NodeJS.ProcessEnv): string {
   return join(base, 'werk', 'claude-token');
 }
 
+/** The opened store is safe to read: a regular file owned by `uid` with no bits outside 0600 (0400 passes too). */
+export function safeStore(st: { isFile(): boolean; uid: number; mode: number }, uid: number): boolean {
+  return st.isFile() && st.uid === uid && (st.mode & 0o177) === 0;
+}
+
 /** The store's token, or undefined when there is none. Opens without following a link and checks the descriptor it read. */
 function readStore(path: string): string | undefined {
   let fd: number;
@@ -34,7 +39,7 @@ function readStore(path: string): string | undefined {
   }
   try {
     const st = fstatSync(fd);
-    if (!st.isFile() || st.uid !== process.getuid!() || (st.mode & 0o177) !== 0) throw new TokenStoreError(unsafe(path));
+    if (!safeStore(st, process.getuid!())) throw new TokenStoreError(unsafe(path));
     const token = readFileSync(fd, 'utf8').replace(/\r?\n$/, '');
     if (!token) return undefined;
     if (/\s/.test(token)) throw new TokenStoreError(`${path} does not hold a single-line token; run werk login again`);
