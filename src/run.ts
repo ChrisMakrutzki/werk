@@ -18,6 +18,7 @@ import { isIssue, isRoutine, type Subject, subjectKey, subjectLabel } from './su
 import { issueRef, type Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
+import { claimDriver, describeDriver, releaseDriver, touchDriver } from './driver.js';
 import { parseResult, parseRoutineResult, type ResultStage } from './results.js';
 import { describeRoutineReport, type Skipped } from './routines.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
@@ -670,7 +671,25 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
   return { running, handled, givenUp, stops, starts, removeUsed, launch, start, modelPlan, rerun, finishAgent };
 }
 
+/** Runs the driver loop holding the driver lock (`.werk/state/driver.json`): a live driver already working the project refuses it (exit 2). */
 export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
+  const ref = (n: number) => refOf(ctx, n);
+  const claim = claimDriver(ctx.store, 'run', { ...(opts.only !== undefined ? { only: opts.only } : {}) });
+  if (!claim.ok) {
+    const message = `another driver works this project: ${describeDriver(claim.holder, ref)}; run one driver per project at a time${claim.holder.mode === 'session' ? ' (werk driver release, once that session has ended)' : ''}`;
+    if (opts.json) console.log(JSON.stringify({ error: message }));
+    else console.error(`werk: ${message}`);
+    return 2;
+  }
+  if (claim.replaced) say(`took over the driver lock of ${describeDriver(claim.replaced, ref)}`);
+  try {
+    return await runLoop(ctx, opts);
+  } finally {
+    releaseDriver(ctx.store, 'run');
+  }
+}
+
+async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   const startedAt = Date.now();
   const { only, once = false, json = false, noRoutines = false } = opts;
   const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
@@ -776,6 +795,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
       let actions: Action[];
       try {
         actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines, runStart: startedAt });
+        touchDriver(ctx.store, 'run');
       } catch (e) {
         fail((e as Error).message, errorCode(e));
         break;

@@ -42,7 +42,7 @@ A person steps in at four points:
 
 ### Drivers
 
-A driver runs the loop: it asks `werk next` for actions, starts each one, and reports each result. There are two, and they work against the same state, so a job one started is picked up by the other. Run one driver per project at a time.
+A driver runs the loop: it asks `werk next` for actions, starts each one, and reports each result. There are two, and they work against the same state, so a job one started is picked up by the other. One driver works a project at a time: a driver lock makes a second one refuse to start.
 
 - `/werk` is a skill in a Claude Code session. It runs agents as the session's own subagents and shows you a blocked job in the session. Use it when you are at the keyboard.
 - `werk run` is werk's own code, with no session. Use it unattended, from cron or as a service. For model profiles it needs `[run] model_command`, the command line it starts an agent with.
@@ -111,6 +111,7 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 |---|---|
 | `werk doctor` | checks the config, profiles, check command, `gh` auth, repo and board, and names every failure |
 | `werk run [--only <issue>] [--once]` | runs the driver loop without an agent session |
+| `werk driver status\|claim\|release` | who drives the project (the driver lock); `claim`/`release` for a session driver |
 | `werk status [--all]` | jobs in progress: stage, PR, and what each waits for |
 | `werk log [<issue>] [--stats]` | the journal, oldest first; `--stats` sums time, gate runs, review rounds and tokens, and recurring findings and repeated failures |
 | `werk logs [-f] <issue>` | the readable live log of a model agent |

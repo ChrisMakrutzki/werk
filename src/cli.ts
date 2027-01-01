@@ -6,11 +6,12 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
+import { claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, touchDriver } from './driver.js';
 import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js';
 import { gitEnv } from './git.js';
 import * as engine from './engine.js';
 import { UsageError } from './engine.js';
-import { clock, describe, type JournalEntry } from './journal.js';
+import { clock, describe, type JournalEntry, runningActions } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
@@ -36,7 +37,10 @@ Commands:
                                            reconcile, claim ready issues, print ready actions; with none left, the due routines (not with --only or --no-routines);
                                            --run-start: when your run began (an ISO time), so [routines] per_run counts what it started
   run [--only <issue>] [--once] [--no-routines]
-                                           drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass, no routines
+                                           drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass, no routines;
+                                           holds the driver lock, and refuses while another driver works the project
+  driver status|claim [--force]|release    the driver lock (.werk/state/driver.json): who drives the project, since when, last seen;
+                                           claim/release: for a session driver (/werk loop) at the start and end of its loop; --force replaces a live holder
   routines [show <name>]                   the routines: origin, kind, every, state, last attempt, due, open issues; show: the effective file
   routine run <name> [--dry-run]           run one routine now, ignoring when it is due; --dry-run: change nothing, say what it would file (an agent routine: its prompt)
   agent <subject> [--reviewer <name>]      run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
@@ -302,6 +306,7 @@ async function main(argv: string[]): Promise<number> {
         'status-field': { type: 'string' },
         as: { type: 'string' },
         'no-edit': { type: 'boolean' },
+        force: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -374,8 +379,14 @@ async function main(argv: string[]): Promise<number> {
     if (cmd === 'issue') return await runIssue(root, loadConfig(root), positionals, values, json);
     const ctx = engine.makeCtx(root, loadConfig(root));
     let out: unknown;
+    // A session driver's commands keep its lock fresh.
+    if (cmd === 'next' || cmd === 'started' || cmd === 'report') touchDriver(ctx.store, 'session');
     switch (cmd) {
+      case 'driver':
+        return driverCommand(ctx, positionals, values.force ?? false, json);
       case 'next': {
+        const other = otherDriver(ctx.store);
+        if (other?.mode === 'run') throw new UsageError(`${describeDriver(other, (n) => issueRef(ctx.config.source, n))} drives this project; run one driver per project at a time`);
         out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only), undefined, { routines: !values['no-routines'], ...(values['run-start'] !== undefined ? { runStart: runStartArg(values['run-start'])! } : {}) }), ctx.config, root);
         break;
       }
@@ -532,6 +543,8 @@ async function main(argv: string[]): Promise<number> {
       }
       const due = engine.dueRoutines(ctx);
       if (due.length) console.log(`routines: ${due.length} due (${due.join(', ')})`);
+      const driver = readDriver(ctx.store);
+      if (driver) console.log(`driver: ${describeDriver(driver, (n) => issueRef(ctx.config.source, n))}`);
     }
     return 0;
   } catch (e) {
@@ -541,6 +554,37 @@ async function main(argv: string[]): Promise<number> {
     else console.error(`werk: ${message}`);
     return usage ? 2 : 1;
   }
+}
+
+/** `werk driver status|claim|release`. */
+function driverCommand(ctx: engine.Ctx, positionals: string[], force: boolean, json: boolean): number {
+  const ref = (n: number) => issueRef(ctx.config.source, n);
+  const sub = positionals[1];
+  if (positionals.length > 2 || (sub !== 'status' && sub !== 'claim' && sub !== 'release')) throw new UsageError('usage: werk driver status|claim [--force]|release');
+  if (force && sub !== 'claim') throw new UsageError('--force goes with werk driver claim');
+  if (sub === 'status') {
+    const lock = readDriver(ctx.store);
+    // A killed driver's agents never reported: they only count as running while a driver is live.
+    const running = !lock || !driverLive(lock) ? [] : [...runningActions(ctx.journal.read()).values()].map((e) => `${subjectLabel(entrySubject(e), ctx.config.source)} ${e.stage}${e.reviewer ? ` ${e.reviewer}` : ''}`);
+    if (json) console.log(JSON.stringify({ driver: lock ? { ...lock, live: driverLive(lock) } : null, running }, null, 2));
+    else {
+      console.log(lock ? describeDriver(lock, ref) : 'no driver');
+      if (running.length) console.log(`running: ${running.join(', ')}`);
+    }
+    return 0;
+  }
+  if (sub === 'claim') {
+    const claim = claimDriver(ctx.store, 'session', { force });
+    if (!claim.ok) throw new UsageError(`${describeDriver(claim.holder, ref)} drives this project; run one driver per project at a time${claim.holder.mode === 'session' ? ' (--force replaces it, once that session has ended)' : ''}`);
+    const out = { claimed: true, ...(claim.replaced ? { replaced: claim.replaced } : {}) };
+    if (json) console.log(JSON.stringify(out, null, 2));
+    else console.log(`driver lock claimed for this session${claim.replaced ? `; replaced ${describeDriver(claim.replaced, ref)}` : ''}`);
+    return 0;
+  }
+  const released = releaseDriver(ctx.store, 'session');
+  if (json) console.log(JSON.stringify({ released }, null, 2));
+  else console.log(released ? 'driver lock released' : 'no session holds the driver lock');
+  return 0;
 }
 
 function print(cmd: string, out: unknown, json: boolean, source: { kind: string }): void {

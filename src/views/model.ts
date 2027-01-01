@@ -4,6 +4,7 @@
 import { lstatSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { Config } from '../config.js';
+import type { DriverLock } from '../driver.js';
 import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
 import { readFileNoFollow } from '../exec.js';
 import { type IssueEntry, isIssueEntry, type JournalEntry, type StartedEntry } from '../journal.js';
@@ -56,10 +57,12 @@ export interface Snapshot {
   jobs: Job[];
   entries: JournalEntry[];
   now: number;
+  /** The driver lock, when there is one, and whether its driver still runs. */
+  driver?: DriverLock & { live: boolean };
 }
 
-export function snapshot(root: string, config: Config, jobs: Job[], entries: JournalEntry[], now = Date.now()): Snapshot {
-  return { root, project: basename(root), config, jobs, entries, now };
+export function snapshot(root: string, config: Config, jobs: Job[], entries: JournalEntry[], now = Date.now(), driver?: DriverLock & { live: boolean }): Snapshot {
+  return { root, project: basename(root), config, jobs, entries, now, ...(driver ? { driver } : {}) };
 }
 
 export interface JobRow {

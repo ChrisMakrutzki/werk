@@ -5,6 +5,7 @@ import { closeSync, constants, type FSWatcher, fstatSync, openSync, readSync, wa
 import { join } from 'node:path';
 import { loadConfig } from '../config.js';
 import { makeCtx, resolveRunner, routineStats } from '../engine.js';
+import { driverLive, readDriver } from '../driver.js';
 import { Journal } from '../journal.js';
 import { StateStore } from '../state.js';
 import { lastTool } from '../stream.js';
@@ -49,7 +50,10 @@ export function startLive(root: string, redraw: () => void, ctx = makeCtx(root, 
   const config = ctx.config;
   const store = new StateStore(root);
   const journal = new Journal(root);
-  const load = () => snapshot(root, config, store.all(), journal.read());
+  const load = () => {
+    const driver = readDriver(store);
+    return snapshot(root, config, store.all(), journal.read(), Date.now(), driver ? { ...driver, live: driverLive(driver) } : undefined);
+  };
   const timers: NodeJS.Timeout[] = [];
   let watcher: FSWatcher | undefined;
   const project: LiveProject = {

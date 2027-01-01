@@ -19,10 +19,10 @@ snapshot.setResolveSnapshotPath((file) => fileURLToPath(new URL(`../../test/${fi
 const roots: string[] = [];
 after(() => roots.forEach((r) => rmSync(r, { recursive: true, force: true })));
 
-function dashboard(columns = 120, rows = 34) {
+function dashboard(columns = 120, rows = 34, driver?: NonNullable<ReturnType<typeof fixtureProject>['snap']['driver']>) {
   const { snap, live, root } = fixtureProject();
   roots.push(root);
-  const model = { snap, live };
+  const model = { snap: driver ? { ...snap, driver } : snap, live };
   const ui = newUi();
   const calls: string[] = [];
   const actions: DashActions = {
@@ -51,6 +51,14 @@ describe('dashboard', () => {
 
   it('renders at 80 columns', (t) => {
     t.assert.snapshot(dashboard(80, 30).app.screen());
+  });
+
+  it('names the driver in the header while there is a driver lock', () => {
+    assert.doesNotMatch(dashboard().app.screen()[0]!, /werk run|session|driver gone/, 'nothing without a lock');
+    const lock = { mode: 'run' as const, pid: 123, started: '2026-12-12T10:00:00Z', seen: '2026-12-12T10:05:00Z' };
+    assert.match(dashboard(120, 34, { ...lock, live: true }).app.screen()[0]!, /^ werk  sandbox  ▶ werk run /);
+    assert.match(dashboard(120, 34, { ...lock, live: false }).app.screen()[0]!, /^ werk  sandbox  driver gone /);
+    assert.match(dashboard(120, 34, { ...lock, mode: 'session', live: true }).app.screen()[0]!, /^ werk  sandbox  ▶ session /);
   });
 
   it('colours each row by who acts next', () => {

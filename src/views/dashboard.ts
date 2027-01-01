@@ -295,6 +295,9 @@ export function drawProjectHeader(frame: Frame, rect: Rect, model: DashModel): v
 function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], agents: RunningAgent[]): void {
   let x = text(frame, rect.x, rect.y, ' werk ', { ...ACTOR_STYLE.werk, bold: true, inverse: true });
   x = text(frame, x + 1, rect.y, model.snap.project, { bold: true });
+  // Who drives the project: shown only while there is a driver lock.
+  const driver = model.snap.driver;
+  if (driver) x = text(frame, x + 2, rect.y, driver.live ? `▶ ${driver.mode === 'run' ? 'werk run' : 'session'}` : 'driver gone', driver.live ? ACTOR_STYLE.werk : frame.theme.warning, rect);
   const narrow = rect.columns < 100;
   const counts: [number, string][] = [
     [rows.filter((r) => r.actor !== 'none').length, 'jobs'],
