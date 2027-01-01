@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
-import { agentInJobContainer, buildSandbox, type Config, type Profile, profileFor, usesSandbox } from './config.js';
+import { agentInJobContainer, buildSandbox, type Config, ConfigError, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
 import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
@@ -16,7 +16,7 @@ import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, tr
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
-import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
+import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, routineProfile, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
 import { holdGlobs, intakeFlagsLine, mergePolicy, reviewerProfile, routeReviewers, werkMerges } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore, withPidLock } from './state.js';
@@ -1883,10 +1883,17 @@ async function endCheckout(ctx: Ctx, name: string): Promise<void> {
   writeAttempt(file, rest);
 }
 
+/** The profile a routine's `agent` resolves to (`agent: review` may fall back to the code reviewer's); a ConfigError for an unknown name. */
+function routineProfileOf(ctx: Ctx, agent: string): { name: string; profile: Profile } {
+  const p = routineProfile(ctx.config, agent);
+  if (!p) throw new ConfigError(`no agent profile named "${agent}"`);
+  return p;
+}
+
 function startedFor(ctx: Ctx, r: Routine, attempt: string): Extract<JournalEvent, { kind: 'started' }> {
   if (r.agent === undefined) return { kind: 'started', stage: 'routine', attempt, command: firstWord(r.command!) };
-  const p = profileFor(ctx.config, r.agent);
-  return { kind: 'started', stage: 'routine', attempt, profile: r.agent, ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }) };
+  const { name, profile: p } = routineProfileOf(ctx, r.agent);
+  return { kind: 'started', stage: 'routine', attempt, profile: name, ...(p.model !== undefined ? { model: p.model } : { command: firstWord(p.command!) }) };
 }
 
 /** Writes the attempt record, then journals `started`: the attempt is running from here. Returns its id. */
@@ -1927,7 +1934,8 @@ function routineAgentAction(ctx: Ctx, r: Routine, checkout: string): Action {
   const prompt_file = ctx.store.promptFile(subject, 'routine', undefined, checkout);
   const result_file = ctx.store.resultFile(subject, 'routine', undefined, checkout);
   const vars = { prompt_file, result_file, worktree: checkout, job_dir: ctx.store.exchangeDir(subject, checkout), usage_file: ctx.store.usageFile(subject, 'routine', undefined, checkout) };
-  return { subject, stage: 'routine', kind: 'agent', agent: agentSpec(r.agent!, profileFor(ctx.config, r.agent!), vars, null), worktree: checkout, cwd: checkout, prompt_file, result_file, session: null, return: null, runner: ctx.runner };
+  const { name, profile } = routineProfileOf(ctx, r.agent!);
+  return { subject, stage: 'routine', kind: 'agent', agent: agentSpec(name, profile, vars, null), worktree: checkout, cwd: checkout, prompt_file, result_file, session: null, return: null, runner: ctx.runner };
 }
 
 /** The earlier issues of a routine for its prompt, with their states from the source. */
@@ -2027,9 +2035,9 @@ async function routineAgentActionFor(ctx: Ctx, name: string, reviewer?: string):
   if (reviewer) throw new UsageError(`--reviewer only applies to the review stage; routine ${name} runs one agent`);
   const r = routineOf(ctx, name);
   if (r.agent === undefined) throw new UsageError(`routine ${name} is a command routine: it runs no agent`);
-  const p = profileFor(ctx.config, r.agent);
-  if (p.sandbox === undefined) throw new UsageError(`profile "${r.agent}" has no sandbox; a driver runs it itself`);
-  if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(r.agent, p.model));
+  const { name: profile, profile: p } = routineProfileOf(ctx, r.agent);
+  if (p.sandbox === undefined) throw new UsageError(`profile "${profile}" has no sandbox; a driver runs it itself`);
+  if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(profile, p.model));
   const { rec } = runningRoutine(ctx, name);
   if (!rec.checkout) throw new UsageError(`routine ${name}: the running attempt has no checkout`);
   const a = routineAgentAction(ctx, r, rec.checkout);
@@ -2131,8 +2139,8 @@ export async function routineBegin(ctx: Ctx, name: string, opts: { attempt?: str
   const r = routineOf(ctx, name);
   if (r.off) throw new UsageError(`routine ${name} is off (${r.off})`);
   if (r.agent !== undefined) {
-    const p = profileFor(ctx.config, r.agent);
-    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(r.agent, p.model));
+    const { name: profile, profile: p } = routineProfileOf(ctx, r.agent);
+    if (p.model !== undefined && ctx.config.run.model_command === undefined) throw new UsageError(modelCommandMissing(profile, p.model));
   }
   if (opts.attempt !== undefined) {
     const run = runningAttempt(runningActions(ctx.journal.read()), name);

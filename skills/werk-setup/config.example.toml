@@ -103,7 +103,7 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # issues now and then, and werk files them in the Backlog. They run when no issue needs an action. Usually set in config.local.toml.
 # enabled = true                     # default true; false: no routine runs
 # per_run = 1                        # default 1; routines started per run (0: none)
-# enable  = []                       # built-in routines to switch on (they are off until listed)
+# enable  = []                       # built-in routines to switch on (they are off until listed), e.g. ["tune"]
 # disabled = []                      # routines to switch off, by name
 
 [run]

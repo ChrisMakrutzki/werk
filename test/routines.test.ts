@@ -25,10 +25,12 @@ import {
   isDue,
   issueBody,
   lastOutcome,
+  lastRun,
   loadRoutines,
   parseProposalLines,
   parseRoutineFile,
   routinePrompt,
+  routineProfile,
   runContext,
   runLimited,
   sanitizeProposal,
@@ -36,7 +38,7 @@ import {
 } from '../src/routines.js';
 import { routinesCheck } from '../src/doctor.js';
 import { type RoutineStat, routinesLine } from '../src/stats.js';
-import { config } from './helpers.js';
+import { BASE_CONFIG, config } from './helpers.js';
 
 const parse = (text: string, name = 'x') => parseRoutineFile(name, `.werk/routines/${name}.md`, `/x/${name}.md`, text);
 const agent = (front = '', body = 'Look around.\n') => `---\nevery: 7d\nagent: fast\n${front}---\n${body}`;
@@ -97,6 +99,73 @@ describe('a routine file', () => {
 
   it('names the file when there is no frontmatter', () => {
     assert.throws(() => parse('just text\n'), /\.werk\/routines\/x\.md: no frontmatter/);
+  });
+});
+
+describe('the shipped tune routine', () => {
+  it('has the frontmatter the spec names', () => {
+    const file = fileURLToPath(new URL('../../routines/tune.md', import.meta.url));
+    const r = parseRoutineFile('tune', 'routines/tune.md (built-in)', file, readFileSync(file, 'utf8'), 'built-in');
+    assert.deepEqual([r.every, r.agent, r.labels, r.max_issues, r.max_open], ['2w', 'review', ['enhancement'], 5, 5]);
+    assert.deepEqual(r.context, ['werk log --stats --json --since last-routine:tune']);
+    assert.match(r.body, /never proposes changes to werk/);
+    assert.match(r.body, /`stage` is `done`/);
+  });
+});
+
+describe('lastRun', () => {
+  const at = (n: number) => new Date(Date.UTC(2026, 0, 1, 0, n)).toISOString();
+  const started = (n: number, routine = 'tune'): JournalEntry => ({ at: at(n), routine, kind: 'started', stage: 'routine' });
+  const report = (n: number, valid = true, routine = 'tune'): JournalEntry => ({ at: at(n), routine, kind: 'report', stage: 'routine', valid });
+  const abandoned = (n: number): JournalEntry => ({ at: at(n), routine: 'tune', kind: 'abandoned', stage: 'routine', error: 'x' });
+
+  it('is undefined for a routine that never ran', () => {
+    assert.equal(lastRun([], 'tune'), undefined);
+    assert.equal(lastRun([started(1)], 'tune'), undefined);
+  });
+
+  it('is the started time of the attempt with a valid report', () => {
+    assert.equal(lastRun([started(1), report(3)], 'tune'), Date.parse(at(1)));
+    assert.equal(lastRun([started(1), report(2), started(5), report(7)], 'tune'), Date.parse(at(5)));
+  });
+
+  it('skips a newer attempt that was abandoned, and one that is running', () => {
+    assert.equal(lastRun([started(1), report(2), started(5), abandoned(6)], 'tune'), Date.parse(at(1)));
+    assert.equal(lastRun([started(1), report(2), started(5)], 'tune'), Date.parse(at(1)));
+  });
+
+  it('ignores an invalid report and the entries of other routines', () => {
+    assert.equal(lastRun([started(1), report(2, false)], 'tune'), undefined);
+    assert.equal(lastRun([started(1), report(2), started(5, 'other'), report(6, true, 'other')], 'tune'), Date.parse(at(1)));
+    assert.equal(lastRun([started(1, 'other'), report(2, true, 'other')], 'tune'), undefined);
+  });
+});
+
+describe('routineProfile', () => {
+  it('prefers a profile of that name, and lets review fall back to the code reviewer\'s agent', () => {
+    const base = config();
+    const code = base.reviewers.find((r) => r.name === 'code')!.agent!;
+    assert.ok(!Object.hasOwn(base.agents, 'review'));
+    const fallback = routineProfile(base, 'review')!;
+    assert.deepEqual([fallback.name, fallback.profile], [code, base.agents[code]]);
+    const own = config({ agents: { ...BASE_CONFIG.agents, review: { model: 'm-own' } } });
+    assert.deepEqual(routineProfile(own, 'review'), { name: 'review', profile: own.agents.review });
+  });
+
+  it('knows no other fallback', () => {
+    assert.equal(routineProfile(config(), 'ghost'), undefined);
+    assert.equal(routineProfile(config(), 'stage:review'), undefined);
+  });
+
+  it('lets an on routine with agent: review load without a review profile', () => {
+    const root = mkdtempSync(join(tmpdir(), 'werk-routines-'));
+    try {
+      mkdirSync(join(root, '.werk', 'routines'), { recursive: true });
+      writeFileSync(join(root, '.werk', 'routines', 'a.md'), agent().replace('agent: fast', 'agent: review'));
+      assert.deepEqual(collectRoutines(root, config(), join(root, 'none')).problems, []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
 

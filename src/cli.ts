@@ -15,7 +15,7 @@ import { TransitionError } from './machine.js';
 import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
 import { runIssue } from './issues.js';
 import { issueRef, parseIssueRef } from './types.js';
-import { describeRoutineReport } from './routines.js';
+import { describeRoutineReport, lastRun } from './routines.js';
 import { run, runAgent, runRoutine } from './run.js';
 import { describeStats, type LaterFixes, stats } from './stats.js';
 import { removeToken, tokenStorePath, writeToken } from './token.js';
@@ -45,13 +45,14 @@ Commands:
                                            the driver started an agent action; journals it, and werk next leaves its prompt alone
   gate <issue>                             run the gate in the job's worktree and transition
   check <issue> --reviewer <name>          run a check reviewer's command in the job's worktree and report its review
-  status [--all] [--since <duration|time>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
-                                           --since: only jobs with a journal entry at or after that time
+  status [--all] [--since <duration|time|last-routine:<name>>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
+                                           --since: only jobs with a journal entry at or after that time (last-routine:<name>: when that routine last ran)
   resume <issue> [--answer <text>]         take a job out of needs-human; --answer: the person's answer to the question a builder stopped with (a job that left build)
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
-  log [<subject>] [--since <duration|time>] [--stats]
+  log [<subject>] [--since <duration|time|last-routine:<name>>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
-                                           --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset;
+                                           --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset,
+                                           or last-routine:<name>: when that routine last ran to a valid report (everything if it never did);
                                            --stats: time per stage, gate runs and review rounds per job, merges per day, merged jobs by rounds and gate runs and whether they needed a later fix
   logs [-f|--follow] <subject> [--stage <key>]
                                            the readable live log werk run or werk agent wrote for a model agent; key: intake, spec, build or review.<reviewer>
@@ -148,7 +149,15 @@ async function readTokenInput(): Promise<string> {
   });
 }
 
-function cutoffArg(raw: string): number {
+const LAST_ROUTINE = /^last-routine:(.*)$/s;
+
+function cutoffArg(raw: string, ctx: engine.Ctx): number {
+  const m = LAST_ROUTINE.exec(raw);
+  if (m) {
+    const name = m[1]!;
+    if (!ctx.routines.some((r) => r.name === name)) throw new UsageError(`--since last-routine:${name}: no routine "${name}"`);
+    return lastRun(ctx.journal.read(), name) ?? 0;
+  }
   const t = sinceMs(raw);
   if (t === null) throw new UsageError(SINCE_HELP);
   return t;
@@ -448,7 +457,7 @@ async function main(argv: string[]): Promise<number> {
       case 'log': {
         const subject = positionals[1] === undefined ? undefined : subjectArg(positionals, cmd);
         const key = subject && subjectKey(subject);
-        const from = values.since === undefined ? 0 : cutoffArg(values.since);
+        const from = values.since === undefined ? 0 : cutoffArg(values.since, ctx);
         const entries = ctx.journal.read().filter((e) => (key === undefined || subjectKey(entrySubject(e)) === key) && Date.parse(e.at) >= from);
         if (values.stats) {
           const done = entries.filter((e) => e.kind === 'transition' && e.to === 'done').map((e) => e.at).sort();
@@ -471,7 +480,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       }
       case 'status':
-        out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since));
+        out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since, ctx));
         break;
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd), values.answer);

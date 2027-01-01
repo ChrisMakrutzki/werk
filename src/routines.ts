@@ -8,7 +8,7 @@ import { closeSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileS
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { type Config, ConfigError, durationMs } from './config.js';
+import { type Config, ConfigError, durationMs, type Profile } from './config.js';
 import { openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { readBlock } from './files.js';
 import { actionKey, type Journal, type JournalEntry, type StartedEntry } from './journal.js';
@@ -193,7 +193,7 @@ export function collectRoutines(root: string, config: Config, shippedDir = shipp
     const off: OffReason | undefined = !config.routines.enabled ? 'routines disabled' : r.origin === 'built-in' && !enable.includes(r.name) ? 'not enabled' : !r.enabled ? 'enabled: false' : disabled.includes(r.name) ? 'disabled in config' : undefined;
     if (off) r.off = off;
     else {
-      if (r.agent !== undefined && !Object.hasOwn(config.agents, r.agent)) problems.push(`${r.shown}: agent: no agent profile named "${r.agent}"`);
+      if (r.agent !== undefined && routineProfile(config, r.agent) === undefined) problems.push(`${r.shown}: agent: no agent profile named "${r.agent}"`);
       if (config.source.kind === 'github-project' && config.source.backlog === undefined) problems.push(`${r.shown}: routines file their proposals into the Backlog: set source.backlog to a status option of the board`);
     }
   }
@@ -205,6 +205,17 @@ export function loadRoutines(root: string, config: Config, shippedDir?: string):
   const { routines, problems } = collectRoutines(root, config, shippedDir);
   if (problems.length) throw new ConfigError(`routines are invalid:\n${problems.map((p) => `  ${p}`).join('\n')}`);
   return routines;
+}
+
+/**
+ * The profile an agent routine's `agent` names: the config's profile of that name; else, for `review`, the profile of the `code`
+ * reviewer's `agent`. Undefined for any other unknown name. `name` is the profile's own name.
+ */
+export function routineProfile(config: Pick<Config, 'agents' | 'reviewers'>, agent: string): { name: string; profile: Profile } | undefined {
+  if (Object.hasOwn(config.agents, agent)) return { name: agent, profile: config.agents[agent]! };
+  if (agent !== 'review') return undefined;
+  const name = config.reviewers.find((r) => r.name === 'code')?.agent;
+  return name !== undefined && Object.hasOwn(config.agents, name) ? { name, profile: config.agents[name]! } : undefined;
 }
 
 // ── attempts and due ───────────────────────────────────────────────────────
@@ -237,6 +248,21 @@ export function writeAttempt(file: string, record: AttemptRecord): void {
 export function lastAttempt(entries: JournalEntry[], name: string): number | undefined {
   const e = entries.findLast((x) => x.routine === name && x.kind === 'started' && x.stage === 'routine');
   return e ? Date.parse(e.at) : undefined;
+}
+
+/**
+ * When the routine last ran to a valid report (epoch ms of that attempt's `started` line), if ever: the newest `started` line with a valid
+ * `report` of the routine after it and before its next `started` line. A running, failed or abandoned attempt does not count.
+ */
+export function lastRun(entries: JournalEntry[], name: string): number | undefined {
+  let start: string | undefined;
+  let ran: string | undefined;
+  for (const e of entries) {
+    if (e.routine !== name) continue;
+    if (e.kind === 'started' && e.stage === 'routine') start = e.at;
+    else if (e.kind === 'report' && e.valid && start !== undefined) ran = start;
+  }
+  return ran === undefined ? undefined : Date.parse(ran);
 }
 
 /** How a routine's newest attempt went: `running` is only "no report and not abandoned yet"; whether it still runs depends on the clock (`attemptRunning`). */
