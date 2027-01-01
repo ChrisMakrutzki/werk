@@ -2242,8 +2242,8 @@ export interface RoutineRow {
   reason?: string;
   last_attempt: string | null;
   due: boolean;
-  /** Its open issues. */
-  issues: number[];
+  /** Its open issues; null when the source lookup failed. */
+  issues: number[] | null;
 }
 
 /** A routine's state without the source: what the journal and the live agents say. */
@@ -2300,12 +2300,8 @@ async function openIssues(ctx: Ctx, entries: JournalEntry[]): Promise<Map<string
 /** One row per routine, sorted by name. `now` is for tests. */
 export async function routinesTable(ctx: Ctx, now = Date.now()): Promise<RoutineRow[]> {
   const entries = ctx.journal.read();
-  const filed = new Map(ctx.routines.map((r) => [r.name, filedBy(entries, r.name)]));
-  const states = await ctx.source.states([...new Set([...filed.values()].flatMap((f) => f.map((x) => x.number)))]);
-  return routineStates(ctx, now).map(({ last: _l, outcome: _o, ...row }): RoutineRow => ({
-    ...row,
-    issues: [...new Set(filed.get(row.name)!.map((f) => f.number))].filter((n) => states.get(n)?.open).sort((a, b) => a - b),
-  }));
+  const open = await openIssues(ctx, entries);
+  return routineStates(ctx, now).map(({ last: _l, outcome: _o, ...row }): RoutineRow => ({ ...row, issues: open.get(row.name) ?? null }));
 }
 
 /** The routines `werk log --stats` and the dashboard show: every routine that is on, and every off one with an attempt; one `states` call, `open: null` when it fails. */

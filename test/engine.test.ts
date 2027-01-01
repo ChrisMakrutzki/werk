@@ -5,8 +5,9 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, findingAddressed, findingEntry, makeCtx, next, sandboxedAsExec, type Ctx } from '../src/engine.js';
+import { type Action, advance, findingAddressed, findingEntry, makeCtx, next, routinesTable, routineStats, sandboxedAsExec, type Ctx } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
+import type { Routine } from '../src/routines.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
 
@@ -351,5 +352,25 @@ describe('sandboxedAsExec', () => {
     const gate = act({ stage: 'gate', kind: 'exec', agent: undefined, command: 'werk -C /r gate 7' });
     const input = [plain, gate];
     assert.deepEqual(sandboxedAsExec(input, withRun('stub'), '/r'), input);
+  });
+});
+
+describe('routinesTable and routineStats', () => {
+  const routine: Routine = { name: 'deps', origin: 'project', file: '/x/deps.md', shown: 'deps.md', text: '', every: '1d', everyMs: 86_400_000, agent: 'fast', labels: [], max_issues: 1, max_open: 5, timeout: '10m', timeoutMs: 600_000, context: [], enabled: true, body: 'b' };
+
+  it('agree on the open issues, and both report unknown when states throws', async () => {
+    const ctx: Ctx = makeCtx(root, config(), [routine]);
+    for (const number of [3, 5, 5]) ctx.journal.append({ routine: 'deps' }, { kind: 'filed', fp: `fp${number}`, number, title: `T${number}` });
+    let calls = 0;
+    ctx.source.states = async (ns) => (calls++, new Map(ns.map((n) => [n, { open: n === 3 }])) as never);
+    const now = Date.now();
+    assert.deepEqual((await routinesTable(ctx, now))[0]!.issues, [3]);
+    assert.deepEqual((await routineStats(ctx, now))[0]!.open, [3]);
+    assert.equal(calls, 2);
+    ctx.source.states = async () => {
+      throw new Error('down');
+    };
+    assert.equal((await routinesTable(ctx, now))[0]!.issues, null);
+    assert.equal((await routineStats(ctx, now))[0]!.open, null);
   });
 });
