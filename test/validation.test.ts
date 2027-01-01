@@ -1233,3 +1233,22 @@ describe('sandboxes', () => {
     });
   });
 });
+
+describe('durations with d and w, and the [routines] table', () => {
+  it('takes d and w in sinceMs and in duration keys', () => {
+    const now = Date.UTC(2026, 11, 31);
+    assert.equal(sinceMs('2d', now), now - 2 * 86400e3);
+    assert.equal(sinceMs('1w', now), now - 7 * 86400e3);
+    assert.equal(parseConfig({ ...BASE_CONFIG, gate: { command: 'true', timeout: '1d' } }).gate.timeout, 86400e3);
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, gate: { command: 'true', timeout: '1y' } }), /duration like "90s", "20m", "1h", "2d" or "1w"/);
+  });
+
+  it('defaults [routines] and refuses unknown keys and a negative per_run', () => {
+    const c = parseConfig(BASE_CONFIG);
+    assert.deepEqual(c.routines, { enabled: true, per_run: 1, enable: [], disabled: [] });
+    assert.equal(parseConfig({ ...BASE_CONFIG, routines: { per_run: 0 } }).routines.per_run, 0);
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { per_run: -1 } }), /per_run/);
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { every: '1d' } }), /routines/);
+    assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { enable: 'x' } }), /enable/);
+  });
+});

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Config } from './config.js';
 import { run } from './exec.js';
 import { gitEnv } from './git.js';
-import { type Source, STICKY_MARKER } from './ports.js';
+import { type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
 
 export type GitHubSourceConfig = Extract<Config['source'], { kind: 'github-project' }>;
@@ -226,16 +226,62 @@ export class GitHubSource implements Source {
     ]);
   }
 
-  async fileIssue(title: string, body: string): Promise<number> {
+  /** Whether `gh label create routine` ran in this process: the label is made before the first filing that carries it. */
+  private routineLabel = false;
+
+  async fileIssue(title: string, body: string, labels: string[] = []): Promise<number> {
     const ids = await this.board(true);
     const { owner, name } = await this.repoName();
-    const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-'], { input: body })).trim();
+    if (labels.includes(ROUTINE_LABEL) && !this.routineLabel) {
+      try {
+        await gh(['label', 'create', ROUTINE_LABEL, '--repo', `${owner}/${name}`, '--description', 'Proposed by a werk routine', '--color', 'ededed']);
+      } catch (e) {
+        if (!/already exists/i.test((e as Error).message)) throw e;
+      }
+      this.routineLabel = true;
+    }
+    const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-', ...labels.flatMap((l) => ['--label', l])], { input: body })).trim();
     const n = Number(/\/issues\/(\d+)\s*$/.exec(url)?.[1]);
     if (!n) throw new Error(`gh issue create printed no issue URL: ${url}`);
     const added = await ghJson<{ id: string }>(['project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner, '--url', url, '--format', 'json']);
     this.itemIds.set(n, added.id);
     await gh(['project', 'item-edit', '--id', added.id, '--project-id', ids.projectId, '--field-id', ids.fieldId, '--single-select-option-id', ids.backlog!]);
     return n;
+  }
+
+  /** One query per 100 issues, an aliased `issue(number:)` each; an issue GitHub cannot resolve is absent. */
+  async states(numbers: number[]): Promise<Map<number, IssueState>> {
+    const out = new Map<number, IssueState>();
+    const { owner, name } = await this.repoName();
+    const ask = async (chunk: number[]): Promise<void> => {
+      const fields = chunk.map((n) => `n${n}: issue(number: ${n}) { state stateReason }`).join(' ');
+      const data = await graphql<{ repository: Record<string, { state: string; stateReason: string | null } | null> }>(`query($owner:String!,$name:String!){repository(owner:$owner,name:$name){ ${fields} }}`, { owner, name });
+      for (const n of chunk) {
+        const i = data.repository[`n${n}`];
+        if (!i) continue;
+        const closedAs = i.state === 'OPEN' ? undefined : ({ COMPLETED: 'completed', NOT_PLANNED: 'not_planned', DUPLICATE: 'duplicate' } as const)[i.stateReason as 'COMPLETED'];
+        out.set(n, { open: i.state === 'OPEN', ...(closedAs ? { closedAs } : {}) });
+      }
+    };
+    // Numbers go into the query text: only positive integers do.
+    const unique = [...new Set(numbers.filter((n) => Number.isSafeInteger(n) && n > 0))];
+    for (let i = 0; i < unique.length; i += 100) {
+      const chunk = unique.slice(i, i + 100);
+      try {
+        await ask(chunk);
+      } catch (e) {
+        // One number that no longer exists fails the whole query: ask again one by one.
+        if (!/could not resolve to an issue/i.test((e as Error).message)) throw e;
+        for (const n of chunk) {
+          try {
+            await ask([n]);
+          } catch (e2) {
+            if (!/could not resolve to an issue/i.test((e2 as Error).message)) throw e2;
+          }
+        }
+      }
+    }
+    return out;
   }
 
   async comment(n: number, body: string): Promise<void> {

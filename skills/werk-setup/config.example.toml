@@ -98,6 +98,14 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # mounts        = [{ path = "/opt/cache", readonly = true }]  # default []; absolute host paths, readonly defaults to true
 # allow         = ["registry.yarnpkg.com", "*.githubusercontent.com"]  # default []; host names (lowercase, no port, no IP), "*." matches subdomains only
 
+[routines]
+# Routines are loosely timed tasks in .werk/routines/<name>.md (see docs/reference.md#routines): an agent or a command proposes
+# issues now and then, and werk files them in the Backlog. They run when no issue needs an action. Usually set in config.local.toml.
+# enabled = true                     # default true; false: no routine runs
+# per_run = 1                        # default 1; routines started per run (0: none)
+# enable  = []                       # built-in routines to switch on (they are off until listed)
+# disabled = []                      # routines to switch off, by name
+
 [run]
 # Optional: how `werk run` (no driver, so no subagents) runs `model` profiles, builds included. One command for all of them.
 # Placeholders as for a command profile, plus {model} (the profile's model), {session} (the session id: werk's own for

@@ -9,7 +9,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import type { Source } from './ports.js';
+import type { IssueState, Source } from './ports.js';
 import { STICKY_MARKER } from './ports.js';
 import { withPidLock } from './state.js';
 import { type Comment, type Issue, STATUSES, type Status } from './types.js';
@@ -64,7 +64,7 @@ export interface ParsedIssue {
   body: string;
 }
 
-interface Block {
+export interface Block {
   /** The lines of the file, each without its `\n` (a `\r` stays). */
   lines: string[];
   /** Index of the closing `---` line. */
@@ -76,8 +76,29 @@ function unquote(s: string): string {
   return s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) ? s.slice(1, -1) : s;
 }
 
-/** The frontmatter block: keys with scalar or flow-list values. Throws when the file has none or a line is not `key: value`. */
-function readBlock(text: string): Block {
+/** The items of a flow list's inside: split at the commas outside quotes, trimmed, unquoted, empty ones dropped. */
+function flowItems(inside: string): string[] {
+  const items: string[] = [];
+  let cur = '';
+  let quote: string | null = null;
+  for (const ch of inside) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      cur += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+    } else if (ch === ',') {
+      items.push(cur);
+      cur = '';
+    } else cur += ch;
+  }
+  items.push(cur);
+  return items.map((x) => unquote(x.trim())).filter((x) => x !== '');
+}
+
+/** The frontmatter block: keys with scalar or flow-list values. Throws when the file has none or a line is not `key: value`. Routine files read theirs with it too. */
+export function readBlock(text: string): Block {
   const lines = text.split('\n');
   if (lines[0]?.trimEnd() !== '---') throw new Error('no frontmatter: the file must start with a "---" line');
   const close = lines.findIndex((l, i) => i > 0 && l.trimEnd() === '---');
@@ -89,13 +110,7 @@ function readBlock(text: string): Block {
     const m = /^([A-Za-z_][\w-]*)[ \t]*:(.*)$/.exec(line);
     if (!m) throw new Error(`frontmatter line ${i + 1} is not "key: value": ${line}`);
     const v = m[2]!.trim();
-    fields[m[1]!] = v.startsWith('[') && v.endsWith(']')
-      ? v
-          .slice(1, -1)
-          .split(',')
-          .map((x) => unquote(x.trim()))
-          .filter((x) => x !== '')
-      : unquote(v);
+    fields[m[1]!] = v.startsWith('[') && v.endsWith(']') ? flowItems(v.slice(1, -1)) : unquote(v);
   }
   return { lines, close, fields };
 }
@@ -320,8 +335,23 @@ export class FilesSource implements Source {
     this.write(this.logPath(n), section + (rest && !rest.startsWith('\n') ? '\n' : '') + rest);
   }
 
-  async fileIssue(title: string, body: string): Promise<number> {
-    return (await this.create(title, { status: 'backlog', labels: [], author: 'werk', body })).number;
+  async fileIssue(title: string, body: string, labels: string[] = []): Promise<number> {
+    // A label must fit a flow list.
+    const fit = labels.map((l) => l.replace(/[,[\]"'\r\n]+/g, ' ').trim()).filter(Boolean);
+    return (await this.create(title, { status: 'backlog', labels: fit, author: 'werk', body })).number;
+  }
+
+  async states(numbers: number[]): Promise<Map<number, IssueState>> {
+    const out = new Map<number, IssueState>();
+    if (!numbers.length) return out;
+    const entries = new Map(this.entries().map((e) => [e.number, e]));
+    for (const n of numbers) {
+      const e = entries.get(n);
+      if (!e) continue;
+      const { issue } = this.build(e);
+      out.set(n, { open: issue.open, ...(issue.closedAs ? { closedAs: issue.closedAs } : {}) });
+    }
+    return out;
   }
 
   /**

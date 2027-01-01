@@ -2,7 +2,7 @@
 //   issues/<n>.json   {title, body, author, labels, comments, status, open?, sticky?}
 //                     open defaults to true; false is a closed issue, which `ready()` skips;
 //                     closed_as (completed | not_planned | duplicate) is why it was closed, only read when open is false
-//                     fileIssue writes issues with status null, `backlog: true`, author werk and `created` now: on the board, but never ready
+//                     fileIssue writes issues with status null, `backlog: true`, author werk, the labels it got and `created` now: on the board, but never ready
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.status  the branch's changes with status, one `A|M|D <path>` per line (none when missing)
@@ -26,9 +26,10 @@
 //   checkout-skip  marker: updateCheckout skips with its trimmed content as the reason and changes nothing
 //   checkout  written by updateCheckout with the base tip when it is not skipped; the update reports `moved` when the file was missing or held another tip
 
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { Forge, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
+import type { Forge, IssueState, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
 interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs'> {
@@ -92,7 +93,16 @@ export class FixtureSource implements Source {
   async comment(n: number, body: string): Promise<void> {
     this.update(n, (i) => i.comments.push({ author: 'werk', body }));
   }
-  async fileIssue(title: string, body: string): Promise<number> {
+  async states(numbers: number[]): Promise<Map<number, IssueState>> {
+    const out = new Map<number, IssueState>();
+    for (const n of numbers) {
+      if (!existsSync(this.path(n))) continue;
+      const { open, closed_as } = this.read(n);
+      out.set(n, { open: open ?? true, ...(open === false && closed_as ? { closedAs: closed_as } : {}) });
+    }
+    return out;
+  }
+  async fileIssue(title: string, body: string, labels: string[] = []): Promise<number> {
     let highest = 0;
     for (const sub of ['issues', 'prs']) {
       const dir = join(this.dir, sub);
@@ -100,7 +110,7 @@ export class FixtureSource implements Source {
     }
     const n = highest + 1;
     mkdirSync(join(this.dir, 'issues'), { recursive: true });
-    writeJson(this.path(n), { title, body, author: 'werk', labels: [], comments: [], status: null, backlog: true, created: new Date().toISOString() });
+    writeJson(this.path(n), { title, body, author: 'werk', labels, comments: [], status: null, backlog: true, created: new Date().toISOString() });
     return n;
   }
   async upsertSticky(n: number, body: string): Promise<void> {
@@ -238,7 +248,8 @@ export class FixtureForge implements Forge {
   async baseCheckout(worktree: string, _base: string, overlay: { write: string[]; remove: string[] }, parent?: string): Promise<string> {
     const m = /#(\d+)$/.exec(worktree);
     if (parent !== undefined && !existsSync(parent)) throw new Error(`ENOENT: no such directory ${parent}`);
-    const path = join(parent ?? join(this.dir, 'base-checkouts'), m?.[1] ?? '0');
+    // A routine's checkout is made from the project root, not a job's worktree: each one gets a folder of its own.
+    const path = join(parent ?? join(this.dir, 'base-checkouts'), m?.[1] ?? `routine-${randomUUID()}`);
     rmSync(path, { recursive: true, force: true });
     mkdirSync(path, { recursive: true });
     // The fixture's base has every test file the branch changed or deleted; the overlay writes or removes them.

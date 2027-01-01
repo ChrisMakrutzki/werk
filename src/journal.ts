@@ -15,7 +15,7 @@ export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
   | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number; /** update-checkout: the outcome of `merge.after_update`, `ok` or why it failed; absent when it did not run. */ after_update?: string }
-  | { kind: 'started'; stage: ActionStage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string }
+  | { kind: 'started'; stage: ActionStage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string; /** A routine's attempt id (the one in its attempt record). */ attempt?: string }
   | { kind: 'report'; stage: ActionStage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
   | { kind: 'check'; reviewer: string; pass: boolean; duration_ms: number; log: string; timed_out?: true; exit_code?: number }
@@ -30,6 +30,8 @@ export type JournalEvent =
   /** `werk run` stopped a model agent that stalled or looped; the job moved to needs-human. */
   | { kind: 'stopped'; stage: ActionStage; reviewer?: string; why: 'stall' | 'loop'; reason: string; session?: string }
   | { kind: 'abandoned'; stage: ActionStage; reviewer?: string; error: string }
+  /** A routine opened an issue for one of its proposals. `number` is the issue (not `issue`: that field names an entry's subject). */
+  | { kind: 'filed'; fp: string; number: number; title: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number; files?: string[] }
   | { kind: 'dropped' }
   /** The gate's changed paths that match the hold globs changed while the merge policy would let werk merge: a person merges while any is listed. */
@@ -145,7 +147,7 @@ export function startedSinceClaim(entries: JournalEntry[], subject: Subject, sta
   return false;
 }
 
-function clock(iso: string): string {
+export function clock(iso: string): string {
   const d = new Date(iso);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
@@ -217,6 +219,9 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       break;
     case 'abandoned':
       what = `${who(e.stage, e.reviewer)} left for a person: ${e.error}`;
+      break;
+    case 'filed':
+      what = `filed ${ref(e.number)} (fp ${e.fp}): ${e.title}`;
       break;
     case 'waiting':
       what = `waiting on ${e.on.map(ref).join(', ')}${e.awaiting_review !== undefined ? `: limits.awaiting_review (${e.awaiting_review}) reached, PRs wait for a person` : e.files?.length ? `: overlapping files ${e.files.join(', ')}` : e.error ? `: ${e.error}` : ''}`;

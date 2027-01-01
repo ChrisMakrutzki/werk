@@ -186,3 +186,26 @@ suite('describe: routines', () => {
     assert.match(describe({ at: '2026-01-01T00:00:00.000Z', routine: 'deps', kind: 'abandoned', stage: 'routine', error: 'x' }), /  routine deps  routine left for a person: x$/);
   });
 });
+
+suite('describe: filed and attempt', () => {
+  it('describes a filed line with the issue number and fingerprint', () => {
+    assert.match(describe({ at: '2026-01-01T00:00:00.000Z', routine: 'flaky', kind: 'filed', fp: 'a-b', number: 41, title: 'Flaky test' } as JournalEntry), /routine flaky {2}filed #41 \(fp a-b\): Flaky test$/);
+  });
+
+  it('writes a filed line with `number`, not `issue`, so it stays a routine entry', () => {
+    const root = mkdtempSync(join(tmpdir(), 'werk-journal-'));
+    try {
+      const journal = new Journal(root);
+      journal.append({ routine: 'flaky' }, { kind: 'started', stage: 'routine', attempt: 'abc', command: 'x' });
+      journal.append({ routine: 'flaky' }, { kind: 'filed', fp: 'a', number: 7, title: 'T' });
+      const [a, b] = readFileSync(journal.file, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as Record<string, unknown>);
+      assert.equal(a!.attempt, 'abc');
+      assert.deepEqual([b!.routine, b!.number, 'issue' in b!], ['flaky', 7, false]);
+      assert.equal(journal.read().length, 2);
+      assert.equal(journal.last({ routine: 'flaky' }, 'filed')?.number, 7);
+      assert.equal(journal.last({ issue: 7 }, 'filed'), undefined);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

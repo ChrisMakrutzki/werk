@@ -9,7 +9,7 @@ export type Subject = { issue: number } | { routine: string };
 export type ActionStage = Stage | 'routine';
 
 /** A routine name goes into paths and container names: this rule is the only guard against path traversal. */
-const ROUTINE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const ROUTINE_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 export function isIssue(s: Subject): s is { issue: number } {
   return 'issue' in s;

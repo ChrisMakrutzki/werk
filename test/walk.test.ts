@@ -1165,7 +1165,7 @@ describe('waiting and limits', () => {
     assert.equal(werk('resume', '8').code, 2);
   });
 
-  it('takes a routine subject: no routine yet for started, report and agent; log and logs read its (empty) journal', () => {
+  it('takes a routine subject: started, report and agent need a routine; log and logs read its (empty) journal', () => {
     for (const cmd of ['started', 'report', 'agent']) {
       const r = werk(cmd, 'routine:deps');
       assert.equal(r.code, 2, cmd);
