@@ -639,7 +639,8 @@ describe('limits.stop_on_repeated_must', () => {
     assert.equal(reviewRound(60, finding(11)).stage, 'needs-human');
     assert.equal(state(60).reason, 'reviewer code repeats a must finding the build did not address: a.ts:11 bug at 11');
     assert.equal(state(60).review.unaddressed, undefined);
-    assert.equal(state(60).review.answering, undefined);
+    assert.equal(state(60).left, 'build');
+    assert.equal(state(60).review.answering.findings[0].line, 11);
     const builder = (ok('log', '60') as any[]).filter((e) => e.kind === 'finding' && e.to === 'builder');
     assert.deepEqual(builder.map((e) => [e.line, e.addressed]), [[10, false]]);
   });

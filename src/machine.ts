@@ -408,15 +408,12 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       job.counters.review_rounds += 1;
       job.feedback = { kind: 'review', findings };
       const repeat = config.limits.stop_on_repeated_must ? repeatedMust(findings, previous) : undefined;
+      job.review.answering = { findings, ...(event.head ? { head: event.head } : {}) };
       if (repeat) {
-        job.review.pending = rerunReviewers(job, config);
-        needsHuman(job, 'review', `reviewer ${repeat.reviewer} repeats a must finding the build did not address: ${repeat.file}:${repeat.line} ${repeat.summary.split('\n')[0]}`);
+        needsHuman(job, 'build', `reviewer ${repeat.reviewer} repeats a must finding the build did not address: ${repeat.file}:${repeat.line} ${repeat.summary.split('\n')[0]}`);
       } else if (job.counters.review_rounds >= config.limits.review_rounds) {
-        // Keep the reviewers to rerun so resume returns to the same review.
-        job.review.pending = rerunReviewers(job, config);
-        needsHuman(job, 'review', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);
+        needsHuman(job, 'build', `reviewers still ask for changes after ${job.counters.review_rounds} rounds`);
       } else {
-        job.review.answering = { findings, ...(event.head ? { head: event.head } : {}) };
         enterBuild(job, effects);
       }
       break;

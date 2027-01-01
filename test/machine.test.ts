@@ -525,10 +525,54 @@ const rows: Row[] = [
   {
     name: 'review changes with rounds spent → needs-human',
     from: job('review', { worktree: '/w', counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code'] } }),
-    event: { type: 'review', results: { code: changes } },
+    event: { type: 'review', results: { code: changes }, head: 'abc' },
     to: 'needs-human',
     effects: [],
-    check: (j) => (assert.equal(j.left, 'review'), assert.deepEqual(j.review.pending, ['code'])),
+    check: (j) => {
+      const findings = [{ ...changes.findings[0], reviewer: 'code' }];
+      assert.equal(j.left, 'build');
+      assert.equal(j.review.pending, null);
+      assert.deepEqual(j.review.answering, { findings, head: 'abc' });
+      assert.deepEqual(j.feedback, { kind: 'review', findings });
+      assert.equal(j.counters.review_rounds, 2);
+      assert.equal(j.reason, 'reviewers still ask for changes after 2 rounds');
+    },
+  },
+  {
+    name: 'review limit → needs-human → resume → build with the round findings, worktree kept',
+    from: transition(
+      job('review', { worktree: '/w', counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code'] } }),
+      { type: 'review', results: { code: changes }, head: 'abc' },
+      cfg,
+    ).job,
+    event: { type: 'resume' },
+    to: 'build',
+    effects: [],
+    check: (j) => {
+      const findings = [{ ...changes.findings[0], reviewer: 'code' }];
+      assert.deepEqual(j.counters, { gate_attempts: 0, review_rounds: 0 });
+      assert.equal(j.left, undefined);
+      assert.deepEqual(j.feedback, { kind: 'review', findings });
+      assert.deepEqual(j.review.answering, { findings, head: 'abc' });
+    },
+  },
+  {
+    name: 'resume with an answer after the review limit → build, feedback answer over the round findings',
+    from: transition(
+      job('review', { worktree: '/w', counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code'] } }),
+      { type: 'review', results: { code: changes }, head: 'abc' },
+      cfg,
+    ).job,
+    event: { type: 'resume', answer: 'use the helper' },
+    to: 'build',
+    effects: [],
+    check: (j) =>
+      assert.deepEqual(j.feedback, {
+        kind: 'answer',
+        question: 'reviewers still ask for changes after 2 rounds',
+        answer: 'use the helper',
+        prior: { kind: 'review', findings: [{ ...changes.findings[0], reviewer: 'code' }] },
+      }),
   },
   {
     name: 'after a fix, review reruns only reviewers whose last verdict was changes',
@@ -1298,6 +1342,21 @@ describe('transition', () => {
     assert.equal(j.stage, 'needs-human');
   });
 
+  it('after a review-limit resume the builder gets the full review_rounds', () => {
+    let j = job('review', { worktree: '/w', pr: { number: 1, url: 'u' }, counters: { gate_attempts: 0, review_rounds: 1 }, review: { verdicts: {}, pending: ['code', 'ux'] } });
+    j = transition(j, { type: 'review', results: { code: changes, ux: approve }, head: 'abc' }, cfg).job;
+    assert.equal(j.stage, 'needs-human');
+    j = transition(j, { type: 'resume' }, cfg).job;
+    assert.equal(j.stage, 'build');
+    j = transition(j, { type: 'build', result: { verdict: 'done', pr_title: 't', pr_body: 'b' } }, cfg).job;
+    j = transition(j, { type: 'gate', pass: true, log: '' }, cfg).job;
+    assert.equal(j.stage, 'review');
+    assert.deepEqual(j.review.pending, ['code']);
+    j = transition(j, { type: 'review', results: { code: changes } }, cfg).job;
+    assert.equal(j.stage, 'build');
+    assert.equal(j.counters.review_rounds, 1);
+  });
+
   describe('review.answering', () => {
     const two = [
       { file: 'a.ts', line: 10, severity: 'must' as const, summary: 'bug' },
@@ -1333,10 +1392,10 @@ describe('transition', () => {
       assert.deepEqual(carried.review.answering, { head: 'abc', findings: tagged });
     });
 
-    it('a round at the review limit sets none', () => {
+    it('a round at the review limit sets them, for the build after resume', () => {
       const j = transition({ ...inRound(), counters: { gate_attempts: 0, review_rounds: 2 } }, { type: 'review', results: { code: changes }, head: 'abc' }, cfg).job;
       assert.equal(j.stage, 'needs-human');
-      assert.equal(j.review.answering, undefined);
+      assert.deepEqual(j.review.answering, { head: 'abc', findings: [{ ...changes.findings[0], reviewer: 'code' }] });
     });
   });
 
@@ -1356,12 +1415,16 @@ describe('transition', () => {
     it('a repeat stops the job with a reason naming the finding', () => {
       const j = round(must('a.ts', 12));
       assert.equal(j.stage, 'needs-human');
-      assert.equal(j.left, 'review');
+      assert.equal(j.left, 'build');
       assert.equal(j.reason, 'reviewer code repeats a must finding the build did not address: a.ts:12 off by one');
-      assert.deepEqual(j.review.pending, ['code']);
-      assert.equal(j.review.answering, undefined);
+      assert.equal(j.review.pending, null);
+      const findings = [{ file: 'a.ts', line: 12, severity: 'must', summary: 'off by one\nmore', reviewer: 'code' }];
+      assert.deepEqual(j.review.answering, { findings, head: 'abc' });
       assert.equal(j.review.unaddressed, undefined);
       assert.equal(j.counters.review_rounds, 1);
+      const resumed = transition(j, { type: 'resume' }, on).job;
+      assert.equal(resumed.stage, 'build');
+      assert.deepEqual(resumed.feedback, { kind: 'review', findings });
     });
 
     const cases: [string, ReviewResult, Partial<Job['review']>][] = [
