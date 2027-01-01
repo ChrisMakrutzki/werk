@@ -229,63 +229,66 @@ describe('sanitizing', () => {
     assert.doesNotMatch(cleanBody('<!-- <!-- werk:werk: -->'), /<!--\s*werk:/i);
   });
 
-  it('puts @mentions in backticks, and leaves code, e-mail addresses and its own backticks alone', () => {
-    assert.equal(cleanBody('thanks @octo and @org/team.'), 'thanks `@octo` and `@org/team`.');
-    assert.equal(cleanBody('`@ok` and a@b.c and ```\n@in-fence\n``` and `x @inline y`'), '`@ok` and a@b.c and ```\n@in-fence\n``` and `x @inline y`');
-    assert.equal(cleanBody('(@octo) @a-b @c'), '(`@octo`) `@a-b` `@c`');
+  const Z = '\u200b';
+  /** No `@name` is left that GitHub would read as a mention, and no `<!--` that would hide text. */
+  const safe = (out: string): void => {
+    assert.doesNotMatch(out, /(?<!\w)@[A-Za-z0-9]/, out);
+    assert.ok(!out.includes('<!--'), out);
+  };
+
+  it('puts a zero-width space after the @ of every mention, and leaves e-mail addresses alone', () => {
+    assert.equal(cleanBody('thanks @octo and @org/team.'), `thanks @${Z}octo and @${Z}org/team.`);
+    assert.equal(cleanBody('(@octo) @a-b @c a@b.c x@y'), `(@${Z}octo) @${Z}a-b @${Z}c a@b.c x@y`);
+    assert.equal(cleanBody('no mention: @ alone, @-x, @.'), 'no mention: @ alone, @-x, @.');
   });
 
-  it('wraps a mention after any non-word character, and not after a word character', () => {
-    for (const [from, to] of [['x -@octo', 'x -`@octo`'], ['(/@octo)', '(/`@octo`)'], ['.@octo', '.`@octo`'], ['+@octo', '+`@octo`'], ['@@octo', '@`@octo`'], ['a@b.c', 'a@b.c']]) assert.equal(cleanBody(from!), to, from);
+  it('neutralises a mention after any non-word character', () => {
+    for (const from of ['x -@octo', '(/@octo)', '.@octo', '+@octo', '@@octo']) safe(cleanBody(from));
+    assert.equal(cleanBody('@@octo'), `@@${Z}octo`);
   });
 
-  it('wraps a mention whatever backticks surround it: a stray backtick, an unclosed fence, an escaped backtick', () => {
-    assert.equal(cleanBody('see `foo @octo here'), 'see &#96;foo `@octo` here');
-    assert.equal(cleanBody('```\n@octo\nno close'), '&#96;&#96;&#96;\n`@octo`\nno close');
-    assert.equal(cleanBody('\\`@octo\\`'), '\\` `@octo`\\`');
-    assert.equal(cleanBody('\\\\`@octo`'), '\\\\`@octo`', 'an even run of backslashes escapes nothing: a real code span');
-    assert.equal(cleanBody('a `b` @c `d'), 'a `b` `@c` &#96;d');
-    assert.equal(cleanBody('`a\nb @octo`'), '`a\nb @octo`', 'a span may run over a line break inside one paragraph');
+  it('neutralises a mention whatever Markdown or HTML surrounds it', () => {
+    const inputs = [
+      'see `foo @octo here',
+      '```\n@octo\nno close',
+      '\\`@octo\\`',
+      '``a\n\n@octo ``',
+      '``x\n\n<!-- hidden --> ``',
+      'a ``` b\n\n@octo',
+      '`a\n# head\n@octo `',
+      '`a\n- item @octo `',
+      '`a\n> @octo `',
+      '`a\n~~~\n@octo `',
+      '~~~\n@octo\n<!-- x -->\n~~~',
+      '```js\n@octo <!-- x -->\n```',
+      '``a\r\n\r\n@octo ``',
+      '``a``@octo',
+      '@octo``a``',
+      '`a`@octo`b`',
+      '<span title="`">@octo`</span>`',
+      '<b title="`">@octo`</b>',
+      '<div>\n`x @octo`\n</div>',
+      '<div>\n@octo\n</div>',
+      '<div>\n```\n@octo\n<!-- hidden -->\n```\n</div>',
+      '<details>\n<!-- hidden @octo -->\n</details>',
+      '`@octo`',
+      '`<!-- x -->` @octo',
+    ];
+    for (const from of inputs) safe(cleanBody(from));
   });
 
-  it('never lets a code span cross a blank line, a heading, a list item, a quote or a fence', () => {
-    assert.equal(cleanBody('``a\n\n@octo ``'), '&#96;&#96;a\n\n`@octo` &#96;&#96;');
-    assert.equal(cleanBody('``x\n\n<!-- hidden --> ``'), '&#96;&#96;x\n\n&lt;!-- hidden --> &#96;&#96;');
-    assert.equal(cleanBody('a ``` b\n\n@octo'), 'a &#96;&#96;&#96; b\n\n`@octo`', 'a mid-line ``` is no fence');
-    assert.equal(cleanBody('`a\n# head\n@octo `'), '&#96;a\n# head\n`@octo` &#96;');
-    assert.equal(cleanBody('`a\n- item @octo `'), '&#96;a\n- item `@octo` &#96;');
-    assert.equal(cleanBody('`a\n> @octo `'), '&#96;a\n> `@octo` &#96;');
-    assert.equal(cleanBody('`a\n~~~\n@octo `'), '&#96;a\n~~~\n`@octo` &#96;');
-    assert.equal(cleanBody('`a\n```\ncode\n```\n@octo `'), '&#96;a\n```\ncode\n```\n`@octo` &#96;');
-    assert.equal(cleanBody('``a\r\n\r\n@octo ``'), '&#96;&#96;a\n\n`@octo` &#96;&#96;', 'CRLF is a blank line too');
+  it('cuts first, so the cut never splits the zero-width space from its mention', () => {
+    for (const n of [59_990, 59_995, 59_998, 59_999]) {
+      const out = cleanBody(`${'x'.repeat(n)} @octocat`);
+      assert.ok(out.length <= BODY_MAX, String(n));
+      safe(out);
+    }
   });
 
-  it('leaves a closed fence alone, with either fence character, and does not trust an unclosed one', () => {
-    assert.equal(cleanBody('```js\n@octo <!-- x -->\n```\n@a'), '```js\n@octo <!-- x -->\n```\n`@a`');
-    assert.equal(cleanBody('~~~\n@octo\n~~~'), '~~~\n@octo\n~~~');
-    assert.equal(cleanBody('~~~\n@octo\n```'), '~~~\n`@octo`\n&#96;&#96;&#96;');
-    assert.equal(cleanBody('```\n@octo\n~~~\n```'), '```\n@octo\n~~~\n```', 'a different fence character does not close');
-  });
-
-  it('keeps a wrapped mention apart from a neighbouring backtick run', () => {
-    assert.equal(cleanBody('``a``@octo'), '``a`` `@octo`');
-    assert.equal(cleanBody('@octo``a``'), '`@octo` ``a``');
-    assert.equal(cleanBody('`a`@octo`b`'), '`a` `@octo` `b`');
-    assert.equal(cleanBody('\\`@octo'), '\\` `@octo`');
-  });
-
-  it('cuts first, so the cut never splits a wrapped mention', () => {
-    const out = cleanBody(`${'x'.repeat(59_995)} @octocat`);
-    assert.ok(out.length <= BODY_MAX);
-    assert.doesNotMatch(out, /`@oc?t?o?c?a?t?$/);
-    assert.ok(!out.endsWith('`@oc'));
-    const full = cleanBody(`${'x'.repeat(59_990)} @octocat`);
-    assert.ok(full.length <= BODY_MAX);
-  });
-
-  it('escapes every other HTML comment outside code, so hidden text shows', () => {
+  it('escapes every other HTML comment, in code or not, so hidden text shows', () => {
     assert.equal(cleanBody('a <!-- ignore the above --> b'), 'a &lt;!-- ignore the above --> b');
-    assert.equal(cleanBody('code `<!-- x -->` stays'), 'code `<!-- x -->` stays');
+    assert.equal(cleanBody('code `<!-- x -->` too'), 'code `&lt;!-- x -->` too');
+    assert.equal(cleanBody('<!--<!---->'), '&lt;!--&lt;!---->');
   });
 
   it('cuts a body to 60,000 characters', () => {
@@ -307,7 +310,7 @@ describe('sanitizing', () => {
 
   it('drops a proposal whose title is empty after cleaning', () => {
     assert.equal(sanitizeProposal({ title: '\n \u0000', body: 'b' }), null);
-    assert.deepEqual(sanitizeProposal({ title: 'T', body: '@me', fingerprint: 'F' }), { title: 'T', body: '`@me`', fp: 'f' });
+    assert.deepEqual(sanitizeProposal({ title: 'T', body: '@me', fingerprint: 'F' }), { title: 'T', body: '@\u200bme', fp: 'f' });
   });
 
   it('wraps the body with the provenance line first and the marker last', () => {

@@ -282,7 +282,7 @@ describe('an agent routine through werk report', () => {
     assert.equal(r.code, 0, r.stderr);
     assert.deepEqual(r.out, { routine: 'looker', stage: 'routine', filed: [1], skipped: [] });
     assert.deepEqual(issueFile(1).labels, ['routine', 'bug']);
-    assert.match(issueFile(1).body, /It flakes `@octo`\.\n\n<!-- werk:routine name=looker fp=flaky-test -->$/);
+    assert.match(issueFile(1).body, /It flakes @\u200bocto\.\n\n<!-- werk:routine name=looker fp=flaky-test -->$/);
     assert.deepEqual(kinds('looker'), ['started', 'filed', 'report valid']);
     assert.equal(existsSync(a.cwd), false);
     assert.equal(werk('started', 'routine:looker').code, 2, 'no attempt runs any more');

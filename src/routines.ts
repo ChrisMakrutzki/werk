@@ -280,125 +280,14 @@ export function cleanTitle(title: string): string {
 
 const MARKER_START = /<!--\s*werk:/gi;
 
-const MENTION = /(?<!\w)@([A-Za-z0-9][A-Za-z0-9-]*(?:\/[A-Za-z0-9_.-]*[A-Za-z0-9_])?)/g;
+const MENTION = /(?<!\w)@(?=[A-Za-z0-9])/g;
+const ZERO_WIDTH_SPACE = '\u200b';
 
 /**
- * Plain Markdown text made safe: every `<!--` shows up in the rendered issue, and every `@mention` is in backticks. A wrapped
- * mention never touches a backtick run of the text around it (`prev` and `next` are the characters outside the segment): it
- * would join it into a longer run and change what the run closes, so a space goes between.
- */
-function plainText(text: string, prev: string, next: string): string {
-  return text.replaceAll('<!--', '&lt;!--').replace(MENTION, (m, _name: string, at: number, whole: string) => {
-    const before = at > 0 ? whole[at - 1] : prev;
-    const after = at + m.length < whole.length ? whole[at + m.length] : next;
-    return `${before === '`' ? ' ' : ''}\`${m}\`${after === '`' ? ' ' : ''}`;
-  });
-}
-
-/**
- * One chunk of lines that Markdown reads as one run of inline text, with `@mention`s outside code spans in backticks. A backtick run
- * that closes no code span within the chunk (a stray one, an unclosed fence) is written as `&#96;` so it cannot pair with one the
- * wrapping adds, and a backtick after an odd number of backslashes is literal, not the start of a code span.
- */
-function inlineText(text: string): string {
-  const spans: { plain: boolean; text: string }[] = [];
-  let plain = '';
-  const flush = (): void => {
-    if (plain) spans.push({ plain: true, text: plain });
-    plain = '';
-  };
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i]!;
-    if (c === '\\') {
-      let j = i;
-      while (text[j] === '\\') j++;
-      // An odd run of backslashes escapes the backtick after it.
-      const keep = text[j] === '`' && (j - i) % 2 === 1 ? j + 1 : j;
-      plain += text.slice(i, keep);
-      i = keep;
-    } else if (c === '`') {
-      let j = i;
-      while (text[j] === '`') j++;
-      const n = j - i;
-      let close = -1;
-      for (const m of text.slice(j).matchAll(/`+/g)) {
-        if (m[0].length === n) {
-          close = j + m.index!;
-          break;
-        }
-      }
-      if (close === -1) {
-        plain += '&#96;'.repeat(n);
-        i = j;
-      } else {
-        flush();
-        spans.push({ plain: false, text: text.slice(i, close + n) });
-        i = close + n;
-      }
-    } else {
-      plain += c;
-      i++;
-    }
-  }
-  flush();
-  return spans.map((s, k) => (s.plain ? plainText(s.text, spans[k - 1]?.text.at(-1) ?? '', spans[k + 1]?.text[0] ?? '') : s.text)).join('');
-}
-
-const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-const FENCE_END = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
-const HEADING = /^ {0,3}#{1,6}(?:[ \t]|$)/;
-/** A line that starts a block of its own: a list item, a quote, a thematic break or a setext underline. */
-const BLOCK_START = /^ {0,3}(?:[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|>|(?:[-*_][ \t]*){3,}$|=+[ \t]*$|-+[ \t]*$)/;
-
-/**
- * The body with every `@mention` outside a code span in backticks, whatever backticks surround it. Markdown is read in blocks first,
- * as GitHub does: an inline code span never crosses a blank line, a heading, a list item, a quote or a fence, and only a fence that
- * closes is code. The lines of a closed fence stay as they are; everything else goes through `inlineText` chunk by chunk.
- */
-function neutralize(text: string): string {
-  const lines = text.split('\n');
-  const out: string[] = [];
-  let chunk: string[] = [];
-  const flush = (): void => {
-    if (chunk.length) out.push(inlineText(chunk.join('\n')));
-    chunk = [];
-  };
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
-    const fence = FENCE.exec(line);
-    if (fence && !(fence[1]![0] === '`' && fence[2]!.includes('`'))) {
-      flush();
-      const end = lines.findIndex((l, k) => {
-        if (k <= i) return false;
-        const e = FENCE_END.exec(l);
-        return e !== null && e[1]![0] === fence[1]![0] && e[1]!.length >= fence[1]!.length;
-      });
-      if (end !== -1) {
-        out.push(...lines.slice(i, end + 1));
-        i = end;
-      } else {
-        // Unclosed: not trusted as code. The line is a block of its own, its backticks are escaped.
-        out.push(inlineText(line));
-      }
-    } else if (/^[ \t]*$/.test(line)) {
-      flush();
-      out.push(line);
-    } else if (HEADING.test(line)) {
-      flush();
-      out.push(inlineText(line));
-    } else {
-      if (BLOCK_START.test(line)) flush();
-      chunk.push(line);
-    }
-  }
-  flush();
-  return out.join('\n');
-}
-
-/**
- * Cut to 60,000 characters first (the escaping may add a few, so the cut moves in until the result fits), `<!-- werk:` removed (also
- * what the removal itself joins), every other `<!--` escaped, and `@mention`s outside code put in backticks.
+ * Cut to 60,000 characters first (the escaping adds a few, so the cut moves in until the result fits), `<!-- werk:` removed (also
+ * what the removal itself joins), every other `<!--` escaped as `&lt;!--`, and a zero-width space put after the `@` of every
+ * mention-shaped `@name`. All of it holds wherever the text sits: what GitHub makes of backticks, fences or raw HTML does not matter,
+ * since no mention can ping and no comment can hide. Inside real code the space is harmless.
  */
 export function cleanBody(body: string): string {
   let cut = BODY_MAX;
@@ -406,7 +295,7 @@ export function cleanBody(body: string): string {
   for (;;) {
     let text = lf.slice(0, cut);
     while (new RegExp(MARKER_START.source, 'i').test(text)) text = text.replace(MARKER_START, '');
-    const done = neutralize(text);
+    const done = text.replaceAll('<!--', '&lt;!--').replace(MENTION, `@${ZERO_WIDTH_SPACE}`);
     if (done.length <= BODY_MAX) return done;
     cut -= done.length - BODY_MAX;
   }
