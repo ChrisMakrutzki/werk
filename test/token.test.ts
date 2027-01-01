@@ -7,7 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { removeToken, resolveToken, TokenStoreError, tokenStorePath, writeToken } from '../src/token.js';
+import { removeToken, resolveToken, safeStore, TokenStoreError, tokenStorePath, writeToken } from '../src/token.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
 const SECRET = 'sk-ant-secret-value';
@@ -55,10 +55,24 @@ describe('resolveToken', () => {
     plant('stored\r\n');
     assert.equal(resolveToken({}, store)?.token, 'stored');
   });
-  it('compares the descriptor owner with the current uid', () => {
-    const src = readFileSync(fileURLToPath(new URL('../src/token.js', import.meta.url)), 'utf8');
-    assert.match(src, /st\.uid !== process\.getuid\(\)/);
-    assert.match(src, /O_NOFOLLOW/);
+});
+
+describe('safeStore', () => {
+  const uid = 501;
+  const file = (over: Partial<{ isFile(): boolean; uid: number; mode: number }> = {}) => ({ isFile: () => true, uid, mode: 0o100600, ...over });
+  it('passes a regular file of the owner with mode 0600 or 0400', () => {
+    assert.equal(safeStore(file(), uid), true);
+    assert.equal(safeStore(file({ mode: 0o100400 }), uid), true);
+  });
+  it('fails another owner', () => {
+    assert.equal(safeStore(file({ uid: uid + 1 }), uid), false);
+    assert.equal(safeStore(file({ uid: 0 }), uid), false);
+  });
+  it('fails a group bit, an other bit and owner execute', () => {
+    for (const mode of [0o100640, 0o100610, 0o100604, 0o100601, 0o100700]) assert.equal(safeStore(file({ mode }), uid), false, mode.toString(8));
+  });
+  it('fails what is not a regular file', () => {
+    assert.equal(safeStore(file({ isFile: () => false, mode: 0o040600 }), uid), false);
   });
 });
 
