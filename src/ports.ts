@@ -29,6 +29,27 @@ export interface Source {
   mentions(since: string): Promise<{ number: number; created: string; body: string }[]>;
 }
 
+/** An issue read in full for `werk issue import`: what `Source.get()` leaves out (URL, times, the sticky) and its board status. */
+export interface ExportedIssue {
+  number: number;
+  title: string;
+  body: string;
+  author: string;
+  labels: string[];
+  url: string;
+  /** ISO creation time, when the source knows it. */
+  created?: string;
+  /** Every comment but the sticky, oldest first; `created` is missing when the source has no time for it. */
+  comments: { author: string; body: string; created?: string }[];
+  /** werk's sticky comment as stored, marker included when it has one. */
+  sticky?: string;
+}
+
+/** A source that can be read in full for an import; only the GitHub and fixture sources do. */
+export interface Exporter {
+  exportIssue(n: number): Promise<ExportedIssue>;
+}
+
 export interface Worktrees {
   /** Creates the worktree for a branch off the default branch: its absolute path. */
   create(branch: string, issue: number): Promise<{ path: string }>;

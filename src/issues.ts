@@ -1,20 +1,26 @@
 // `werk issue`: new, list, show, move, close and edit for the files source. They write only what a person could write by hand,
 // work on FilesSource directly (no engine ctx, no GitHub, no job lock) and leave .werk/state/ alone.
+// `import` is the exception: it reads a GitHub board (or the fixture) and works with any source.
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename } from 'node:path';
+import { basename, resolve } from 'node:path';
 import type { Config } from './config.js';
 import { UsageError } from './engine.js';
+import { FixtureSource } from './fixture.js';
 import { CLOSED_AS, FilesSource, parseIssueFile } from './files.js';
 import { gitEnv } from './git.js';
+import { boardConfigByName, GitHubSource } from './github.js';
+import { describeImport, importIssues, importStatuses } from './import.js';
+import type { Exporter, Source } from './ports.js';
+import { StateStore } from './state.js';
 import { issueRef, parseIssueRef, STATUSES, type Status } from './types.js';
 
 type Closed = (typeof CLOSED_AS)[number];
 type Any = Status | 'backlog';
 
-const SUBCOMMANDS = ['new', 'list', 'show', 'move', 'close', 'edit'];
+const SUBCOMMANDS = ['new', 'list', 'show', 'move', 'close', 'edit', 'import'];
 
 /** The statuses a person sets by hand; the others are werk's. */
 const MOVABLE: readonly Any[] = ['backlog', 'ready', 'approved', 'done', 'rejected'];
@@ -28,9 +34,14 @@ const MOVE_CLOSED: Record<'done' | 'rejected', Closed> = { done: 'completed', re
 export interface IssueValues {
   ready?: boolean;
   label?: string[];
-  status?: string;
+  status?: string[];
   as?: string;
   'no-edit'?: boolean;
+  from?: string;
+  owner?: string;
+  project?: string;
+  'status-field'?: string;
+  'dry-run'?: boolean;
 }
 
 const ref = (n: number) => issueRef({ kind: 'files' }, n);
@@ -75,13 +86,44 @@ function edit(source: FilesSource, n: number): void {
   }
 }
 
+/** `werk issue import --from github`: the board to read and whether its jobs are keyed by the board's numbers. */
+async function importBoard(root: string, config: Config, values: IssueValues): Promise<{ source: Source & Exporter; jobsKeyed: boolean }> {
+  const { owner, project } = values;
+  if ((owner === undefined) !== (project === undefined)) throw new UsageError('--owner and --project go together');
+  if (owner === undefined || project === undefined) {
+    if (values['status-field'] !== undefined) throw new UsageError('--status-field only goes with --owner and --project');
+    const s = config.source;
+    if (s.kind === 'files') throw new UsageError("the config's source is files; give the GitHub project as --owner <login> --project <n>");
+    if (s.kind === 'fixture') return { source: new FixtureSource(resolve(root, s.dir)), jobsKeyed: true };
+    return { source: new GitHubSource(root, s, true), jobsKeyed: true };
+  }
+  if (!/^[1-9]\d*$/.test(project)) throw new UsageError(`--project needs a positive whole number, got "${project}"`);
+  const cfg = await boardConfigByName(owner, Number(project), values['status-field'] ?? 'Status');
+  return { source: new GitHubSource(root, cfg, true), jobsKeyed: false };
+}
+
 /** Runs `werk issue <sub> …`; `positionals` starts with `issue`. Returns the exit code; errors throw. */
 export async function runIssue(root: string, config: Config, positionals: string[], values: IssueValues, json: boolean): Promise<number> {
-  if (config.source.kind !== 'files') throw new UsageError(`werk issue needs [source] kind = "files" (this project uses "${config.source.kind}")`);
   const sub = positionals[1];
+  if (config.source.kind !== 'files' && sub !== 'import') throw new UsageError(`werk issue needs [source] kind = "files" (this project uses "${config.source.kind}"); only werk issue import works with another source`);
   if (sub === undefined || !SUBCOMMANDS.includes(sub)) throw new UsageError(`usage: werk issue <${SUBCOMMANDS.join('|')}> …`);
   const args = positionals.slice(2);
   if (args.length > (sub === 'move' ? 2 : 1)) throw new UsageError(`werk issue ${sub}: too many arguments`);
+  if (sub === 'import') {
+    if (args.length) throw new UsageError('werk issue import takes no arguments');
+    if (values.from !== 'github') throw new UsageError(values.from === undefined ? 'werk issue import needs --from github' : `--from needs "github", got "${values.from}"`);
+    let statuses: ReturnType<typeof importStatuses> | undefined;
+    try {
+      statuses = values.status === undefined ? undefined : importStatuses(values.status);
+    } catch (e) {
+      throw new UsageError((e as Error).message);
+    }
+    const board = await importBoard(root, config, values);
+    const result = await importIssues({ root, ...board, store: new StateStore(root, (n) => issueRef(config.source, n)), ...(statuses ? { statuses } : {}), dryRun: values['dry-run'] ?? false });
+    out(json, result, describeImport(result));
+    return 0;
+  }
+
   const source = new FilesSource(root);
 
   if (sub === 'new') {
@@ -99,7 +141,8 @@ export async function runIssue(root: string, config: Config, positionals: string
   }
 
   if (sub === 'list') {
-    const status = values.status === undefined ? undefined : statusArg(values.status);
+    if ((values.status?.length ?? 0) > 1) throw new UsageError('werk issue list takes --status once');
+    const status = values.status === undefined ? undefined : statusArg(values.status[0]!);
     const want = values.label ?? [];
     const rows = source
       .list()

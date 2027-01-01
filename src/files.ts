@@ -180,6 +180,35 @@ export class FilesSource implements Source {
     return e;
   }
 
+  /** The numbers of the issue files, ascending; throws when two files share one. */
+  numbers(): number[] {
+    return this.entries().map((e) => e.number);
+  }
+
+  /** The `imported_from` of each issue file that has one (URL → number); throws on a file that does not parse. */
+  importedFrom(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const e of this.entries()) {
+      const from = parseIssueFile(e.file, readFileSync(join(this.dir, e.file), 'utf8')).fm.imported_from;
+      if (typeof from === 'string' && from !== '') out.set(from, e.number);
+    }
+    return out;
+  }
+
+  /** Runs `fn` under the number allocation lock `create` takes. */
+  async locked<T>(fn: () => Promise<T> | T): Promise<T> {
+    mkdirSync(join(this.lock, '..'), { recursive: true });
+    return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => fn());
+  }
+
+  /** Writes an imported issue's log (when there is one) and then its file, each atomically; the file comes last so a rerun redoes an interrupted import. Returns the issue file's path. Call it inside `locked`. */
+  writeImported(n: number, title: string, text: string, log?: string): string {
+    if (log !== undefined) this.write(this.logPath(n), log);
+    const path = join(this.dir, `${n}-${slugOf(title)}.md`);
+    this.write(path, text);
+    return path;
+  }
+
   /** The path of an issue's log file (`<n>.log.md`); the file may not exist. */
   logPath(n: number): string {
     return join(this.dir, `${n}.log.md`);

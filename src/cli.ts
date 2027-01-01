@@ -70,6 +70,10 @@ Commands:
   issue close <id> [--as completed|not_planned|duplicate]
                                            done (completed) or rejected (not_planned, duplicate), with closed_as
   issue edit <id>                          open $VISUAL or $EDITOR on the issue file, then check that it parses
+  issue import --from github [--status <s>]... [--owner <login> --project <n> [--status-field <name>]] [--dry-run]
+                                           move the board's open issues into .werk/issues/ (any source; reads the board, changes nothing on GitHub);
+                                           --status: only items with that werk status or backlog; --owner/--project: a board other than [source];
+                                           --dry-run: print what it would write
 
 A <subject> is an issue (12, #12 or W-12) or routine:<name>.
 
@@ -275,7 +279,11 @@ async function main(argv: string[]): Promise<number> {
         width: { type: 'string' },
         ready: { type: 'boolean' },
         label: { type: 'string', multiple: true },
-        status: { type: 'string' },
+        status: { type: 'string', multiple: true },
+        from: { type: 'string' },
+        owner: { type: 'string' },
+        project: { type: 'string' },
+        'status-field': { type: 'string' },
         as: { type: 'string' },
         'no-edit': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },

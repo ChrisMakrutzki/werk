@@ -2,6 +2,7 @@
 //   issues/<n>.json   {title, body, author, labels, comments, status, open?, sticky?}
 //                     open defaults to true; false is a closed issue, which `ready()` skips;
 //                     closed_as (completed | not_planned | duplicate) is why it was closed, only read when open is false
+//                     `created` (ISO time) is read by `exportIssue` and `mentions`; a comment may carry `created` too
 //                     fileIssue writes issues with status null, `backlog: true`, author werk, the labels it got and `created` now: on the board, but never ready
 //   prs/<n>.json      {number, branch, title, body, draft, state}
 //   changed/<issue>.txt  files the branch changed, one per line
@@ -29,10 +30,11 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { Forge, IssueState, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
+import type { ExportedIssue, Exporter, Forge, IssueState, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
-interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs'> {
+interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs' | 'comments'> {
+  comments: { author: string; body: string; created?: string }[];
   open?: boolean;
   closed_as?: Issue['closedAs'];
   sticky?: string;
@@ -47,7 +49,7 @@ function writeJson(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value, null, 2) + '\n');
 }
 
-export class FixtureSource implements Source {
+export class FixtureSource implements Source, Exporter {
   constructor(private dir: string) {}
 
   private path(n: number) {
@@ -86,6 +88,21 @@ export class FixtureSource implements Source {
   async get(n: number): Promise<Issue> {
     const { sticky: _, backlog: _b, open, closed_as, ...i } = this.read(n);
     return { ...i, open: open ?? true, number: n, ...(open === false && closed_as ? { closedAs: closed_as } : {}) };
+  }
+  /** The issue as `werk issue import` reads it: URL `fixture://issue/<n>`, `created` and `sticky` from the file. */
+  async exportIssue(n: number): Promise<ExportedIssue> {
+    const i = this.read(n);
+    return {
+      number: n,
+      title: i.title,
+      body: i.body,
+      author: i.author,
+      labels: i.labels,
+      url: `fixture://issue/${n}`,
+      ...(i.created === undefined ? {} : { created: i.created }),
+      comments: i.comments.map((c) => ({ ...c })),
+      ...(i.sticky === undefined ? {} : { sticky: i.sticky }),
+    };
   }
   async setStatus(n: number, status: Status): Promise<void> {
     this.update(n, (i) => (i.status = status));
