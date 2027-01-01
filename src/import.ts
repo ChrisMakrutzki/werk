@@ -2,7 +2,7 @@
 // (`Source.open()` and `Exporter.exportIssue()`); it never calls setStatus, comment, upsertSticky or fileIssue.
 
 import { join, relative } from 'node:path';
-import { FilesSource, ISSUES_DIR, slugOf } from './files.js';
+import { FilesSource, ISSUES_DIR, oneLineTitle, slugOf } from './files.js';
 import type { ExportedIssue, Exporter, Source } from './ports.js';
 import { STICKY_MARKER } from './ports.js';
 import type { StateStore } from './state.js';
@@ -55,7 +55,7 @@ export function labelProblem(label: string): string | null {
 
 /** The issue file: frontmatter, `# title`, the body verbatim. */
 export function issueText(i: ExportedIssue, status: Any): string {
-  const title = oneLine(i.title);
+  const title = oneLineTitle(i.title);
   const closed = status === 'done' ? 'completed' : status === 'rejected' ? 'not_planned' : '';
   return `---\nstatus: ${status}\nlabels: [${i.labels.join(', ')}]\ncreated: ${i.created ?? ''}\nauthor: ${i.author}\nclosed_as:${closed ? ` ${closed}` : ''}\nimported_from: ${i.url}\n---\n# ${title}\n\n${i.body}`;
 }
@@ -74,8 +74,6 @@ export function logText(i: ExportedIssue, importedAt: string): string | undefine
   }
   return text;
 }
-
-const oneLine = (title: string): string => title.replace(/\s*\n\s*/g, ' ').trim();
 
 /** The next free number: one above the highest of every number given. */
 export function nextFree(taken: Iterable<number>): number {
@@ -140,7 +138,7 @@ export async function importIssues(opts: ImportOptions): Promise<ImportResult> {
     for (const r of fresh) {
       const number = given.get(r.issue.number)!;
       const text = issueText(r.issue, r.status);
-      const title = oneLine(r.issue.title);
+      const title = oneLineTitle(r.issue.title);
       const path = dryRun ? join(root, ISSUES_DIR, `${number}-${slugOf(title)}.md`) : files.writeImported(number, title, text, logText(r.issue, importedAt));
       imported.push({ from: r.issue.number, url: r.issue.url, number, file: relative(root, path), status: r.status, renumbered: number !== r.issue.number });
     }
