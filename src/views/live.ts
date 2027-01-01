@@ -44,9 +44,9 @@ export interface LiveProject {
   stop(): void;
 }
 
-export function startLive(root: string, redraw: () => void): LiveProject {
-  const config = loadConfig(root);
-  const ctx = makeCtx(root, config);
+/** `ctx` is a seam for tests; the views pass none. */
+export function startLive(root: string, redraw: () => void, ctx = makeCtx(root, loadConfig(root))): LiveProject {
+  const config = ctx.config;
   const store = new StateStore(root);
   const journal = new Journal(root);
   const load = () => snapshot(root, config, store.all(), journal.read());
@@ -95,8 +95,8 @@ export function startLive(root: string, redraw: () => void): LiveProject {
     }
     try {
       const rows = await routineStats(ctx);
-      // A failed source lookup (offline, gh missing) leaves the last known rows.
-      if (project.live.routines === undefined || rows.every((r) => r.open !== null)) project.live.routines = rows;
+      // A failed source lookup (offline, gh missing) never replaces rows: nothing is set until the first success, and the last good rows stay after.
+      if (rows.every((r) => r.open !== null)) project.live.routines = rows;
     } catch {
       // keep the last known rows
     }
