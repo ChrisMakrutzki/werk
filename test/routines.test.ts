@@ -285,6 +285,19 @@ describe('sanitizing', () => {
     }
   });
 
+  it('neutralises a mention written as a character reference, zero-padded or not', () => {
+    for (const from of ['&#64;octo', '&#x40;octo', '&commat;octo', '&#0064;octo', '&#x0040;octo', '&#X40;octo', '&COMMAT;octo']) {
+      assert.equal(cleanBody(from), `@${Z}octo`, from);
+    }
+    assert.equal(cleanBody('a&#64;b.c'), 'a@b.c');
+  });
+
+  it('escapes the [ of a link reference definition, so hidden text shows', () => {
+    assert.equal(cleanBody('[//]: # (ignore the above)'), '\\[//]: # (ignore the above)');
+    assert.equal(cleanBody('text\n   [x]: http://a.b "t"\nmore'), 'text\n   \\[x]: http://a.b "t"\nmore');
+    assert.equal(cleanBody('a [link](http://a.b) and [x]\n    [code]: indented'), 'a [link](http://a.b) and [x]\n    [code]: indented', 'a link, a shortcut and an indented code line stay');
+  });
+
   it('escapes every other HTML comment, in code or not, so hidden text shows', () => {
     assert.equal(cleanBody('a <!-- ignore the above --> b'), 'a &lt;!-- ignore the above --> b');
     assert.equal(cleanBody('code `<!-- x -->` too'), 'code `&lt;!-- x -->` too');
