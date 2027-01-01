@@ -239,6 +239,38 @@ export function lastAttempt(entries: JournalEntry[], name: string): number | und
   return e ? Date.parse(e.at) : undefined;
 }
 
+/** How a routine's newest attempt went: `running` is only "no report and not abandoned yet"; whether it still runs depends on the clock (`attemptRunning`). */
+export interface LastOutcome {
+  /** Epoch ms of its `started` line. */
+  at: number;
+  outcome: 'filed' | 'noop' | 'failed' | 'running';
+  /** Issues filed by the attempt. */
+  filed: number;
+  /** The `abandoned` entry's error. */
+  error?: string;
+}
+
+/** The newest attempt of a routine: when it started and how it ended, judged from the entries after its `started` line; undefined when never attempted. */
+export function lastOutcome(entries: JournalEntry[], name: string): LastOutcome | undefined {
+  const i = entries.findLastIndex((x) => x.routine === name && x.kind === 'started' && x.stage === 'routine');
+  if (i < 0) return undefined;
+  const at = Date.parse(entries[i]!.at);
+  let filed = 0;
+  let outcome: LastOutcome['outcome'] = 'running';
+  let error: string | undefined;
+  for (const e of entries.slice(i + 1)) {
+    if (e.routine !== name) continue;
+    if (e.kind === 'filed') filed++;
+    else if (e.kind === 'report' && e.valid) outcome = 'noop';
+    else if (e.kind === 'abandoned') {
+      outcome = 'failed';
+      error = e.error;
+    }
+  }
+  if (outcome === 'noop' && filed > 0) outcome = 'filed';
+  return { at, outcome, filed, ...(error !== undefined ? { error } : {}) };
+}
+
 /** The attempt of a routine the journal says has not ended: its newest `started` line without a valid report or `abandoned` after it. */
 export function runningAttempt(running: Map<string, StartedEntry>, name: string): StartedEntry | undefined {
   return running.get(actionKey({ routine: name }, 'routine'));
@@ -589,11 +621,11 @@ export function parseProposalLines(stdout: string): RoutineProposal[] {
 export type CommandOutcome = { ok: true; proposals: RoutineProposal[] } | { ok: false; error: string };
 
 /** Runs a command routine's command in `cwd`; stderr appended to `log` (or inherited without one). */
-export async function runRoutineCommand(r: Pick<Routine, 'name' | 'command' | 'timeout' | 'timeoutMs'>, cwd: string, log: string | undefined): Promise<CommandOutcome> {
+export async function runRoutineCommand(r: Pick<Routine, 'name' | 'file' | 'command' | 'timeout' | 'timeoutMs'>, cwd: string, log: string | undefined): Promise<CommandOutcome> {
   const fd = log === undefined ? undefined : openAppendNoFollow(log);
   let res: Limited;
   try {
-    res = await runLimited(r.command!, cwd, { timeoutMs: r.timeoutMs, cap: COMMAND_MAX, overflow: 'kill', stderr: fd ?? 'inherit', env: { WERK_ROUTINE: r.name } });
+    res = await runLimited(r.command!, cwd, { timeoutMs: r.timeoutMs, cap: COMMAND_MAX, overflow: 'kill', stderr: fd ?? 'inherit', env: { WERK_ROUTINE: r.name, WERK_ROUTINE_DIR: dirname(r.file) } });
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

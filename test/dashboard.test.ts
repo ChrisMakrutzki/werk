@@ -257,6 +257,7 @@ describe('dashboard extras', () => {
     assert.match(s, /Activity +transitions per 4 hours, last 7 days/);
     assert.match(s, /Merges +14 days .* 7 merged, 3 by werk/);
     assert.match(s, /Jobs +7 done/);
+    assert.match(s, /Routines +deps 3d ago, filed 1 \(2 open\); flaky-tests 9d ago, noop; lint never/);
     d.press('escape');
     assert.equal(d.ui.stats, false);
   });

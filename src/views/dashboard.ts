@@ -29,7 +29,7 @@ import {
   text,
 } from 'tui';
 import type { Config } from '../config.js';
-import { duration } from '../stats.js';
+import { duration, routinesLine } from '../stats.js';
 import { cardBody, drawCard, PAD } from './card.js';
 import { drawTiles, TILE_CARD_ROWS } from './tiles.js';
 import { formatTokens } from '../usage.js';
@@ -633,7 +633,7 @@ function drawStats(frame: Frame, model: DashModel, open: boolean, onClose: () =>
   const columns = Math.min(frame.rect.columns - 4, 110);
   const stages = Math.max(1, statStages(model).length);
   // Stages, the chart's eight rows, merges, models and jobs, the headings and gaps between them, and the border.
-  const rows = Math.min(frame.rect.rows - 2, TILE_CARD_ROWS + 1 + stages + 8 + 2 + 5 + 2);
+  const rows = Math.min(frame.rect.rows - 2, TILE_CARD_ROWS + 1 + stages + 8 + 2 + 5 + 2 + 1);
   Dialog.Root(frame, { id: 'stats', title: ' stats ', open, onOpenChange: (o) => !o && onClose() }, (root) =>
     Dialog.Content(root, center(frame.rect, columns, rows), (dialog) => {
       const r = inset(dialog.rect, [0, 1]);
@@ -704,6 +704,11 @@ function drawStats(frame: Frame, model: DashModel, open: boolean, onClose: () =>
         const lead = done.length ? duration(Math.round(done.reduce((n, j) => n + j.lead_ms!, 0) / done.length)) : '–';
         const x = text(frame, r.x, y, 'Jobs', heading, r);
         text(frame, x + 2, y, `${done.length} done, claim to done ${lead} on average · ${gate} gate runs, ${failed} failed · ${rounds} review rounds`, frame.theme.muted, r);
+        y++;
+      }
+      if (y < r.y + r.rows && model.live.routines?.length) {
+        const x = text(frame, r.x, y, 'Routines', heading, r);
+        text(frame, x + 2, y, routinesLine(model.live.routines, model.snap.now), frame.theme.muted, r);
       }
     }),
   );

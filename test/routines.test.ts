@@ -1,9 +1,11 @@
 // Routines, the pure parts: the files, origins and states, due and order, sanitizing, dedup, the filed body.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { ConfigError } from '../src/config.js';
 import type { JournalEntry } from '../src/journal.js';
@@ -22,15 +24,18 @@ import {
   filedBy,
   isDue,
   issueBody,
+  lastOutcome,
   loadRoutines,
   parseProposalLines,
   parseRoutineFile,
+  routinePrompt,
   runContext,
   runLimited,
   sanitizeProposal,
   TITLE_MAX,
 } from '../src/routines.js';
 import { routinesCheck } from '../src/doctor.js';
+import { type RoutineStat, routinesLine } from '../src/stats.js';
 import { config } from './helpers.js';
 
 const parse = (text: string, name = 'x') => parseRoutineFile(name, `.werk/routines/${name}.md`, `/x/${name}.md`, text);
@@ -538,5 +543,148 @@ describe('doctor: routines', () => {
     const c = routinesCheck(config({ source: { kind: 'github-project', owner: 'o', number: 1, status } }), root, join(root, 'none'));
     assert.equal(c.ok, false);
     assert.match(c.detail, /a\.md: .*source\.backlog/);
+  });
+});
+
+// ── examples, outcomes and the stats line ─────────────────────────────────
+
+const EXAMPLES = fileURLToPath(new URL('../../skills/werk-setup/routines/', import.meta.url));
+const example = (f: string) => readFileSync(join(EXAMPLES, f), 'utf8');
+
+describe('the example routines', () => {
+  it('flaky-tests parses as an agent routine and renders its prompt', () => {
+    const r = parseRoutineFile('flaky-tests', 'flaky-tests.md', join(EXAMPLES, 'flaky-tests.md'), example('flaky-tests.md'));
+    assert.deepEqual([r.agent, r.context, r.labels, r.max_issues, r.every], ['balanced', ['werk log --stats'], ['tests'], 1, '7d']);
+    const prompt = routinePrompt(join(EXAMPLES, '..', '..', '..'), r, { cwd: '/c', base: 'main', resultFile: '/c/r.json', context: [], earlier: '(none)' });
+    assert.ok(prompt.includes(r.body));
+    assert.match(prompt, /timing/i);
+  });
+
+  it('deps parses as a command routine', () => {
+    const r = parseRoutineFile('deps', 'deps.md', join(EXAMPLES, 'deps.md'), example('deps.md'));
+    assert.deepEqual([r.command, r.agent, r.max_issues, r.labels, r.timeout], ['sh "$WERK_ROUTINE_DIR/deps.sh"', undefined, 2, ['dependencies'], '5m']);
+  });
+});
+
+describe('deps.sh', () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'werk-deps-sh-'));
+    mkdirSync(join(dir, 'bin'));
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  /** A stub `npm` first on PATH that prints the canned JSON per subcommand (and exits 1, as npm does when it finds something). */
+  const stubNpm = (audit: string, outdated: string) => {
+    writeFileSync(join(dir, 'audit.json'), audit);
+    writeFileSync(join(dir, 'outdated.json'), outdated);
+    writeFileSync(join(dir, 'bin', 'npm'), `#!/bin/sh\ncat "${dir}/$1.json"\nexit 1\n`);
+    chmodSync(join(dir, 'bin', 'npm'), 0o755);
+  };
+  const run = () => spawnSync('sh', [join(EXAMPLES, 'deps.sh')], { cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${join(dir, 'bin')}:${process.env.PATH}` } });
+
+  it('prints audit proposals most severe first, then outdated majors, with the lockfile version', () => {
+    writeFileSync(join(dir, 'package.json'), '{}');
+    writeFileSync(join(dir, 'package-lock.json'), JSON.stringify({ packages: { '': {}, 'node_modules/@types/node': { version: '18.0.0' }, 'node_modules/minor': { version: '1.1.0' }, 'node_modules/zed': { version: '2.0.0' } } }));
+    const adv = (title: string) => ({ source: 1, name: 'x', title, url: `https://example.test/${title}`, severity: 'high', range: '<2.0.0' });
+    stubNpm(
+      JSON.stringify({
+        vulnerabilities: {
+          lowpkg: { name: 'lowpkg', severity: 'low', via: [adv('low one')], range: '<1', fixAvailable: true },
+          'left-pad': { name: 'left-pad', severity: 'high', via: [adv('Prototype pollution')], range: '<1.3.0', fixAvailable: { name: 'left-pad', version: '1.3.0', isSemVerMajor: false } },
+        },
+      }),
+      JSON.stringify({
+        '@types/node': { wanted: '18.0.0', latest: '22.1.0' },
+        minor: { current: '1.1.0', wanted: '1.1.0', latest: '1.9.0' },
+        zed: { current: '2.0.0', wanted: '2.0.0', latest: '3.0.1' },
+        nolock: { wanted: '1.0.0', latest: '9.0.0' },
+      }),
+    );
+    const r = run();
+    assert.equal(r.status, 0, r.stderr);
+    const ps = parseProposalLines(r.stdout);
+    assert.deepEqual(
+      ps.map((p) => [p.title, p.fingerprint]),
+      [
+        ['Fix high vulnerability in left-pad', 'audit-left-pad'],
+        ['Update @types/node from 18.0.0 to 22.1.0', 'outdated-types-node-22'],
+        ['Update zed from 2.0.0 to 3.0.1', 'outdated-zed-3'],
+      ],
+    );
+    assert.match(ps[0]!.body, /package\.json/);
+    assert.match(ps[0]!.body, /Prototype pollution \(https:\/\/example\.test\/Prototype pollution\), affects <2\.0\.0/);
+    assert.match(ps[0]!.body, /npm install left-pad@1\.3\.0/);
+    assert.match(ps[1]!.body, /npm install @types\/node@22\.1\.0/);
+    assert.match(ps[1]!.body, /gate must pass/);
+  });
+
+  it('prints nothing and exits 0 without a package.json, and with nothing to propose', () => {
+    stubNpm('{}', '{}');
+    assert.deepEqual([run().status, run().stdout], [0, '']);
+    writeFileSync(join(dir, 'package.json'), '{}');
+    const r = run();
+    assert.deepEqual([r.status, r.stdout], [0, '']);
+  });
+
+  it('fails when npm prints no JSON', () => {
+    writeFileSync(join(dir, 'package.json'), '{}');
+    stubNpm('', '{}');
+    const r = run();
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /npm audit --json printed no JSON/);
+  });
+});
+
+describe('lastOutcome', () => {
+  const at = (m: number) => new Date(Date.UTC(2026, 0, 1, 0, m)).toISOString();
+  const started = (m: number): JournalEntry => ({ at: at(m), routine: 'r', kind: 'started', stage: 'routine', attempt: `a${m}`, command: 'x' });
+  const filed = (m: number, n: number): JournalEntry => ({ at: at(m), routine: 'r', kind: 'filed', fp: `f${n}`, number: n, title: 't' });
+  const report = (m: number, valid = true): JournalEntry => ({ at: at(m), routine: 'r', kind: 'report', stage: 'routine', valid });
+  const abandoned = (m: number): JournalEntry => ({ at: at(m), routine: 'r', kind: 'abandoned', stage: 'routine', error: 'exit 1' });
+
+  it('never attempted: undefined', () => assert.equal(lastOutcome([], 'r'), undefined));
+  it('filed k', () => assert.deepEqual(lastOutcome([started(1), filed(2, 5), filed(2, 6), report(3)], 'r'), { at: Date.parse(at(1)), outcome: 'filed', filed: 2 }));
+  it('noop: a valid report with nothing filed', () => assert.deepEqual(lastOutcome([started(1), report(2)], 'r'), { at: Date.parse(at(1)), outcome: 'noop', filed: 0 }));
+  it('failed, with its error', () => assert.deepEqual(lastOutcome([started(1), abandoned(2)], 'r'), { at: Date.parse(at(1)), outcome: 'failed', filed: 0, error: 'exit 1' }));
+  it('running: neither a report nor abandoned, and an invalid report does not end it', () => {
+    assert.equal(lastOutcome([started(1)], 'r')!.outcome, 'running');
+    assert.equal(lastOutcome([started(1), report(2, false)], 'r')!.outcome, 'running');
+  });
+  it('a newer started resets it, and other routines do not count', () => {
+    const other: JournalEntry = { at: at(9), routine: 'o', kind: 'abandoned', stage: 'routine', error: 'x' };
+    assert.deepEqual(lastOutcome([started(1), filed(2, 5), report(3), started(4), other], 'r'), { at: Date.parse(at(4)), outcome: 'running', filed: 0 });
+  });
+});
+
+describe('the routines line', () => {
+  const NOW = Date.parse('2026-12-11T12:00:00Z');
+  const ago = (ms: number) => new Date(NOW - ms).toISOString();
+  const stat = (o: Partial<RoutineStat> & { name: string }): RoutineStat => ({ last_attempt: null, outcome: null, filed: 0, open: [], ...o });
+  const H = 3600e3;
+
+  it('says when it ran, how it went and how many issues are open', () => {
+    const rows = [
+      stat({ name: 'deps', last_attempt: ago(3 * 24 * H), outcome: 'filed', filed: 1, open: [1, 2] }),
+      stat({ name: 'flaky-tests', last_attempt: ago(9 * 24 * H), outcome: 'noop' }),
+      stat({ name: 'lint' }),
+    ];
+    assert.equal(routinesLine(rows, NOW), 'deps 3d ago, filed 1 (2 open); flaky-tests 9d ago, noop; lint never');
+  });
+
+  it('failed, running, off, and unknown open counts', () => {
+    assert.equal(routinesLine([stat({ name: 'a', last_attempt: ago(H), outcome: 'failed', error: 'exit 1' })], NOW), 'a 1h ago, failed');
+    assert.equal(routinesLine([stat({ name: 'a', last_attempt: ago(H), outcome: 'running' })], NOW), 'a 1h ago, running');
+    assert.equal(routinesLine([stat({ name: 'a', last_attempt: ago(H), outcome: 'noop', off: 'disabled in config' })], NOW), 'a 1h ago, noop, off');
+    assert.equal(routinesLine([stat({ name: 'a', last_attempt: ago(H), outcome: 'filed', filed: 1, open: null })], NOW), 'a 1h ago, filed 1 (open unknown)');
+    assert.equal(routinesLine([stat({ name: 'a', open: [4] })], NOW), 'a never (1 open)');
+  });
+
+  it('ages: minutes under an hour, hours under 48, else days', () => {
+    const at = (ms: number) => routinesLine([stat({ name: 'a', last_attempt: ago(ms), outcome: 'noop' })], NOW);
+    assert.equal(at(45 * 60e3), 'a 45m ago, noop');
+    assert.equal(at(5 * H), 'a 5h ago, noop');
+    assert.equal(at(47 * H), 'a 47h ago, noop');
+    assert.equal(at(3 * 24 * H), 'a 3d ago, noop');
   });
 });

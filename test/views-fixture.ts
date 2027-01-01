@@ -49,6 +49,11 @@ export function fixtureProject(): { snap: Snapshot; live: Live; root: string } {
   mkdirSync(join(root, '.werk', 'state', 'live', '13'), { recursive: true });
   writeFileSync(join(root, '.werk', 'state', 'live', '13', 'build.log'), '11:48:02  init  session s13 model opus\n11:48:09  tool  Read src/slug.ts\n11:48:30  say  Adding the toggle.\n11:49:15  tool  Bash npm test\n');
   live.lastTool.set(agentKey({ issue: 13, stage: 'build' }), lastTool(readFileSync(join(root, '.werk', 'state', 'live', '13', 'build.log'), 'utf8'))!);
+  live.routines = [
+    { name: 'deps', last_attempt: at(3 * 24 * 60), outcome: 'filed', filed: 1, open: [301, 302] },
+    { name: 'flaky-tests', last_attempt: at(9 * 24 * 60), outcome: 'noop', filed: 0, open: [] },
+    { name: 'lint', last_attempt: null, outcome: null, filed: 0, open: [] },
+  ];
   const c = config({ merge: { auto: 'low-risk' } });
   return { snap: { ...snapshot(root, c, jobs, entries, NOW), project: 'sandbox' }, live, root };
 }
