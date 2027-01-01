@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
@@ -13,7 +14,7 @@ import { clock, describe, type JournalEntry } from './journal.js';
 import { logs } from './logs.js';
 import { TransitionError } from './machine.js';
 import { entrySubject, parseSubject, type Subject, subjectKey, subjectLabel } from './subject.js';
-import { runIssue } from './issues.js';
+import { openEditor, runIssue } from './issues.js';
 import { issueRef, parseIssueRef } from './types.js';
 import { describeRoutineReport, lastRun } from './routines.js';
 import { run, runAgent, runRoutine } from './run.js';
@@ -49,6 +50,7 @@ Commands:
                                            --since: only jobs with a journal entry at or after that time (last-routine:<name>: when that routine last ran)
   resume <issue> [--answer <text>]         take a job out of needs-human; --answer: the person's answer to the question a builder stopped with (a job that left build)
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
+  spec edit <issue> [--file <path>]        replace the job's stored spec with the file, or with what $VISUAL or $EDITOR leaves; journals it, posts it on the issue, keeps the stage
   log [<subject>] [--since <duration|time|last-routine:<name>>] [--stats]
                                            the journal, oldest first: claims, transitions, effects, agents, gates, checks;
                                            --since: a duration ("1h") or a date ("2026-12-12"), a local time ("2026-12-12 21:04", as printed here) or one with Z or an offset,
@@ -246,6 +248,10 @@ function printHuman(cmd: string, out: unknown, source: { kind: string }): void {
   if (cmd === 'report' && (out as { routine?: string }).routine !== undefined) {
     return console.log(describeRoutineReport(out as Parameters<typeof describeRoutineReport>[0], ref));
   }
+  if (cmd === 'spec') {
+    const s = out as Awaited<ReturnType<typeof engine.editSpec>>;
+    return console.log(`${ref(s.issue)}: ${s.changed ? `spec edited (${s.stage})` : 'spec unchanged'}`);
+  }
   if (cmd === 'drop') {
     const d = out as Awaited<ReturnType<typeof engine.drop>>;
     for (const s of d.steps) console.log(`${d.dry_run ? 'would ' : ''}${s}`);
@@ -276,6 +282,7 @@ async function main(argv: string[]): Promise<number> {
         follow: { type: 'boolean', short: 'f' },
         stage: { type: 'string' },
         answer: { type: 'string' },
+        file: { type: 'string' },
         reviewer: { type: 'string' },
         failed: { type: 'boolean' },
         tokens: { type: 'string' },
@@ -485,6 +492,31 @@ async function main(argv: string[]): Promise<number> {
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd), values.answer);
         break;
+      case 'spec': {
+        const usage = 'usage: werk spec edit <issue> [--file <path>]';
+        const n = positionals[1] === 'edit' && positionals.length === 3 ? parseIssueRef(positionals[2]!) : null;
+        if (n === null) throw new UsageError(usage);
+        let text: string;
+        if (values.file !== undefined) {
+          try {
+            text = readFileSync(values.file, 'utf8');
+          } catch (e) {
+            throw new Error(`cannot read ${values.file}: ${(e as Error).message}`);
+          }
+        } else {
+          const dir = mkdtempSync(join(tmpdir(), 'werk-spec-'));
+          try {
+            const tmp = join(dir, 'spec.md');
+            writeFileSync(tmp, engine.currentSpec(ctx, n));
+            openEditor(tmp);
+            text = readFileSync(tmp, 'utf8');
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+          }
+        }
+        out = await engine.editSpec(ctx, n, text);
+        break;
+      }
       case 'drop':
         out = await engine.drop(ctx, issueArg(positionals, cmd), values['dry-run'] ?? false);
         break;

@@ -34,6 +34,8 @@ export type JournalEvent =
   | { kind: 'filed'; fp: string; number: number; title: string }
   | { kind: 'waiting'; on: number[]; error?: string; awaiting_review?: number; files?: string[] }
   | { kind: 'dropped' }
+  /** `werk spec edit` replaced the job's spec.md at `path`; the stage did not change. */
+  | { kind: 'spec-edited'; path: string }
   /** The gate's changed paths that match the hold globs changed while the merge policy would let werk merge: a person merges while any is listed. */
   | { kind: 'merge-hold'; paths: string[] }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
@@ -228,6 +230,9 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       break;
     case 'dropped':
       what = 'dropped';
+      break;
+    case 'spec-edited':
+      what = `spec edited (${e.path})`;
       break;
     case 'merge-hold':
       what = e.paths.length ? `merge held for a person: changes ${e.paths.join(', ')}` : 'merge hold released';

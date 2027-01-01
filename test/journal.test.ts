@@ -22,6 +22,12 @@ suite('describe: repro', () => {
   it('says timed out', () => assert.match(repro({ timed_out: true }), /\(timed out\)/));
 });
 
+suite('describe: spec-edited', () => {
+  it('names the spec file', () => {
+    assert.match(describe({ at: '2026-01-01T00:00:00.000Z', issue: 7, kind: 'spec-edited', path: '/p/.werk/state/7/spec.md' }), /#7  spec edited \(\/p\/\.werk\/state\/7\/spec\.md\)$/);
+  });
+});
+
 suite('describe: waiting', () => {
   it('names the overlapping files', () => {
     assert.match(describe({ at: '2026-01-01T00:00:00.000Z', issue: 7, kind: 'waiting', on: [12, 14], files: ['README.md', 'src/engine.ts'] }), /#7  waiting on #12, #14: overlapping files README\.md, src\/engine\.ts$/);
