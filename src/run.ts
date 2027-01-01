@@ -583,15 +583,16 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
   /**
    * Reports a finished agent action; a first rejection says so in its prompt and asks the caller to start it again, a second
    * leaves it for a person. `moved` (`werk agent`) says whether the job went on without the action: then nothing is reported,
-   * journaled or started.
+   * journaled or started. A reviewer whose result the closing round already used is not moved: it is reported (`counted`) whatever its
+   result file holds, since the round already used it.
    */
-  async function finishAgent(a: Action, session?: string, usage?: Usage, moved?: () => { issue: number; stage: string } | null): Promise<Finish> {
+  async function finishAgent(a: Action, session?: string, usage?: Usage, moved?: (counted?: boolean) => { issue: number; stage: string } | null): Promise<Finish> {
     const k = key(a);
     const own = checkOwn(a);
     const gone = moved?.();
-    if (gone) return { kind: 'moved', at: gone };
+    if (gone && moved!(true)) return { kind: 'moved', at: gone };
     // A routine with no result (missing or blank) failed its attempt: the report says so, and it is not rejected for a rerun.
-    if (own === null || resultAbsent(a)) {
+    if (gone || own === null || resultAbsent(a)) {
       try {
         const out = await handlers(a.subject).report(a, { ...(session ? { session } : {}), ...(usage ? { usage } : {}) });
         markHandled(a);
@@ -854,8 +855,8 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 }
 
 /** Where job `a` is now when it moved on without the action; null for a routine, which never moves on. */
-function movedOnIssue(ctx: Ctx, a: Action): { issue: number; stage: string } | null {
-  return isIssue(a.subject) ? engine.movedOn(ctx, { issue: a.subject.issue, stage: a.stage, reviewer: a.reviewer }) : null;
+function movedOnIssue(ctx: Ctx, a: Action, counted?: boolean): { issue: number; stage: string } | null {
+  return isIssue(a.subject) ? engine.movedOn(ctx, { issue: a.subject.issue, stage: a.stage, reviewer: a.reviewer }, { counted }) : null;
 }
 
 /** What `werk agent` ends with: its exit code, and what it prints (the object `werk report --json` prints, or an error). Both are absent for an interrupt. */
@@ -900,7 +901,7 @@ export async function runAgent(ctx: Ctx, a: Action, opts: { signals?: NodeJS.Eve
     }
   };
 
-  const moved = () => movedOnIssue(ctx, a);
+  const moved = (counted?: boolean) => movedOnIssue(ctx, a, counted);
   const reportOut = (out: NonNullable<AgentOutcome['out']>): AgentOutcome => ({ code: 0, out });
 
   async function body(): Promise<AgentOutcome> {

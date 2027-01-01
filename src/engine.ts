@@ -937,10 +937,21 @@ export async function agentAction(ctx: Ctx, subject: Subject | number, reviewer?
   });
 }
 
-/** Where job `a.issue` (an issue only: a routine never moves on) is now when `werk agent` must not go on with `a` (the stage changed, the reviewer is not pending any more, the job is gone); else null. */
-export function movedOn(ctx: Ctx, a: { issue: number; stage: ActionStage; reviewer?: string }): { issue: number; stage: Stage | 'dropped' } | null {
+/** Whether `reviewer`'s result was already used by a closed round (listed in `review.counted`, not a check, not pending in the current round): its report is journaled without changing the job. */
+function countedLate(ctx: Ctx, job: Job, reviewer: string | undefined, failed?: boolean): boolean {
+  if (reviewer === undefined || failed) return false;
+  if (ctx.config.reviewers.find((x) => x.name === reviewer)?.check !== undefined) return false;
+  return (job.review.counted ?? []).includes(reviewer) && !(job.stage === 'review' && (job.review.pending ?? []).includes(reviewer));
+}
+
+/**
+ * Where job `a.issue` (an issue only: a routine never moves on) is now when `werk agent` must not go on with `a` (the stage changed, the reviewer is not pending any more, the job is gone); else null.
+ * With `counted` (the finishing check), a reviewer whose result the closed round already used is not moved: its report is still due. Before a launch or rerun it stays moved.
+ */
+export function movedOn(ctx: Ctx, a: { issue: number; stage: ActionStage; reviewer?: string }, opts: { counted?: boolean } = {}): { issue: number; stage: Stage | 'dropped' } | null {
   const job = ctx.store.get(a.issue);
   if (!job) return { issue: a.issue, stage: 'dropped' };
+  if (opts.counted && countedLate(ctx, job, a.reviewer)) return null;
   const there = job.stage === a.stage && (a.reviewer === undefined || ((job.review.pending ?? []).includes(a.reviewer) && !job.review.failed?.includes(a.reviewer)));
   return there ? null : { issue: a.issue, stage: job.stage };
 }
@@ -1190,7 +1201,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
     if (job.held) throw new UsageError(heldMessage(ctx, job, 'there is no result to report yet'));
 
     const isCheck = opts.reviewer !== undefined && ctx.config.reviewers.find((x) => x.name === opts.reviewer)?.check !== undefined;
-    const late = opts.reviewer !== undefined && !opts.failed && !isCheck && (job.review.counted ?? []).includes(opts.reviewer) && !(job.stage === 'review' && (job.review.pending ?? []).includes(opts.reviewer));
+    const late = countedLate(ctx, job, opts.reviewer, opts.failed);
     if (late) return reportCounted(ctx, job, opts, opts.reviewer!);
 
     if (job.stage === 'intake' || job.stage === 'spec' || job.stage === 'build') {

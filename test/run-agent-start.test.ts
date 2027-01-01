@@ -154,6 +154,70 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(!existsSync(join(root, '.werk', 'state', '7.start.lock')), 'the lock is released');
     });
 
+    it('reports a reviewer whose result the closing round already used: counted, with its session and usage', async () => {
+      setup(claudeSandboxed() + UX);
+      toReview();
+      mark('claude-wait-review.ux');
+      const ux = only(7, 'review', 'ux');
+      const running = spawnAgent(ux);
+      try {
+        await sleepUntil(() => existsSync(join(fixture, 'claude-waiting-review.ux')));
+        assert.ok(existsSync(join(fixture, 'claude-waiting-review.ux')), 'the ux reviewer runs and waits');
+        writeFileSync(ux.result_file!, '{"verdict":"changes","findings":[{"file":"src/a.ts","line":4,"severity":"must","summary":"fix it"}]}');
+        const closing = sh(only(7, 'review', 'code'));
+        assert.equal(closing.code, 0, closing.err);
+        assert.equal(stage(7), 'build');
+      } finally {
+        rmSync(join(fixture, 'claude-wait-review.ux'), { force: true });
+      }
+      const r = await running.exited;
+      assert.equal(r.code, 0, r.err);
+      assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'build', counted: true });
+      const sid = claudeCalls('review.ux')[0]!.sid;
+      const mine = reports().filter((e) => e.reviewer === 'ux');
+      assert.equal(mine.length, 1, JSON.stringify(mine));
+      assert.equal(mine[0]!.valid, true);
+      assert.equal(mine[0]!.counted, true);
+      assert.equal(mine[0]!.session, sid);
+      assert.ok(mine[0]!.usage);
+      assert.equal(journal().filter((e) => e.kind === 'abandoned').length, 0);
+      const state = JSON.parse(readFileSync(join(root, '.werk', 'state', '7.json'), 'utf8')) as { sessions: Record<string, string>; review: { counted?: string[] } };
+      assert.equal(state.sessions['review:ux'], sid);
+      assert.ok(!state.review.counted?.includes('ux'));
+      step('build');
+      assert.equal(werk('gate', '7').code, 0);
+      assert.equal(stage(7), 'review');
+      const again = sh(only(7, 'review', 'ux'));
+      assert.equal(again.code, 0, again.err);
+      const calls = claudeCalls('review.ux');
+      assert.equal(calls.at(-1)!.mode, 'resume');
+      assert.equal(calls.at(-1)!.sid, sid);
+    });
+
+    it('still treats a reviewer neither pending nor counted as moved: nothing journaled', async () => {
+      setup(claudeSandboxed() + UX);
+      toReview();
+      mark('claude-wait-review.ux');
+      const ux = only(7, 'review', 'ux');
+      const running = spawnAgent(ux);
+      try {
+        await sleepUntil(() => existsSync(join(fixture, 'claude-waiting-review.ux')));
+        writeFileSync(ux.result_file!, '{"verdict":"approve","findings":[]}');
+        assert.equal(sh(only(7, 'review', 'code')).code, 0);
+        // A second report for ux's result would leave `counted` too: drop it, as if ux had been reported already.
+        const f = join(root, '.werk', 'state', '7.json');
+        const st = JSON.parse(readFileSync(f, 'utf8')) as { review: { counted?: string[] } };
+        delete st.review.counted;
+        writeFileSync(f, JSON.stringify(st));
+      } finally {
+        rmSync(join(fixture, 'claude-wait-review.ux'), { force: true });
+      }
+      const r = await running.exited;
+      assert.equal(r.code, 0, r.err);
+      assert.equal(JSON.parse(r.out).counted, undefined);
+      assert.equal(reports().filter((e) => e.reviewer === 'ux').length, 0);
+    });
+
     it('gives each agent process of a job its own env file and proxy, which outlive a sibling that exits', async () => {
       setup(claudeSandboxed() + UX);
       toReview();
