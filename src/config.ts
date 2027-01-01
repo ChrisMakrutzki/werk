@@ -261,6 +261,10 @@ export const Config = z
         poll: Duration.default(2 * 60e3),
         /** `werk run --watch`: the longest wait before a failed action (or a failed `next`) is tried again; the waits double from a minute. */
         max_backoff: Duration.default(30 * 60e3),
+        /** `werk run`: a shell command run with the events that need a person (`werk events --needs-you`), one per line on stdin and joined in $WERK_EVENTS. */
+        notify: z.string().min(1).optional(),
+        /** How long `werk run` collects events that need a person before it runs `notify` once with all of them. */
+        notify_batch: Duration.default(60e3),
         /** Removed key: only here to say so. */
         pal_agent: z.unknown().optional(),
       })

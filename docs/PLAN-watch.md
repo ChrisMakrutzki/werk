@@ -62,7 +62,10 @@ As built: `paused` and `stopping` live in the lock, written through a serialised
 
 *Done when* walk tests cover pause (a ready issue stays unclaimed, an in-flight job still reaches done), resume, stop and stop --now.
 
-### 4. Events and notify
+### 4. Events and notify (built 2027-01-02)
+
+As built: driver notes go to their own log, `.werk/state/driver.jsonl`, not the journal (no driver subject needed). There is no `idle` driver event: a watcher goes idle after every job, and the chat has nothing to do about it. `src/events.ts` holds the kind table and turns journal entries and notes into self-contained lines; `EventReader` tails both files by byte offset. `--since` is strictly after. `werk run` (every mode) collects needs-you events every second and runs `notify` per batch, flushing at the end and before a restart; a crash is sent directly. Tests: `test/events.test.ts`, doctor's `run notify` row in `test/validation.test.ts`.
+
 
 - One table in code of event kinds a person cares about: claimed, needs-human (with the question), needs-info, spec-review, PR ready to merge, held merge, merged, given up, routine filed, driver started/paused/idle/stopped/crashed/config-invalid. Each marked `needs_you` or not.
 - `werk events [--follow | --wait] [--since <t>] [--json]`.

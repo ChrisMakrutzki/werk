@@ -7,7 +7,7 @@
 // `werk agent` runs one sandboxed action for a session driver (`runAgent`). Both drivers call the same per-action code
 // (`createRunner`): starting an action, its stream and stops, and handling its result, so they cannot drift apart.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, type FSWatcher, lstatSync, mkdirSync, statSync, watch as fsWatch, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -19,6 +19,7 @@ import { isIssue, isRoutine, type Subject, subjectKey, subjectLabel } from './su
 import { issueRef, type Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
+import { EventReader, noteDriver, type WerkEvent } from './events.js';
 import { claimDriver, describeDriver, ownDriver, releaseDriver, touchDriver } from './driver.js';
 import { parseResult, parseRoutineResult, type ResultStage } from './results.js';
 import { describeRoutineReport, loadRoutines, type Skipped } from './routines.js';
@@ -693,9 +694,23 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
     return 2;
   }
   if (claim.replaced) say(`took over the driver lock of ${describeDriver(claim.replaced, ref)}`);
+  noteDriver(ctx.store, 'started', [opts.watch ? 'watching' : opts.once ? 'one pass' : 'until nothing is left', opts.only !== undefined ? `only ${ref(opts.only)}` : null].filter(Boolean).join(', '));
+  let code: number | undefined;
   try {
-    return await runLoop(ctx, opts);
+    code = await runLoop(ctx, opts);
+    return code;
+  } catch (e) {
+    const message = (e as Error).message;
+    noteDriver(ctx.store, 'crashed', message);
+    // The watcher's own notifier is gone with it: tell whoever listens directly.
+    const notify = ctx.config.run.notify;
+    if (notify !== undefined) {
+      const line = `werk: werk run crashed: ${message}. Fix it, then werk driver status`;
+      spawnSync('/bin/sh', ['-c', notify], { cwd: ctx.root, input: `${line}\n`, env: { ...process.env, WERK_EVENTS: line }, timeout: 10_000, stdio: ['pipe', 'ignore', 'ignore'] });
+    }
+    throw e;
   } finally {
+    if (code !== undefined) noteDriver(ctx.store, 'stopped', `exit ${code}`);
     await releaseDriver(ctx.store, 'run');
   }
 }
@@ -813,6 +828,68 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
     givenMark.delete(k);
     return false;
   }
+  // ── notify ─────────────────────────────────────────────────────────────
+  // The events that need a person, collected for `[run] notify_batch` and handed to `[run] notify` together.
+  const events = new EventReader(ctx.root, ctx.store, () => ({ config: ctx.config, job: (n) => ctx.store.get(n) }), true);
+  let pending: WerkEvent[] = [];
+  let pendingSince = 0;
+  let notifying: Promise<void> = Promise.resolve();
+  function collect(): void {
+    try {
+      for (const e of events.read()) {
+        if (!e.needs_you) continue;
+        if (!pending.length) pendingSince = Date.now();
+        pending.push(e);
+      }
+    } catch (e) {
+      say(`werk: warning: reading events for notify: ${(e as Error).message}`);
+    }
+  }
+  function notifyNow(): void {
+    // Read fresh: the config reloads only when the watcher idles, and a busy one must not drop what needs a person.
+    let command = ctx.config.run.notify;
+    if (pending.length) {
+      try {
+        command = loadConfig(ctx.root).run.notify;
+      } catch {
+        // An edit that does not load: the last loaded config's command.
+      }
+    }
+    const lines = pending.map((e) => e.text);
+    pending = [];
+    if (command === undefined || !lines.length) return;
+    notifying = notifying.then(
+      () =>
+        new Promise<void>((resolve) => {
+          const child = spawn('/bin/sh', ['-c', command], { cwd: ctx.root, env: { ...process.env, WERK_EVENTS: lines.join(' · ') }, stdio: ['pipe', 'ignore', 'pipe'] });
+          let err = '';
+          child.stderr.on('data', (d) => (err = (err + d).slice(-500)));
+          child.on('error', (e) => {
+            say(`werk: warning: [run] notify did not start: ${e.message}`);
+            resolve();
+          });
+          child.on('close', (code) => {
+            if (code !== 0) say(`werk: warning: [run] notify exited ${code}${err.trim() ? `: ${err.trim()}` : ''}`);
+            resolve();
+          });
+          child.stdin.on('error', () => {});
+          child.stdin.end(lines.map((l) => `${l}\n`).join(''));
+        }),
+    );
+  }
+  /** Sends what is pending now, and waits (at most 10 s) for the notify command. */
+  async function flushNotify(): Promise<void> {
+    collect();
+    notifyNow();
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([notifying, new Promise<void>((r) => (timer = setTimeout(r, 10_000)))]);
+    clearTimeout(timer);
+  }
+  const notifyTimer = setInterval(() => {
+    collect();
+    if (pending.length && Date.now() - pendingSince >= ctx.config.run.notify_batch) notifyNow();
+  }, 1000);
+
   /** The config as last loaded; an edit that does not load keeps it, said once per distinct error. */
   let configError: string | undefined;
   function reloadConfig(): void {
@@ -823,7 +900,10 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
       routines = loadRoutines(ctx.root, fresh);
     } catch (e) {
       const message = (e as Error).message;
-      if (message !== configError) say(`werk: warning: the config does not load, keeping the last one: ${message}`);
+      if (message !== configError) {
+        say(`werk: warning: the config does not load, keeping the last one: ${message}`);
+        noteDriver(ctx.store, 'config-invalid', message);
+      }
       configError = message;
       return;
     }
@@ -838,6 +918,8 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   async function restartIfChanged(): Promise<void> {
     if (mtime(selfFile) === selfStamp) return;
     say('werk changed on disk, restarting');
+    await flushNotify();
+    noteDriver(ctx.store, 'restarting');
     await closeAllProxies();
     try {
       process.execve!(process.execPath, [process.execPath, ...process.execArgv, ...process.argv.slice(1)], process.env);
@@ -947,9 +1029,13 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
       const now = readAsked();
       if (now.stopping) {
         say('stopping: starting nothing more, waiting for what runs');
+        noteDriver(ctx.store, 'stopping');
         break;
       }
-      if (now.paused !== asked.paused) say(now.paused ? 'paused: claiming nothing new; jobs in flight go on' : 'resumed: claiming again');
+      if (now.paused !== asked.paused) {
+        say(now.paused ? 'paused: claiming nothing new; jobs in flight go on' : 'resumed: claiming again');
+        noteDriver(ctx.store, now.paused ? 'paused' : 'resumed');
+      }
       asked = now;
       // A stopped agent's job is in needs-human before the next pass looks at it.
       await Promise.all(stops);
@@ -1029,16 +1115,22 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
     await Promise.all(stops);
   }
 
-  await Promise.race([loop(), hardStopped]);
-  if (cleanup) {
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([cleanup, hardStopped, new Promise<void>((r) => (timer = setTimeout(r, CLEANUP_MS)))]);
-    clearTimeout(timer);
+  try {
+    await Promise.race([loop(), hardStopped]);
+    if (cleanup) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([cleanup, hardStopped, new Promise<void>((r) => (timer = setTimeout(r, CLEANUP_MS)))]);
+      clearTimeout(timer);
+    }
+  } finally {
+    // Also after a throw: a watcher or timer left behind would keep the process up, and the listeners swallow signals.
+    signals.off('SIGINT', onSignal);
+    signals.off('SIGTERM', onSignal);
+    issueWatcher?.close();
+    lockWatcher?.close();
+    clearInterval(notifyTimer);
   }
-  signals.off('SIGINT', onSignal);
-  signals.off('SIGTERM', onSignal);
-  issueWatcher?.close();
-  lockWatcher?.close();
+  await flushNotify();
   // A job container left running keeps no proxy past this run.
   await closeAllProxies();
 

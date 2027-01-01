@@ -87,8 +87,9 @@ function profileChecks(config: Config, root: string): Check[] {
 }
 
 function runCheck(config: Config, root: string): Check[] {
-  const { model_command, model_resume } = config.run;
-  if (model_command === undefined) return [];
+  const { model_command, model_resume, notify } = config.run;
+  const notifyChecks: Check[] = notify === undefined ? [] : [executable(firstWord(notify), root) ? { name: 'run notify', ok: true, detail: `command ${firstWord(notify)}` } : { name: 'run notify', ok: false, detail: `not on PATH: ${firstWord(notify)}` }];
+  if (model_command === undefined) return notifyChecks;
   const words = [firstWord(model_command), ...(model_resume ? [firstWord(model_resume)] : [])];
   const missing = [...new Set(words)].filter((w) => !executable(w, root));
   const checks: Check[] = [missing.length ? { name: 'run model_command', ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: 'run model_command', ok: true, detail: `command ${words[0]}` }];
@@ -98,7 +99,7 @@ function runCheck(config: Config, root: string): Check[] {
   if (!model_command.includes('{session}')) {
     checks.push({ name: 'run model_command session', ok: true, warn: true, detail: "werk cannot continue an agent's session; returns start fresh" });
   }
-  return checks;
+  return [...checks, ...notifyChecks];
 }
 
 /** The routines: every load problem (invalid files, unknown profiles, a missing `source.backlog`), each on command routine's program, and the `routine` template when an agent routine is on. */

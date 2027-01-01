@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
+import { EventReader, eventLine, type WerkEvent } from './events.js';
 import { claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, touchDriver, updateDriver } from './driver.js';
 import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js';
 import { gitEnv } from './git.js';
@@ -42,6 +43,11 @@ Commands:
                                            holds the driver lock, and refuses while another driver works the project
   driver status|claim [--force]|release    the driver lock (.werk/state/driver.json): who drives the project, since when, last seen;
                                            claim/release: for a session driver (/werk loop) at the start and end of its loop; --force replaces a live holder
+  events [--follow | --wait] [--since <duration|time>] [--needs-you]
+                                           what a person watching cares about, one line each: claims, jobs that need you (with what to run),
+                                           PRs ready, merges, the driver's own life; --follow: keep printing; --wait: wait for the next, print it, exit;
+                                           --since: only events after that time (the last event's "at" re-arms --wait without a repeat);
+                                           --needs-you: only those that need a person
   driver pause|resume|stop [--now]         pause: the driver claims no ready issue (jobs in flight go on) until resume;
                                            stop: werk run starts nothing more, waits for what runs and exits; --now: SIGTERM, stopping its agents
   routines [show <name>]                   the routines: origin, kind, every, state, last attempt, due, open issues; show: the effective file
@@ -312,6 +318,8 @@ async function main(argv: string[]): Promise<number> {
         'no-edit': { type: 'boolean' },
         force: { type: 'boolean' },
         now: { type: 'boolean' },
+        wait: { type: 'boolean' },
+        'needs-you': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -387,6 +395,8 @@ async function main(argv: string[]): Promise<number> {
     // A session driver's commands keep its lock fresh.
     if (cmd === 'next' || cmd === 'started' || cmd === 'report') await touchDriver(ctx.store, 'session');
     switch (cmd) {
+      case 'events':
+        return await eventsCommand(ctx, { follow: values.follow ?? false, wait: values.wait ?? false, needsYou: values['needs-you'] ?? false, ...(values.since !== undefined ? { since: cutoffArg(values.since, ctx) } : {}) }, json);
       case 'driver':
         return await driverCommand(ctx, positionals, { force: values.force ?? false, now: values.now ?? false }, json);
       case 'next': {
@@ -561,6 +571,33 @@ async function main(argv: string[]): Promise<number> {
     if (json) console.log(JSON.stringify(e instanceof engine.EffectError ? { error: message, state_changed: e.stateChanged } : { error: message }));
     else console.error(`werk: ${message}`);
     return usage ? 2 : 1;
+  }
+}
+
+/** `werk events`: the events so far, or (`--follow`, `--wait`) the ones that come. */
+async function eventsCommand(ctx: engine.Ctx, opts: { follow: boolean; wait: boolean; needsYou: boolean; since?: number }, json: boolean): Promise<number> {
+  if (opts.follow && opts.wait) throw new UsageError('--follow and --wait do not go together: --follow keeps printing, --wait prints the next and exits');
+  const live = opts.follow || opts.wait;
+  const reader = new EventReader(ctx.root, ctx.store, () => ({ config: ctx.config, job: (n) => ctx.store.get(n) }), live && opts.since === undefined);
+  const pick = (e: WerkEvent) => (!opts.needsYou || e.needs_you) && (opts.since === undefined || Date.parse(e.at) > opts.since);
+  if (!live) {
+    const events = reader.read().filter(pick);
+    if (json) console.log(JSON.stringify(events, null, 2));
+    else for (const e of events) console.log(eventLine(e));
+    return 0;
+  }
+  const show = (e: WerkEvent) => console.log(json ? JSON.stringify(e) : eventLine(e));
+  const nap = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  for (;;) {
+    const events = reader.read().filter(pick);
+    events.forEach(show);
+    if (events.length && opts.wait) {
+      // What lands together goes together.
+      await nap(200);
+      reader.read().filter(pick).forEach(show);
+      return 0;
+    }
+    await nap(250);
   }
 }
 

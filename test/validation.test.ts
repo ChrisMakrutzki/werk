@@ -467,7 +467,7 @@ describe('agent profiles', () => {
 
 describe('[run] config', () => {
   it('is optional and strict', () => {
-    assert.deepEqual(config().run, { stall_minutes: 15, loop_repeats: 5, poll: 120_000, max_backoff: 1_800_000 });
+    assert.deepEqual(config().run, { stall_minutes: 15, loop_repeats: 5, poll: 120_000, max_backoff: 1_800_000, notify_batch: 60_000 });
     assert.equal(config({ run: { model_command: 'a {model}' } }).run.model_command, 'a {model}');
     assert.throws(() => config({ run: { model_resume: 'a {session}' } }), (e) => e instanceof ConfigError && /"model_resume" needs "model_command"/.test(e.message));
     assert.throws(() => config({ run: { model_command: 'a', other: 'x' } }), ConfigError);
@@ -548,6 +548,14 @@ describe('[run] config', () => {
       assert.deepEqual((await warns('[run]\nmodel_command = "sh -c true stream-json"\n')).map((c) => c.name), ['run model_command session']);
       assert.deepEqual((await warns('[run]\nmodel_command = "sh -c true {session}"\n')).map((c) => c.name), ['run model_command stream']);
       assert.deepEqual(await warns(''), [], 'nothing without model_command');
+      // notify: checked on its own, with or without model_command.
+      const notify = async (extra: string) => {
+        writeFileSync(join(dir, '.werk', 'config.toml'), base + extra);
+        return (await doctor(dir)).find((c) => c.name === 'run notify');
+      };
+      assert.deepEqual(await notify('[run]\nnotify = "no-such-notifier-xyz --to me"\n'), { name: 'run notify', ok: false, detail: 'not on PATH: no-such-notifier-xyz' });
+      assert.equal((await notify('[run]\nnotify = "sh -c true"\nmodel_command = "sh -c true"\n'))?.ok, true);
+      assert.equal(await notify(''), undefined);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
