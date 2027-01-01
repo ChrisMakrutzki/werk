@@ -1,4 +1,4 @@
-// `werk run`: the driver loop of skills/werk/SKILL.md as werk's own code, for projects whose agent profiles are
+// `werk run`: the driver loop of skills/werk/LOOP.md as werk's own code, for projects whose agent profiles are
 // `command` profiles, or model profiles with `[run] model_command`; a profile with `sandbox` runs in a container. It calls the engine
 // in process and writes state only through `started`, `report` and `stopped` (plus the `abandoned` journal line for an action it
 // leaves for a person). A model agent's stdout is read as Claude Code's stream-json: a readable log per action, its session id and

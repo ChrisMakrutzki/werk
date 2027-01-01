@@ -73,7 +73,10 @@ As built: driver notes go to their own log, `.werk/state/driver.jsonl`, not the 
 
 *Done when* a fixture walk gives exactly the expected event lines, `--wait` returns on the next one, and a fake notify command receives the batched lines.
 
-### 5. `/werk` as console
+### 5. `/werk` as console (written 2027-01-02; the live check is open)
+
+As built: `SKILL.md` is the console, the old loop moved unchanged to `LOOP.md` (`/werk loop`), and `CLAUDE-CODE.md` has a console part (detached start with `nohup`, Monitor on `werk events --follow --needs-you`) before its loop part. A new issue from chat is created in backlog, given its body, then moved to ready, since a ready issue is claimed within seconds. `notify` goes in `.werk/config.local.toml` once the user agrees.
+
 
 - `/werk`: `werk driver status`. No driver: in Rex, start `werk run --watch` as a rex-crew service beside the chat (`spawn.lua service=true name="werk watch" split=right`); outside Rex, detached. Another driver: say so and attach to it.
 - Then, per harness file: Claude Code waits with Monitor on `werk events --follow` or relies on notify; other harnesses rely on notify in Rex, else a `werk events --wait` loop.

@@ -18,7 +18,7 @@
 
 ## When behaviour changes
 
-Keep in step in the same change: `docs/reference.md` (stage table, command table, the sample factory drawing), the README when a core concept or the install changes, `skills/werk/SKILL.md` for the driver, `skills/werk-setup/config.example.toml` for config keys, and `src/doctor.ts` when a key can be misconfigured.
+Keep in step in the same change: `docs/reference.md` (stage table, command table, the sample factory drawing), the README when a core concept or the install changes, `skills/werk/LOOP.md` for the session driver and `skills/werk/SKILL.md` for the console, `skills/werk-setup/config.example.toml` for config keys, and `src/doctor.ts` when a key can be misconfigured.
 
 ## werk on werk
 

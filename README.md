@@ -44,7 +44,7 @@ A person steps in at four points:
 
 A driver runs the loop: it asks `werk next` for actions, starts each one, and reports each result. There are two, and they work against the same state, so a job one started is picked up by the other. One driver works a project at a time: a driver lock makes a second one refuse to start.
 
-- `/werk` is a skill in a Claude Code session. It runs agents as the session's own subagents and shows you a blocked job in the session. Use it when you are at the keyboard.
+- `/werk` is a skill in an agent session. It starts `werk run --watch` beside the chat and steers it from there: it tells you what runs, asks you what a blocked job needs, and turns what you say into werk commands. `/werk loop` is the loop in the session itself, with agents as the session's own subagents; use it without `[run] model_command`.
 - `werk run` is werk's own code, with no session. Use it unattended, from cron or as a service; `werk run --watch` stays up and starts new issues as they turn ready. For model profiles it needs `[run] model_command`, the command line it starts an agent with.
 
 See [Drivers](docs/reference.md#drivers) for cron and systemd examples and for what `werk run` does when an agent stalls.
@@ -64,7 +64,7 @@ A routine is a loosely timed task in `.werk/routines/<name>.md`: every week, say
 ## How I use it
 
 1. I move the issues I want built to the board's Ready column.
-2. I run `/werk` in the project (`/werk 42` for one issue). The driver loops until nothing is left to do.
+2. I run `/werk` in the project (`/werk 42` for one issue). It starts the watcher beside the chat, which works every issue that turns ready until I say stop.
 3. I watch the run with `werk factory` or `werk dashboard` in a terminal beside it.
 4. When a builder stops with a question, its job waits in `needs-human`. I answer with `werk resume 42 --answer "..."`, and the next build gets the question and my answer. When intake asks a question on the issue, I answer there and move the card back to Ready.
 5. When the reviewers have approved, the PR is marked ready and I merge it. The next run sees the merge, removes the worktree and marks the job `done`. In projects with `merge.auto`, werk merges for me.
