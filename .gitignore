@@ -2,3 +2,4 @@ node_modules/
 dist/
 .werk/state/
 .werk/config.local.toml
+.werk/issues/
