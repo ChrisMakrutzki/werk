@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import type { Config } from './config.js';
 import { run } from './exec.js';
 import { gitEnv } from './git.js';
-import { type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
+import { type ExportedIssue, type Exporter, type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
 
 export type GitHubSourceConfig = Extract<Config['source'], { kind: 'github-project' }>;
@@ -39,8 +39,8 @@ async function graphql<T>(query: string, vars: Record<string, string | number | 
   return r.data;
 }
 
-/** Resolves project, field and option ids; returns problems by name instead of throwing. With `needBacklog`, `source.backlog` must be an option too. */
-export async function resolveBoard(cfg: GitHubSourceConfig, needBacklog = false): Promise<{ ids?: BoardIds; problems: string[] }> {
+/** Resolves project, field and option ids; returns problems by name instead of throwing. With `needBacklog`, `source.backlog` must be an option too. With `readOnly`, options are not required: `options` holds the ones found. */
+export async function resolveBoard(cfg: GitHubSourceConfig, needBacklog = false, readOnly = false): Promise<{ ids?: BoardIds; problems: string[] }> {
   const problems: string[] = [];
   let projectId: string;
   try {
@@ -57,19 +57,45 @@ export async function resolveBoard(cfg: GitHubSourceConfig, needBacklog = false)
     const name = cfg.status[s];
     const opt = field.options.find((o) => o.name === name);
     if (opt) options[s] = opt.id;
-    else problems.push(`status ${s} maps to "${name}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
+    else if (!readOnly) problems.push(`status ${s} maps to "${name}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
   }
   let backlog: string | undefined;
-  if (needBacklog) {
+  if (needBacklog && !readOnly) {
     const opt = cfg.backlog === undefined ? undefined : field.options.find((o) => o.name === cfg.backlog);
     if (opt) backlog = opt.id;
     else problems.push(`backlog maps to "${cfg.backlog ?? ''}", which is not an option of "${cfg.status_field}" (options: ${field.options.map((o) => o.name).join(', ')})`);
   }
-  for (const input of ['ready', 'approved'] as const) {
+  for (const input of readOnly ? [] : (['ready', 'approved'] as const)) {
     const shared = STATUSES.filter((s) => s !== input && cfg.status[s] === cfg.status[input]);
     if (shared.length) problems.push(`status ${input} needs its own option; "${cfg.status[input]}" is also used by ${shared.join(', ')}`);
   }
   return problems.length ? { problems } : { ids: { owner: cfg.owner, number: cfg.number, projectId, fieldId: field.id, options, ...(backlog ? { backlog } : {}) }, problems };
+}
+
+/** A board option's name as werk's status names read: lowercase, each run of non-alphanumerics one `_` (`"Ready to merge"` → `ready_to_merge`). */
+export function normaliseOption(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+}
+
+/** The werk status whose name an option's name normalises to, or null. */
+export function statusOfOption(name: string): Status | null {
+  const n = normaliseOption(name);
+  return STATUSES.find((s) => s === n) ?? null;
+}
+
+/** The source config of a project given by flags, for reading only: each werk status maps to the option named like it; a status without one maps to "", which no option is named. */
+export async function boardConfigByName(owner: string, number: number, statusField: string): Promise<GitHubSourceConfig> {
+  let fields: FieldList['fields'];
+  try {
+    ({ fields } = await ghJson<FieldList>(['project', 'field-list', String(number), '--owner', owner, '--format', 'json', '-L', '100']));
+  } catch (e) {
+    throw new Error(`project ${owner}/${number} not found or not readable: ${(e as Error).message}`);
+  }
+  const field = fields.find((f) => f.name === statusField);
+  if (!field) throw new Error(`no field named "${statusField}" (fields: ${fields.map((f) => f.name).join(', ')})`);
+  if (!field.options) throw new Error(`field "${statusField}" is not a single-select field`);
+  const status = Object.fromEntries(STATUSES.map((s) => [s, field.options!.find((o) => statusOfOption(o.name) === s)?.name ?? ''])) as GitHubSourceConfig['status'];
+  return { kind: 'github-project', owner, number, status_field: statusField, status };
 }
 
 export function boardCachePath(root: string): string {
@@ -113,14 +139,31 @@ interface ItemsPage {
   };
 }
 
-export class GitHubSource implements Source {
+const EXPORT_QUERY = `query($owner:String!,$name:String!,$n:Int!,$after:String){repository(owner:$owner,name:$name){issue(number:$n){
+  title body url createdAt author{login} labels(first:100){nodes{name}}
+  comments(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{author{login} body createdAt}}
+}}}`;
+
+interface ExportNode {
+  title: string;
+  body: string;
+  url: string;
+  createdAt: string;
+  author: { login: string } | null;
+  labels: { nodes: { name: string }[] };
+  comments: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: { author: { login: string } | null; body: string; createdAt: string }[] };
+}
+
+export class GitHubSource implements Source, Exporter {
   private repo?: { owner: string; name: string };
   private ids?: BoardIds;
   private itemIds = new Map<number, string>();
 
+  /** With `readOnly`, the board's ids come from GitHub each time, options need not exist, and no cache is read or written: for commands that only read the board. */
   constructor(
     private root: string,
     private cfg: GitHubSourceConfig,
+    private readOnly = false,
   ) {}
 
   private async repoName() {
@@ -135,6 +178,11 @@ export class GitHubSource implements Source {
   /** The board's ids; with `needBacklog`, a cache without the backlog option is resolved again. */
   private async board(needBacklog = false): Promise<BoardIds> {
     if (this.ids && (!needBacklog || this.ids.backlog)) return this.ids;
+    if (this.readOnly) {
+      const { ids, problems } = await resolveBoard(this.cfg, false, true);
+      if (!ids) throw new Error(problems.join('\n'));
+      return (this.ids = ids);
+    }
     const p = boardCachePath(this.root);
     if (existsSync(p)) {
       const cached = JSON.parse(readFileSync(p, 'utf8')) as BoardIds;
@@ -202,6 +250,35 @@ export class GitHubSource implements Source {
       status: this.toStatus(item?.fieldValueByName?.name),
       open: i.state === 'OPEN',
       ...(closedAs ? { closedAs } : {}),
+    };
+  }
+
+  /** The issue in full for `werk issue import`: URL, creation times, every comment (paged) and the sticky apart. */
+  async exportIssue(n: number): Promise<ExportedIssue> {
+    const { owner, name } = await this.repoName();
+    let head: ExportNode | undefined;
+    const nodes: ExportNode['comments']['nodes'] = [];
+    let after: string | null = null;
+    for (;;) {
+      const data: { repository: { issue: ExportNode | null } } = await graphql(EXPORT_QUERY, { owner, name, n, after });
+      const i = data.repository.issue;
+      if (!i) throw new Error(`issue #${n} not found in ${owner}/${name}`);
+      head ??= i;
+      nodes.push(...i.comments.nodes);
+      if (!i.comments.pageInfo.hasNextPage) break;
+      after = i.comments.pageInfo.endCursor;
+    }
+    const sticky = nodes.find((c) => c.body.startsWith(STICKY_MARKER));
+    return {
+      number: n,
+      title: head.title,
+      body: head.body,
+      author: head.author?.login ?? 'ghost',
+      labels: head.labels.nodes.map((l) => l.name),
+      url: head.url,
+      created: head.createdAt,
+      comments: nodes.filter((c) => !c.body.startsWith(STICKY_MARKER)).map((c) => ({ author: c.author?.login ?? 'ghost', body: c.body, created: c.createdAt })),
+      ...(sticky ? { sticky: sticky.body } : {}),
     };
   }
 
