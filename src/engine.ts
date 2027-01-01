@@ -736,6 +736,8 @@ export interface NextOptions {
   routines?: boolean;
   /** When the caller's run began (epoch ms): routine attempts started since then count against `[routines] per_run`. */
   runStart?: number;
+  /** false: claim no ready issue (a paused driver); jobs already claimed go on. */
+  claims?: boolean;
 }
 
 /** `at.issue` is the job being worked on, for journaling a refusal to run git. */
@@ -844,8 +846,8 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
     free--;
   }
 
-  // Claim ready issues up to the free slots. A finished job whose issue is ready again starts over.
-  for (const issue of await source.ready()) {
+  // Claim ready issues up to the free slots. A finished job whose issue is ready again starts over. A paused driver claims none.
+  for (const issue of opts.claims === false ? [] : await source.ready()) {
     if (free <= 0) break;
     if (!mine(issue.number)) continue;
     at.issue = issue.number;

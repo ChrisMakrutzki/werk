@@ -27,6 +27,17 @@ const deadPid = () => spawnSync('true').pid!;
 const hoursAgo = (h: number) => new Date(Date.now() - h * 3600_000).toISOString();
 
 describe('driver lock', () => {
+  it('of many claims racing for a stale lock, exactly one takes it', async () => {
+    plant({ mode: 'session', seen: hoursAgo(3) });
+    const claims = Array.from({ length: 6 }, () => {
+      const c = spawn(process.execPath, [CLI, '-C', root, 'driver', 'claim'], { env: env(), stdio: 'ignore' });
+      procs.push(c);
+      return new Promise<number | null>((r) => c.on('close', (code) => r(code)));
+    });
+    const codes = await Promise.all(claims);
+    assert.deepEqual(codes.sort(), [0, 2, 2, 2, 2, 2]);
+  });
+
   it('werk run holds it with its pid while it runs and removes it when it exits on SIGTERM', async () => {
     addIssue(7);
     writeFileSync(join(fixture, 'sleep'), '');
@@ -122,10 +133,36 @@ describe('driver lock', () => {
   });
 
   it('driver takes status, claim [--force] or release', () => {
-    for (const args of [['driver'], ['driver', 'stop'], ['driver', 'status', '--force'], ['driver', 'claim', 'x']]) {
+    for (const args of [['driver'], ['driver', 'halt'], ['driver', 'status', '--force'], ['driver', 'claim', 'x'], ['driver', 'pause', '--now']]) {
       const r = werk(...args);
       assert.equal(r.code, 2, args.join(' '));
-      assert.match(r.err, /usage: werk driver status\|claim \[--force\]\|release|--force goes with werk driver claim/);
+      assert.match(r.err, /usage: werk driver status\|claim \[--force\]\|release\|pause\|resume\|stop \[--now\]|--force goes with werk driver claim|--now goes with werk driver stop/);
     }
+  });
+
+  it('pause, resume and stop need a live driver; a session driver cannot be stopped from outside', () => {
+    for (const sub of ['pause', 'resume', 'stop']) {
+      const r = werk('driver', sub);
+      assert.equal(r.code, 2);
+      assert.equal(r.err, `werk: no driver works this project; nothing to ${sub}\n`);
+    }
+    assert.equal(werk('driver', 'claim').code, 0);
+    const r = werk('driver', 'stop');
+    assert.equal(r.code, 2);
+    assert.match(r.err, /a session driver stops in its session/);
+  });
+
+  it('a paused session driver claims nothing through next, and claims again after resume', () => {
+    addIssue(7);
+    assert.equal(werk('driver', 'claim').code, 0);
+    assert.match(werk('driver', 'pause').out, /^paused a session driver since .*: it claims no ready issue until werk driver resume; jobs in flight go on\n$/);
+    assert.equal(werk('driver', 'pause').out, 'already paused\n');
+    assert.match(werk('driver', 'status').out, /, paused\n$/);
+    assert.equal(werk('next').code, 0);
+    assert.equal(stage(7), undefined, 'not claimed while paused');
+    assert.equal(werk('driver', 'resume').out, 'resumed: the driver claims ready issues again\n');
+    assert.equal(werk('next').code, 0);
+    assert.equal(stage(7), 'intake');
+    assert.equal(lock()?.paused, undefined);
   });
 });

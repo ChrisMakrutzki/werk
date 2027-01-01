@@ -189,6 +189,117 @@ describe('werk run --watch', () => {
     await w.exited;
   });
 
+  /** A config whose builds wait for `go-<n>` in the fixture before they write their result. */
+  function gatedBuilds(): void {
+    setup(config('stub', FAST).replace('[stages.build]\nagent = "stub"', '[stages.build]\nagent = "gated"').replace('[agents.modeled]', '[agents.gated]\ncommand = "gated-agent {result_file} {prompt_file}"\n[agents.modeled]'));
+    writeFileSync(join(root, 'bin', 'gated-agent'), `#!/bin/sh\nn=$(echo "$1" | sed -n 's|.*/#\\([0-9]*\\)/.*|\\1|p'); [ -n "$n" ] || n=$(basename "$(dirname "$(dirname "$1")")" | sed 's/[^0-9]//g'); touch "$FIXTURE/building-$n"; while [ ! -e "$FIXTURE/go-$n" ]; do sleep 0.05; done; exec stub-agent "$@"\n`);
+    chmodSync(join(root, 'bin', 'gated-agent'), 0o755);
+  }
+
+  it('pause claims nothing new while a job in flight goes on; resume claims again', async () => {
+    gatedBuilds();
+    addIssue(7);
+    const w = watcher();
+    await until('#7 building', () => existsSync(join(fixture, 'building-7')));
+    const p = werk('driver', 'pause');
+    assert.equal(p.code, 0, p.err);
+    await until('the watcher paused', () => /^paused: claiming nothing new; jobs in flight go on$/m.test(w.err()), 5_000);
+    assert.match(werk('driver', 'status').out, /^werk run --watch \(pid \d+\) since .*, paused\n/);
+    addIssue(8);
+    writeFileSync(join(fixture, 'go-7'), '');
+    await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(stage(8), undefined, '#8 not claimed while paused');
+    assert.equal(werk('driver', 'resume').code, 0);
+    await until('the watcher resumed', () => /^resumed: claiming again$/m.test(w.err()), 5_000);
+    await until('#8 building', () => existsSync(join(fixture, 'building-8')));
+    writeFileSync(join(fixture, 'go-8'), '');
+    await until('#8 ready to merge', () => stage(8) === 'ready-to-merge');
+    w.child.kill('SIGTERM');
+    assert.equal(await w.exited, 143);
+  });
+
+  it('reports an agent that finishes while a failing next backs off, without waiting for the backoff', async () => {
+    gatedBuilds();
+    writeFileSync(join(root, '.werk', 'config.toml'), readFileSync(join(root, '.werk', 'config.toml'), 'utf8').replace('max_backoff = "300ms"', 'max_backoff = "1h"'));
+    addIssue(7);
+    const w = watcher();
+    await until('#7 building', () => existsSync(join(fixture, 'building-7')));
+    writeFileSync(join(fixture, 'ready-fails'), '');
+    await until('next failed', () => /werk next failed: fixture: the board does not answer: trying again in 60s/.test(w.err()), 5_000).catch((e) => assert.fail(`${e.message}\n${w.err()}`));
+    writeFileSync(join(fixture, 'go-7'), '');
+    await until('#7 reported', () => stage(7) !== 'build', 5_000);
+    w.child.kill('SIGTERM');
+    assert.equal(await w.exited, 143);
+  });
+
+  it('stop starts nothing more, waits for the running agent, reports it and exits 0', async () => {
+    gatedBuilds();
+    addIssue(7);
+    const w = watcher();
+    await until('#7 building', () => existsSync(join(fixture, 'building-7')));
+    const s = werk('driver', 'stop');
+    assert.equal(s.code, 0, s.err);
+    assert.match(s.out, /^stopping werk run --watch \(pid \d+\) since .*: it starts nothing more, waits for what runs, then exits\n$/);
+    await until('the watcher stopping', () => /^stopping: starting nothing more, waiting for what runs$/m.test(w.err()), 5_000);
+    assert.match(werk('driver', 'status').out, /, stopping\n/);
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(w.child.exitCode, null, 'waits for the build');
+    writeFileSync(join(fixture, 'go-7'), '');
+    assert.equal(await w.exited, 0, w.err());
+    assert.equal(stage(7), 'gate', 'the build was reported; the gate did not start');
+    assert.equal(lock(), undefined);
+  });
+
+  it('a paused watcher that restarts itself in place stays paused', async () => {
+    setup(config('stub', FAST));
+    const self = join(root, 'self.js');
+    writeFileSync(self, '');
+    const w = spawn(process.execPath, [CLI, '-C', root, 'run', '--watch'], { env: { ...env(), WERK_TEST_SELF_FILE: self }, stdio: ['ignore', 'ignore', 'pipe'] });
+    procs.push(w);
+    let err = '';
+    w.stderr.on('data', (d) => (err += d));
+    const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
+    await until('the lock', () => lock()?.mode === 'watch');
+    assert.equal(werk('driver', 'pause').code, 0);
+    await until('paused', () => /^paused: /m.test(err), 5_000);
+    const later = new Date(Date.now() + 5000);
+    utimesSync(self, later, later);
+    await until('the restart', () => /^werk changed on disk, restarting$/m.test(err));
+    addIssue(7);
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(lock()?.paused, true);
+    assert.equal(stage(7), undefined, 'claims nothing after the restart');
+    w.kill('SIGTERM');
+    assert.equal(await exited, 143);
+  });
+
+  it('stop exits 0 after a failure it recovered from', async () => {
+    setup(config('stub', FAST));
+    const real = readFileSync(join(root, 'bin', 'werk'), 'utf8');
+    writeFileSync(join(root, 'bin', 'werk'), `#!/bin/sh\nfor a; do if [ "$a" = gate ] && [ ! -e "${root}/gate-failed" ]; then touch "${root}/gate-failed"; exit 2; fi; done\n${real.split('\n').slice(1).join('\n')}`);
+    chmodSync(join(root, 'bin', 'werk'), 0o755);
+    addIssue(7);
+    const w = watcher();
+    await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
+    assert.match(w.err(), /#7 gate: trying again/);
+    assert.equal(werk('driver', 'stop').code, 0);
+    assert.equal(await w.exited, 0, w.err());
+  });
+
+  it('stop --now sends SIGTERM: the agents stop and it exits 143', async () => {
+    gatedBuilds();
+    addIssue(7);
+    const w = watcher();
+    await until('#7 building', () => existsSync(join(fixture, 'building-7')));
+    const s = werk('driver', 'stop', '--now');
+    assert.equal(s.code, 0, s.err);
+    assert.match(s.out, /^sent SIGTERM to werk run --watch/);
+    assert.equal(await w.exited, 143);
+    assert.equal(stage(7), 'build');
+    assert.equal(lock(), undefined);
+  });
+
   it('refuses --once with --watch', () => {
     const r = werk('run', '--once', '--watch');
     assert.equal(r.code, 2);

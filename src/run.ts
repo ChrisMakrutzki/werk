@@ -19,7 +19,7 @@ import { isIssue, isRoutine, type Subject, subjectKey, subjectLabel } from './su
 import { issueRef, type Stage } from './types.js';
 import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js';
 import { TransitionError } from './machine.js';
-import { claimDriver, describeDriver, releaseDriver, touchDriver } from './driver.js';
+import { claimDriver, describeDriver, ownDriver, releaseDriver, touchDriver } from './driver.js';
 import { parseResult, parseRoutineResult, type ResultStage } from './results.js';
 import { describeRoutineReport, loadRoutines, type Skipped } from './routines.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
@@ -685,7 +685,7 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
 /** Runs the driver loop holding the driver lock (`.werk/state/driver.json`): a live driver already working the project refuses it (exit 2). */
 export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const ref = (n: number) => refOf(ctx, n);
-  const claim = claimDriver(ctx.store, opts.watch ? 'watch' : 'run', { ...(opts.only !== undefined ? { only: opts.only } : {}) });
+  const claim = await claimDriver(ctx.store, opts.watch ? 'watch' : 'run', { ...(opts.only !== undefined ? { only: opts.only } : {}) });
   if (!claim.ok) {
     const message = `another driver works this project: ${describeDriver(claim.holder, ref)}; run one driver per project at a time${claim.holder.mode === 'session' ? ' (werk driver release, once that session has ended)' : ''}`;
     if (opts.json) console.log(JSON.stringify({ error: message }));
@@ -696,7 +696,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   try {
     return await runLoop(ctx, opts);
   } finally {
-    releaseDriver(ctx.store, 'run');
+    await releaseDriver(ctx.store, 'run');
   }
 }
 
@@ -755,6 +755,25 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   /** Ends the current wait without a wake-up: what it waited for came first (an action finished). */
   const endWait = (): void => active?.();
   let issueWatcher: FSWatcher | undefined;
+  // What a person asks of this driver (`werk driver pause|resume|stop`) arrives in its lock; a change wakes the watcher.
+  let asked = { paused: false, stopping: false };
+  const readAsked = () => {
+    const own = ownDriver(ctx.store);
+    return { paused: own?.paused === true, stopping: own?.stopping === true };
+  };
+  let lockWatcher: FSWatcher | undefined;
+  if (watching) {
+    try {
+      lockWatcher = fsWatch(ctx.store.dir, (_, f) => {
+        if (f !== 'driver.json') return;
+        // Its own heartbeat rewrites the lock too: only a changed request wakes it.
+        const now = readAsked();
+        if (now.paused !== asked.paused || now.stopping !== asked.stopping) nudge();
+      });
+    } catch (e) {
+      say(`werk: warning: not watching the driver lock (${(e as Error).message}); pause and stop take effect within [run] poll`);
+    }
+  }
   const issueDir = watching ? ctx.source.watchDir?.() : undefined;
   if (issueDir !== undefined) {
     try {
@@ -925,20 +944,29 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
 
   async function loop(): Promise<void> {
     while (!stopped()) {
+      const now = readAsked();
+      if (now.stopping) {
+        say('stopping: starting nothing more, waiting for what runs');
+        break;
+      }
+      if (now.paused !== asked.paused) say(now.paused ? 'paused: claiming nothing new; jobs in flight go on' : 'resumed: claiming again');
+      asked = now;
       // A stopped agent's job is in needs-human before the next pass looks at it.
       await Promise.all(stops);
       /** An already-written result file was reported this pass: the next stage is only known to `next`. */
       let reported = false;
       let actions: Action[];
       try {
-        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines, runStart: watching ? startOfDay() : startedAt });
-        touchDriver(ctx.store, 'run');
+        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines && !asked.paused, claims: !asked.paused, runStart: watching ? startOfDay() : startedAt });
+        await touchDriver(ctx.store, 'run');
         failures.delete('next');
       } catch (e) {
         // A watcher outlives a failing source or forge; a usage or config error still ends it.
         if (watching && errorCode(e) !== 2) {
           backOff('next', `werk next failed: ${(e as Error).message}`);
-          await wakeAfter(failures.get('next')!.at - Date.now());
+          // Agents that finish meanwhile are reported; only claiming and new actions wait.
+          const retry = wakeAfter(failures.get('next')!.at - Date.now());
+          await (running.size ? waitOne(retry) : retry);
           continue;
         }
         fail((e as Error).message, errorCode(e));
@@ -1010,6 +1038,7 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   signals.off('SIGINT', onSignal);
   signals.off('SIGTERM', onSignal);
   issueWatcher?.close();
+  lockWatcher?.close();
   // A job container left running keeps no proxy past this run.
   await closeAllProxies();
 
@@ -1027,7 +1056,8 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
 
   if (stopSignal !== null) return stopSignal === 'SIGINT' ? 130 : 143;
   if (fatal !== null) return fatal;
-  return failed ? 1 : 0;
+  // A watcher outlives failures it recovered from: only one still backing off when it stops counts.
+  return (watching ? failures.size > 0 : failed) ? 1 : 0;
 }
 
 /** Where job `a` is now when it moved on without the action; null for a routine, which never moves on. */

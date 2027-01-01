@@ -51,7 +51,10 @@ As built: sources may name a local folder to watch (`Source.watchDir`: the files
 
 *Done when* a fixture walk (short poll via an option like `checksIntervalMs`) shows: idle, an issue set ready, claimed and driven to done, idle again, a failing action backed off, exit 0 on `werk driver stop`.
 
-### 3. Control
+### 3. Control (built 2027-01-02)
+
+As built: `paused` and `stopping` live in the lock, written through a serialised update (`updateDriver`) so the watcher's heartbeat never loses a pause. Pause also starts no routine. The watcher watches the state folder for `driver.json` and wakes only when `paused` or `stopping` changed (its own heartbeat rewrites the file). A plain `werk run` honours both at its next pass; a paused session lock makes `werk next` claim nothing. Tests in `test/watch.test.ts` and `test/driver.test.ts`.
+
 
 - `werk driver pause|resume`: claim nothing new / claim again; jobs in flight keep moving. Written to `driver.json`, journaled.
 - `werk driver stop`: start nothing more, wait for running actions, exit 0. `stop --now`: SIGTERM, as today.

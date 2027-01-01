@@ -111,7 +111,7 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 |---|---|
 | `werk doctor` | checks the config, profiles, check command, `gh` auth, repo and board, and names every failure |
 | `werk run [--only <issue>] [--once \| --watch]` | runs the driver loop without an agent session; `--watch` stays up and starts new issues as they turn ready |
-| `werk driver status\|claim\|release` | who drives the project (the driver lock); `claim`/`release` for a session driver |
+| `werk driver status\|pause\|resume\|stop` | who drives the project (the driver lock); pause claiming, or stop a `werk run`; `claim`/`release` for a session driver |
 | `werk status [--all]` | jobs in progress: stage, PR, and what each waits for |
 | `werk log [<issue>] [--stats]` | the journal, oldest first; `--stats` sums time, gate runs, review rounds and tokens, and recurring findings and repeated failures |
 | `werk logs [-f] <issue>` | the readable live log of a model agent |

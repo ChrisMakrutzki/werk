@@ -2,9 +2,9 @@
 // lifetime under its pid; a session driver (`/werk loop`) has no process of its own, so it claims it with
 // `werk driver claim --session`, keeps it fresh through the werk commands it runs, and releases it at the end.
 
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { pidAlive, type StateStore } from './state.js';
+import { pidAlive, type StateStore, withPidLock } from './state.js';
 
 /** `run` and `watch` are `werk run` (with `--watch`), under their pid; `session` is a session driver. */
 export type DriverMode = 'run' | 'watch' | 'session';
@@ -19,13 +19,14 @@ export interface DriverLock {
   seen: string;
   /** `--only`: the one issue it drives. */
   only?: number;
+  /** `werk driver pause`: claim no ready issue until `werk driver resume`; jobs in flight go on. */
+  paused?: true;
+  /** `werk driver stop`: start nothing more, wait for what runs, exit. */
+  stopping?: true;
 }
 
 /** A session lock nothing refreshed for this long belongs to a session that ended without releasing it. */
 export const SESSION_STALE_MS = 2 * 60 * 60 * 1000;
-
-/** How many times `claimDriver` tries to link its lock before it gives up. */
-const CLAIM_ATTEMPTS = 5;
 
 export function driverFile(store: StateStore): string {
   return join(store.dir, 'driver.json');
@@ -62,59 +63,77 @@ function mine(lock: DriverLock): boolean {
 export type Claim = { ok: true; replaced?: DriverLock } | { ok: false; holder: DriverLock };
 
 /**
- * Takes the lock for a driver: the lock is written to a temp file and linked into place, so it is created exclusively and no
- * reader sees it half-written. A live holder other than this process refuses it, unless `force`; a stale one (or one that
- * does not parse) is replaced, and returned as `replaced`.
+ * Takes the lock for a driver. Every write of the lock (this claim, `updateDriver`, `releaseDriver`) holds `driver.json.lock`,
+ * so two drivers that both find a stale lock cannot both take it. A live holder other than this process refuses it, unless
+ * `force`; a stale one (or one that does not parse) is replaced, and returned as `replaced`.
  */
-export function claimDriver(store: StateStore, mode: DriverMode, opts: { only?: number; force?: boolean } = {}): Claim {
+export async function claimDriver(store: StateStore, mode: DriverMode, opts: { only?: number; force?: boolean } = {}): Promise<Claim> {
   const file = driverFile(store);
-  const now = new Date().toISOString();
-  const lock: DriverLock = { mode, ...(mode !== 'session' ? { pid: process.pid } : {}), started: now, seen: now, ...(opts.only !== undefined ? { only: opts.only } : {}) };
   mkdirSync(store.dir, { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(lock, null, 2) + '\n');
-  let replaced: DriverLock | undefined;
-  try {
-    for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt++) {
-      try {
-        linkSync(tmp, file);
-        return { ok: true, ...(replaced ? { replaced } : {}) };
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      }
-      const held = readDriver(store);
-      if (held && mine(held)) {
-        // A watcher restarted in place takes its own lock back, in the mode it now runs in.
-        writeFileSync(tmp, JSON.stringify({ ...lock, started: held.started }, null, 2) + '\n');
-        renameSync(tmp, file);
-        return { ok: true };
-      }
-      if (held && driverLive(held) && !opts.force) return { ok: false, holder: held };
-      replaced = held ?? replaced;
-      rmSync(file, { force: true });
+  return serialised(store, async () => {
+    const now = new Date().toISOString();
+    const lock: DriverLock = { mode, ...(mode !== 'session' ? { pid: process.pid } : {}), started: now, seen: now, ...(opts.only !== undefined ? { only: opts.only } : {}) };
+    const held = existsSync(file) ? readDriver(store) : undefined;
+    if (held && mine(held)) {
+      // A watcher restarted in place takes its own lock back, in the mode it now runs in, still paused if it was.
+      write(file, { ...lock, started: held.started, ...(held.paused ? { paused: true } : {}) });
+      return { ok: true };
     }
-    throw new Error(`could not take ${file}: another driver keeps claiming it`);
-  } finally {
-    rmSync(tmp, { force: true });
-  }
+    if (held && driverLive(held) && !opts.force) return { ok: false, holder: held };
+    write(file, lock);
+    return { ok: true, ...(held ? { replaced: held } : {}) };
+  });
 }
 
-/** Marks the driver as seen now: this process's `werk run` lock (`run`), or a session lock (the commands a session driver runs). */
-export function touchDriver(store: StateStore, who: 'run' | 'session'): void {
-  const lock = readDriver(store);
-  if (!lock || (who === 'run' ? !mine(lock) : lock.mode !== 'session')) return;
+/** Runs `fn` holding `driver.json.lock`, the lock every writer of the driver lock takes. */
+function serialised<T>(store: StateStore, fn: () => Promise<T>): Promise<T> {
   const file = driverFile(store);
+  return withPidLock(`${file}.lock`, 5_000, `the driver lock is busy (${file}.lock); remove it if no werk process is running`, fn);
+}
+
+/** Writes the lock whole: a temp file renamed into place, so no reader sees it half-written. */
+function write(file: string, lock: DriverLock): void {
   const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ ...lock, seen: new Date().toISOString() }, null, 2) + '\n');
+  writeFileSync(tmp, JSON.stringify(lock, null, 2) + '\n');
   renameSync(tmp, file);
 }
 
-/** Removes the lock when it is this process's `werk run` lock (`run`), or, for `session`, a session lock. Returns whether it did. */
-export function releaseDriver(store: StateStore, who: 'run' | 'session'): boolean {
+/**
+ * Rewrites the lock with `change` applied, serialised with every other update (the driver's own `seen`, a person's pause
+ * or stop), so none is lost. `change` returning undefined leaves the lock alone. Returns the lock as written, or undefined.
+ */
+export async function updateDriver(store: StateStore, change: (lock: DriverLock) => DriverLock | undefined): Promise<DriverLock | undefined> {
+  // No lock, nothing to change: most commands of a project without a driver stop here.
+  if (!readDriver(store)) return undefined;
+  return serialised(store, async () => {
+    const lock = readDriver(store);
+    const next = lock && change(lock);
+    if (!next) return undefined;
+    write(driverFile(store), next);
+    return next;
+  });
+}
+
+/** Marks the driver as seen now: this process's `werk run` lock (`run`), or a session lock (the commands a session driver runs). Returns the lock. */
+export async function touchDriver(store: StateStore, who: 'run' | 'session'): Promise<DriverLock | undefined> {
+  return updateDriver(store, (lock) => ((who === 'run' ? mine(lock) : lock.mode === 'session') ? { ...lock, seen: new Date().toISOString() } : undefined));
+}
+
+/** This process's own `werk run` lock as it is on disk: what a person asked of it (pause, stop). */
+export function ownDriver(store: StateStore): DriverLock | undefined {
   const lock = readDriver(store);
-  if (!lock || (who === 'run' ? !mine(lock) : lock.mode !== 'session')) return false;
-  rmSync(driverFile(store), { force: true });
-  return true;
+  return lock && mine(lock) ? lock : undefined;
+}
+
+/** Removes the lock when it is this process's `werk run` lock (`run`), or, for `session`, a session lock. Returns whether it did. */
+export async function releaseDriver(store: StateStore, who: 'run' | 'session'): Promise<boolean> {
+  if (!readDriver(store)) return false;
+  return serialised(store, async () => {
+    const lock = readDriver(store);
+    if (!lock || (who === 'run' ? !mine(lock) : lock.mode !== 'session')) return false;
+    rmSync(driverFile(store), { force: true });
+    return true;
+  });
 }
 
 /** A live driver other than this process, which a second driver must not run beside. */
@@ -126,7 +145,7 @@ export function otherDriver(store: StateStore): DriverLock | undefined {
 /** One line naming the driver: `werk run (pid 123, only W-7) since 10:04, seen 10:20`. */
 export function describeDriver(lock: DriverLock, ref: (n: number) => string, now = Date.now()): string {
   const who = lock.mode !== 'session' ? `werk run${lock.mode === 'watch' ? ' --watch' : ''} (pid ${lock.pid}${lock.only !== undefined ? `, only ${ref(lock.only)}` : ''})` : `a session driver${lock.only !== undefined ? ` (only ${ref(lock.only)})` : ''}`;
-  const live = driverLive(lock, now) ? '' : lock.mode !== 'session' ? ', not running' : ', stale';
+  const live = driverLive(lock, now) ? `${lock.paused ? ', paused' : ''}${lock.stopping ? ', stopping' : ''}` : lock.mode !== 'session' ? ', not running' : ', stale';
   return `${who} since ${clock(lock.started)}, seen ${clock(lock.seen)}${live}`;
 }
 

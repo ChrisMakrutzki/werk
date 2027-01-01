@@ -17,6 +17,7 @@
 //   base  the base tip (default fixture-base); a merge advances it
 //   heads/<issue>  the branch's HEAD (default fixture-head-<issue>); a rebase changes it to fixture-head-<issue>-rebased-<tip>
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
+//   ready-fails  marker: `ready()` throws, as a board that does not answer
 //   range-diff-changed/<issue>  marker: the patch differs after the rebase
 //   base-checkouts/<issue>/  the base checkout of the reproduction check, made with the overlaid files created in it (content is irrelevant) and deleted on removal
 //   reverts.json  commits on the base whose subject starts with Revert: [{sha, message}]; none when missing
@@ -70,6 +71,7 @@ export class FixtureSource implements Source, Exporter {
   }
 
   async ready(): Promise<Issue[]> {
+    if (existsSync(join(this.dir, 'ready-fails'))) throw new Error('fixture: the board does not answer');
     const dir = join(this.dir, 'issues');
     if (!existsSync(dir)) return [];
     const ns = readdirSync(dir)

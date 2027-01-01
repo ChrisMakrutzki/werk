@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
-import { claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, touchDriver } from './driver.js';
+import { claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, touchDriver, updateDriver } from './driver.js';
 import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js';
 import { gitEnv } from './git.js';
 import * as engine from './engine.js';
@@ -42,6 +42,8 @@ Commands:
                                            holds the driver lock, and refuses while another driver works the project
   driver status|claim [--force]|release    the driver lock (.werk/state/driver.json): who drives the project, since when, last seen;
                                            claim/release: for a session driver (/werk loop) at the start and end of its loop; --force replaces a live holder
+  driver pause|resume|stop [--now]         pause: the driver claims no ready issue (jobs in flight go on) until resume;
+                                           stop: werk run starts nothing more, waits for what runs and exits; --now: SIGTERM, stopping its agents
   routines [show <name>]                   the routines: origin, kind, every, state, last attempt, due, open issues; show: the effective file
   routine run <name> [--dry-run]           run one routine now, ignoring when it is due; --dry-run: change nothing, say what it would file (an agent routine: its prompt)
   agent <subject> [--reviewer <name>]      run one sandboxed agent action in its container, then journal and report it (next hands it out as exec)
@@ -309,6 +311,7 @@ async function main(argv: string[]): Promise<number> {
         as: { type: 'string' },
         'no-edit': { type: 'boolean' },
         force: { type: 'boolean' },
+        now: { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
         version: { type: 'boolean' },
       },
@@ -382,14 +385,16 @@ async function main(argv: string[]): Promise<number> {
     const ctx = engine.makeCtx(root, loadConfig(root));
     let out: unknown;
     // A session driver's commands keep its lock fresh.
-    if (cmd === 'next' || cmd === 'started' || cmd === 'report') touchDriver(ctx.store, 'session');
+    if (cmd === 'next' || cmd === 'started' || cmd === 'report') await touchDriver(ctx.store, 'session');
     switch (cmd) {
       case 'driver':
-        return driverCommand(ctx, positionals, values.force ?? false, json);
+        return await driverCommand(ctx, positionals, { force: values.force ?? false, now: values.now ?? false }, json);
       case 'next': {
         const other = otherDriver(ctx.store);
         if (other && other.mode !== 'session') throw new UsageError(`${describeDriver(other, (n) => issueRef(ctx.config.source, n))} drives this project; run one driver per project at a time`);
-        out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only), undefined, { routines: !values['no-routines'], ...(values['run-start'] !== undefined ? { runStart: runStartArg(values['run-start'])! } : {}) }), ctx.config, root);
+        // A paused session driver claims nothing new.
+        const paused = readDriver(ctx.store)?.paused === true;
+        out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only), undefined, { routines: !values['no-routines'] && !paused, claims: !paused, ...(values['run-start'] !== undefined ? { runStart: runStartArg(values['run-start'])! } : {}) }), ctx.config, root);
         break;
       }
       case 'agent': {
@@ -559,12 +564,46 @@ async function main(argv: string[]): Promise<number> {
   }
 }
 
-/** `werk driver status|claim|release`. */
-function driverCommand(ctx: engine.Ctx, positionals: string[], force: boolean, json: boolean): number {
+const DRIVER_USAGE = 'usage: werk driver status|claim [--force]|release|pause|resume|stop [--now]';
+
+/** `werk driver status|claim|release|pause|resume|stop`. */
+async function driverCommand(ctx: engine.Ctx, positionals: string[], opts: { force: boolean; now: boolean }, json: boolean): Promise<number> {
   const ref = (n: number) => issueRef(ctx.config.source, n);
+  const { force, now } = opts;
   const sub = positionals[1];
-  if (positionals.length > 2 || (sub !== 'status' && sub !== 'claim' && sub !== 'release')) throw new UsageError('usage: werk driver status|claim [--force]|release');
+  if (positionals.length > 2 || !['status', 'claim', 'release', 'pause', 'resume', 'stop'].includes(sub ?? '')) throw new UsageError(DRIVER_USAGE);
   if (force && sub !== 'claim') throw new UsageError('--force goes with werk driver claim');
+  if (now && sub !== 'stop') throw new UsageError('--now goes with werk driver stop');
+  const say = (out: Record<string, unknown>, text: string) => console.log(json ? JSON.stringify(out, null, 2) : text);
+  if (sub === 'pause' || sub === 'resume' || sub === 'stop') {
+    const lock = readDriver(ctx.store);
+    if (!lock || !driverLive(lock)) throw new UsageError(`no driver works this project${lock ? ` (${describeDriver(lock, ref)})` : ''}; nothing to ${sub}`);
+    if (sub === 'stop') {
+      if (lock.mode === 'session') throw new UsageError(`${describeDriver(lock, ref)} drives this project: a session driver stops in its session`);
+      if (now) {
+        process.kill(lock.pid!, 'SIGTERM');
+        say({ stopped: 'now', pid: lock.pid }, `sent SIGTERM to ${describeDriver(lock, ref)}: it stops its agents and exits; a later run picks up`);
+        return 0;
+      }
+      const after = await updateDriver(ctx.store, (l) => (l.pid === lock.pid ? { ...l, stopping: true } : undefined));
+      if (!after) throw new UsageError('the driver changed meanwhile; see werk driver status');
+      say({ stopping: true, pid: lock.pid }, `stopping ${describeDriver(lock, ref)}: it starts nothing more, waits for what runs, then exits`);
+      return 0;
+    }
+    const pause = sub === 'pause';
+    const after = await updateDriver(ctx.store, (l) => {
+      if (l.started !== lock.started) return undefined;
+      const { paused: _, ...rest } = l;
+      return pause ? { ...rest, paused: true } : rest;
+    });
+    if (!after) throw new UsageError('the driver changed meanwhile; see werk driver status');
+    const was = lock.paused === true;
+    say(
+      { paused: pause, changed: was !== pause },
+      pause ? (was ? 'already paused' : `paused ${describeDriver(lock, ref)}: it claims no ready issue until werk driver resume; jobs in flight go on`) : was ? 'resumed: the driver claims ready issues again' : 'not paused',
+    );
+    return 0;
+  }
   if (sub === 'status') {
     const lock = readDriver(ctx.store);
     // A killed driver's agents never reported: they only count as running while a driver is live.
@@ -577,14 +616,14 @@ function driverCommand(ctx: engine.Ctx, positionals: string[], force: boolean, j
     return 0;
   }
   if (sub === 'claim') {
-    const claim = claimDriver(ctx.store, 'session', { force });
+    const claim = await claimDriver(ctx.store, 'session', { force });
     if (!claim.ok) throw new UsageError(`${describeDriver(claim.holder, ref)} drives this project; run one driver per project at a time${claim.holder.mode === 'session' ? ' (--force replaces it, once that session has ended)' : ''}`);
     const out = { claimed: true, ...(claim.replaced ? { replaced: claim.replaced } : {}) };
     if (json) console.log(JSON.stringify(out, null, 2));
     else console.log(`driver lock claimed for this session${claim.replaced ? `; replaced ${describeDriver(claim.replaced, ref)}` : ''}`);
     return 0;
   }
-  const released = releaseDriver(ctx.store, 'session');
+  const released = await releaseDriver(ctx.store, 'session');
   if (json) console.log(JSON.stringify({ released }, null, 2));
   else console.log(released ? 'driver lock released' : 'no session holds the driver lock');
   return 0;
