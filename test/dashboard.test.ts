@@ -59,6 +59,7 @@ describe('dashboard', () => {
     assert.match(dashboard(120, 34, { ...lock, live: true }).app.screen()[0]!, /^ werk  sandbox  ▶ werk run /);
     assert.match(dashboard(120, 34, { ...lock, live: false }).app.screen()[0]!, /^ werk  sandbox  driver gone /);
     assert.match(dashboard(120, 34, { ...lock, mode: 'session', live: true }).app.screen()[0]!, /^ werk  sandbox  ▶ session /);
+    assert.match(dashboard(120, 34, { ...lock, mode: 'watch', live: true }).app.screen()[0]!, /^ werk  sandbox  ▶ watching /);
   });
 
   it('colours each row by who acts next', () => {

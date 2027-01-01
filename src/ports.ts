@@ -12,6 +12,8 @@ export interface IssueState {
 }
 
 export interface Source {
+  /** A local folder whose changes may put an issue in the ready status, which `werk run --watch` watches to start at once; absent for a remote board. */
+  watchDir?(): string;
   /** Items in the ready status, board order. */
   ready(): Promise<Issue[]>;
   /** Open issues on the board in this repo, any status, by number. */

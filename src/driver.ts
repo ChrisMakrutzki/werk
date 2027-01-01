@@ -6,11 +6,12 @@ import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } 
 import { join } from 'node:path';
 import { pidAlive, type StateStore } from './state.js';
 
-export type DriverMode = 'run' | 'session';
+/** `run` and `watch` are `werk run` (with `--watch`), under their pid; `session` is a session driver. */
+export type DriverMode = 'run' | 'watch' | 'session';
 
 export interface DriverLock {
   mode: DriverMode;
-  /** The `werk run` process; absent for a session. */
+  /** The `werk run` process; absent for a session. A watcher that restarts itself keeps its pid. */
   pid?: number;
   /** When the driver claimed the lock (ISO). */
   started: string;
@@ -41,7 +42,7 @@ export function readDriver(store: StateStore): DriverLock | undefined {
   }
   try {
     const lock = JSON.parse(text) as DriverLock;
-    return lock.mode === 'run' || lock.mode === 'session' ? lock : undefined;
+    return lock.mode === 'run' || lock.mode === 'watch' || lock.mode === 'session' ? lock : undefined;
   } catch {
     return undefined;
   }
@@ -49,13 +50,13 @@ export function readDriver(store: StateStore): DriverLock | undefined {
 
 /** Whether the lock's driver still runs: a live pid, or a session seen within `SESSION_STALE_MS`. */
 export function driverLive(lock: DriverLock, now = Date.now()): boolean {
-  if (lock.mode === 'run') return lock.pid !== undefined && pidAlive(lock.pid);
+  if (lock.mode !== 'session') return lock.pid !== undefined && pidAlive(lock.pid);
   return now - Date.parse(lock.seen) < SESSION_STALE_MS;
 }
 
-/** The lock this process holds: a `werk run` lock under its own pid. */
+/** The lock this process holds: a `werk run` lock under its own pid (also after a watcher restarted itself in place). */
 function mine(lock: DriverLock): boolean {
-  return lock.mode === 'run' && lock.pid === process.pid;
+  return lock.mode !== 'session' && lock.pid === process.pid;
 }
 
 export type Claim = { ok: true; replaced?: DriverLock } | { ok: false; holder: DriverLock };
@@ -68,7 +69,7 @@ export type Claim = { ok: true; replaced?: DriverLock } | { ok: false; holder: D
 export function claimDriver(store: StateStore, mode: DriverMode, opts: { only?: number; force?: boolean } = {}): Claim {
   const file = driverFile(store);
   const now = new Date().toISOString();
-  const lock: DriverLock = { mode, ...(mode === 'run' ? { pid: process.pid } : {}), started: now, seen: now, ...(opts.only !== undefined ? { only: opts.only } : {}) };
+  const lock: DriverLock = { mode, ...(mode !== 'session' ? { pid: process.pid } : {}), started: now, seen: now, ...(opts.only !== undefined ? { only: opts.only } : {}) };
   mkdirSync(store.dir, { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify(lock, null, 2) + '\n');
@@ -82,7 +83,12 @@ export function claimDriver(store: StateStore, mode: DriverMode, opts: { only?: 
         if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       }
       const held = readDriver(store);
-      if (held && mine(held)) return { ok: true };
+      if (held && mine(held)) {
+        // A watcher restarted in place takes its own lock back, in the mode it now runs in.
+        writeFileSync(tmp, JSON.stringify({ ...lock, started: held.started }, null, 2) + '\n');
+        renameSync(tmp, file);
+        return { ok: true };
+      }
       if (held && driverLive(held) && !opts.force) return { ok: false, holder: held };
       replaced = held ?? replaced;
       rmSync(file, { force: true });
@@ -93,20 +99,20 @@ export function claimDriver(store: StateStore, mode: DriverMode, opts: { only?: 
   }
 }
 
-/** Marks the driver as seen now: this process's `werk run` lock, or a session lock (the commands a session driver runs). */
-export function touchDriver(store: StateStore, mode: DriverMode): void {
+/** Marks the driver as seen now: this process's `werk run` lock (`run`), or a session lock (the commands a session driver runs). */
+export function touchDriver(store: StateStore, who: 'run' | 'session'): void {
   const lock = readDriver(store);
-  if (!lock || lock.mode !== mode || (mode === 'run' && !mine(lock))) return;
+  if (!lock || (who === 'run' ? !mine(lock) : lock.mode !== 'session')) return;
   const file = driverFile(store);
   const tmp = `${file}.${process.pid}.tmp`;
   writeFileSync(tmp, JSON.stringify({ ...lock, seen: new Date().toISOString() }, null, 2) + '\n');
   renameSync(tmp, file);
 }
 
-/** Removes the lock when it is this process's `werk run` lock, or, for `session`, a session lock. Returns whether it did. */
-export function releaseDriver(store: StateStore, mode: DriverMode): boolean {
+/** Removes the lock when it is this process's `werk run` lock (`run`), or, for `session`, a session lock. Returns whether it did. */
+export function releaseDriver(store: StateStore, who: 'run' | 'session'): boolean {
   const lock = readDriver(store);
-  if (!lock || lock.mode !== mode || (mode === 'run' && !mine(lock))) return false;
+  if (!lock || (who === 'run' ? !mine(lock) : lock.mode !== 'session')) return false;
   rmSync(driverFile(store), { force: true });
   return true;
 }
@@ -119,8 +125,8 @@ export function otherDriver(store: StateStore): DriverLock | undefined {
 
 /** One line naming the driver: `werk run (pid 123, only W-7) since 10:04, seen 10:20`. */
 export function describeDriver(lock: DriverLock, ref: (n: number) => string, now = Date.now()): string {
-  const who = lock.mode === 'run' ? `werk run (pid ${lock.pid}${lock.only !== undefined ? `, only ${ref(lock.only)}` : ''})` : `a session driver${lock.only !== undefined ? ` (only ${ref(lock.only)})` : ''}`;
-  const live = driverLive(lock, now) ? '' : lock.mode === 'run' ? ', not running' : ', stale';
+  const who = lock.mode !== 'session' ? `werk run${lock.mode === 'watch' ? ' --watch' : ''} (pid ${lock.pid}${lock.only !== undefined ? `, only ${ref(lock.only)}` : ''})` : `a session driver${lock.only !== undefined ? ` (only ${ref(lock.only)})` : ''}`;
+  const live = driverLive(lock, now) ? '' : lock.mode !== 'session' ? ', not running' : ', stale';
   return `${who} since ${clock(lock.started)}, seen ${clock(lock.seen)}${live}`;
 }
 

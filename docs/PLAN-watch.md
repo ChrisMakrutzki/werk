@@ -36,7 +36,10 @@ The setup it is built for: one Rex tab, two panes. The **watcher** (`werk run --
 
 *Done* (`test/driver.test.ts`, a dashboard header test; full suite green).
 
-### 2. `werk run --watch`
+### 2. `werk run --watch` (built 2027-01-02)
+
+As built: sources may name a local folder to watch (`Source.watchDir`: the files source's issues, the fixture's), so the wake-up is tested through the fixture. A given-up action starts again when its job's journal shows a transition, a spec edit or a claim. Config reload happens on each idle wake and applies to actions started afterwards. `handled`/`givenUp` are not pruned (small). Tests: `test/watch.test.ts`.
+
 
 - When idle (no action, nothing running, no reported result pending) it sleeps `[run] poll` (default `2m`) and asks `next` again; the checks wait folds into the same sleep.
 - Files source: `fs.watch` on `.werk/issues/` wakes it early. GitHub source: polling only.

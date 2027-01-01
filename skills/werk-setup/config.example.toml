@@ -117,6 +117,8 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # model_resume  = "claude -p --resume {session} --model {model} --permission-mode bypassPermissions --output-format stream-json --verbose {brief}"
 # stall_minutes = 15                 # minutes without an event from a model agent before werk stops it and hands the job to a person
 # loop_repeats = 5                   # identical tool calls in a row before werk stops a model agent the same way
+# poll = "2m"                        # werk run --watch: how long an idle watcher waits before it asks again
+# max_backoff = "30m"                # werk run --watch: the longest wait before a failed action is tried again (waits double from 1m)
 
 [stages.intake]
 agent = "strong"

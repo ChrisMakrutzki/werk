@@ -561,6 +561,6 @@ describe('werk --help', () => {
   it('lists the run command with its description', () => {
     const r = spawnSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^\s+run \[--only <issue>\] \[--once\]\s+\S/m);
+    assert.match(r.stdout, /^\s+run \[--only <issue>\] \[--once \| --watch\]\s+\S/m);
   });
 });

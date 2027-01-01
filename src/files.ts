@@ -159,6 +159,10 @@ export class FilesSource implements Source {
     this.lock = join(root, '.werk', 'state', 'issues.lock');
   }
 
+  watchDir(): string {
+    return this.dir;
+  }
+
   /** The issue files by number; throws when two share a number. */
   private entries(): Entry[] {
     let names: string[];

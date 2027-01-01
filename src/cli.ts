@@ -36,8 +36,9 @@ Commands:
   next [--only <issue>] [--no-routines] [--run-start <time>]
                                            reconcile, claim ready issues, print ready actions; with none left, the due routines (not with --only or --no-routines);
                                            --run-start: when your run began (an ISO time), so [routines] per_run counts what it started
-  run [--only <issue>] [--once] [--no-routines]
+  run [--only <issue>] [--once | --watch] [--no-routines]
                                            drive the pipeline without a Claude session (model profiles need [run] model_command); --once: one pass, no routines;
+                                           --watch: stay up, asking again every [run] poll (the files source also on each issue file change), until a signal;
                                            holds the driver lock, and refuses while another driver works the project
   driver status|claim [--force]|release    the driver lock (.werk/state/driver.json): who drives the project, since when, last seen;
                                            claim/release: for a session driver (/werk loop) at the start and end of its loop; --force replaces a live holder
@@ -279,6 +280,7 @@ async function main(argv: string[]): Promise<number> {
         json: { type: 'boolean' },
         only: { type: 'string' },
         once: { type: 'boolean' },
+        watch: { type: 'boolean' },
         'no-routines': { type: 'boolean' },
         'run-start': { type: 'string' },
         attempt: { type: 'string' },
@@ -386,7 +388,7 @@ async function main(argv: string[]): Promise<number> {
         return driverCommand(ctx, positionals, values.force ?? false, json);
       case 'next': {
         const other = otherDriver(ctx.store);
-        if (other?.mode === 'run') throw new UsageError(`${describeDriver(other, (n) => issueRef(ctx.config.source, n))} drives this project; run one driver per project at a time`);
+        if (other && other.mode !== 'session') throw new UsageError(`${describeDriver(other, (n) => issueRef(ctx.config.source, n))} drives this project; run one driver per project at a time`);
         out = engine.sandboxedAsExec(await engine.next(ctx, onlyArg(values.only), undefined, { routines: !values['no-routines'], ...(values['run-start'] !== undefined ? { runStart: runStartArg(values['run-start'])! } : {}) }), ctx.config, root);
         break;
       }
@@ -400,7 +402,8 @@ async function main(argv: string[]): Promise<number> {
         return r.code;
       }
       case 'run':
-        return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, json, noRoutines: values['no-routines'] ?? false });
+        if (values.once && values.watch) throw new UsageError('--once and --watch do not go together: --once makes one pass, --watch stays up');
+        return await run(ctx, { only: onlyArg(values.only), once: values.once ?? false, watch: values.watch ?? false, json, noRoutines: values['no-routines'] ?? false, ...(process.env.WERK_TEST_SELF_FILE ? { selfFile: process.env.WERK_TEST_SELF_FILE } : {}) });
       case 'routines': {
         if (positionals[1] === 'show') {
           const name = positionals[2];

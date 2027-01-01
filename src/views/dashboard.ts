@@ -297,7 +297,7 @@ function drawHeader(frame: Frame, rect: Rect, model: DashModel, rows: JobRow[], 
   x = text(frame, x + 1, rect.y, model.snap.project, { bold: true });
   // Who drives the project: shown only while there is a driver lock.
   const driver = model.snap.driver;
-  if (driver) x = text(frame, x + 2, rect.y, driver.live ? `▶ ${driver.mode === 'run' ? 'werk run' : 'session'}` : 'driver gone', driver.live ? ACTOR_STYLE.werk : frame.theme.warning, rect);
+  if (driver) x = text(frame, x + 2, rect.y, driver.live ? `▶ ${driver.mode === 'session' ? 'session' : driver.mode === 'watch' ? 'watching' : 'werk run'}` : 'driver gone', driver.live ? ACTOR_STYLE.werk : frame.theme.warning, rect);
   const narrow = rect.columns < 100;
   const counts: [number, string][] = [
     [rows.filter((r) => r.actor !== 'none').length, 'jobs'],

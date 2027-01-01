@@ -52,6 +52,10 @@ function writeJson(path: string, value: unknown): void {
 export class FixtureSource implements Source, Exporter {
   constructor(private dir: string) {}
 
+  watchDir(): string {
+    return join(this.dir, 'issues');
+  }
+
   private path(n: number) {
     return join(this.dir, 'issues', `${n}.json`);
   }

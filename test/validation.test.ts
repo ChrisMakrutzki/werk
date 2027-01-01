@@ -467,11 +467,17 @@ describe('agent profiles', () => {
 
 describe('[run] config', () => {
   it('is optional and strict', () => {
-    assert.deepEqual(config().run, { stall_minutes: 15, loop_repeats: 5 });
+    assert.deepEqual(config().run, { stall_minutes: 15, loop_repeats: 5, poll: 120_000, max_backoff: 1_800_000 });
     assert.equal(config({ run: { model_command: 'a {model}' } }).run.model_command, 'a {model}');
     assert.throws(() => config({ run: { model_resume: 'a {session}' } }), (e) => e instanceof ConfigError && /"model_resume" needs "model_command"/.test(e.message));
     assert.throws(() => config({ run: { model_command: 'a', other: 'x' } }), ConfigError);
     assert.throws(() => config({ run: { model_command: '' } }), ConfigError);
+  });
+  it('has poll and max_backoff as durations (defaults 2m and 30m)', () => {
+    assert.equal(config({ run: { poll: '30s' } }).run.poll, 30_000);
+    assert.equal(config({ run: { max_backoff: '1h' } }).run.max_backoff, 3_600_000);
+    assert.throws(() => config({ run: { poll: 30 } }), ConfigError);
+    assert.throws(() => config({ run: { max_backoff: 'soon' } }), ConfigError);
   });
   it('has stall_minutes (positive, fractions allowed, default 15) and loop_repeats (an integer, 2 or more, default 5)', () => {
     assert.equal(config().run.stall_minutes, 15);

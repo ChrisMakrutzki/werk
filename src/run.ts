@@ -9,9 +9,10 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { closeSync, existsSync, lstatSync, mkdirSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, type FSWatcher, lstatSync, mkdirSync, statSync, watch as fsWatch, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { agentInJobContainer, buildSandbox, ConfigError } from './config.js';
+import { fileURLToPath } from 'node:url';
+import { agentInJobContainer, buildSandbox, type Config, ConfigError, loadConfig } from './config.js';
 import * as engine from './engine.js';
 import { type Action, type Ctx, UsageError } from './engine.js';
 import { isIssue, isRoutine, type Subject, subjectKey, subjectLabel } from './subject.js';
@@ -20,7 +21,7 @@ import { appendNoFollow, openAppendNoFollow, readFileNoFollow } from './exec.js'
 import { TransitionError } from './machine.js';
 import { claimDriver, describeDriver, releaseDriver, touchDriver } from './driver.js';
 import { parseResult, parseRoutineResult, type ResultStage } from './results.js';
-import { describeRoutineReport, type Skipped } from './routines.js';
+import { describeRoutineReport, loadRoutines, type Skipped } from './routines.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
 import type { Usage } from './usage.js';
 import { logKey } from './views/model.js';
@@ -38,6 +39,10 @@ export interface RunOptions {
   signals?: NodeJS.EventEmitter;
   /** Start no routine (`--no-routines`); `once` and `only` start none either. */
   noRoutines?: boolean;
+  /** `--watch`: stay up when idle and ask `next` again every `[run] poll`, until a signal (with `only`: until that job is done). */
+  watch?: boolean;
+  /** The file whose change makes an idle watcher restart itself in place: werk's own code, unless a test names another. */
+  selfFile?: string;
 }
 
 interface Child {
@@ -158,6 +163,12 @@ const label = (a: Action): string => (a.reviewer ? `${a.stage} (${a.reviewer})` 
 const who = (ctx: Pick<Ctx, 'config'>, a: Action): string => [labelOf(ctx, a.subject), isRoutine(a.subject) ? '' : label(a)].filter(Boolean).join(' ');
 const mtime = (file: string): number | null => (existsSync(file) ? statSync(file).mtimeMs : null);
 const say = (text: string): void => console.error(text);
+
+/** Local midnight today: a watcher counts `[routines] per_run` per day. */
+const startOfDay = (now = new Date()): number => new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+
+/** A wait as people say it: `45s`, `2m`, `30m`. */
+const seconds = (ms: number): string => (ms < 1000 ? `${ms}ms` : ms < 120_000 ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / 60_000)}m`);
 
 /** How a person sees the subject of an action: `#12` (`W-12` for the files source), or `routine deps`. */
 const labelOf = (ctx: Pick<Ctx, 'config'>, s: Subject): string => subjectLabel(s, ctx.config.source);
@@ -668,13 +679,13 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
     return { kind: 'abandoned', message };
   }
 
-  return { running, handled, givenUp, stops, starts, removeUsed, launch, start, modelPlan, rerun, finishAgent };
+  return { running, handled, givenUp, rejected, stops, starts, removeUsed, launch, start, modelPlan, rerun, finishAgent };
 }
 
 /** Runs the driver loop holding the driver lock (`.werk/state/driver.json`): a live driver already working the project refuses it (exit 2). */
 export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
   const ref = (n: number) => refOf(ctx, n);
-  const claim = claimDriver(ctx.store, 'run', { ...(opts.only !== undefined ? { only: opts.only } : {}) });
+  const claim = claimDriver(ctx.store, opts.watch ? 'watch' : 'run', { ...(opts.only !== undefined ? { only: opts.only } : {}) });
   if (!claim.ok) {
     const message = `another driver works this project: ${describeDriver(claim.holder, ref)}; run one driver per project at a time${claim.holder.mode === 'session' ? ' (werk driver release, once that session has ended)' : ''}`;
     if (opts.json) console.log(JSON.stringify({ error: message }));
@@ -691,7 +702,7 @@ export async function run(ctx: Ctx, opts: RunOptions = {}): Promise<number> {
 
 async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   const startedAt = Date.now();
-  const { only, once = false, json = false, noRoutines = false } = opts;
+  const { only, once = false, json = false, noRoutines = false, watch: watching = false } = opts;
   const checksInterval = opts.checksIntervalMs ?? CHECKS_INTERVAL_MS;
   const signals = opts.signals ?? process;
   const mine = (n: number) => only === undefined || n === only;
@@ -710,7 +721,121 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
 
   const stopped = () => stopSignal !== null || fatal !== null || hard;
   const rt = createRunner(ctx, { halted: stopped, interrupted: () => stopSignal !== null, fail: () => void (failed = true) });
-  const { running, handled, givenUp, stops, start, modelPlan } = rt;
+  const { running, handled, givenUp, rejected, stops, start, modelPlan } = rt;
+
+  // ── watching ─────────────────────────────────────────────────────────────
+
+  /** A wake-up that came while no wait was pending: the next wait returns at once, so none is lost. */
+  let wakePending = false;
+  /** Ends the current wait. */
+  let active: (() => void) | null = null;
+  const nudge = (): void => {
+    if (active) active();
+    else wakePending = true;
+  };
+  void woken.then(nudge);
+  /** Waits `ms`, or less: a change in the issue files, a signal. A newer wait ends the one before. */
+  function wakeAfter(ms: number): Promise<void> {
+    active?.();
+    if (wakePending || stopped()) {
+      wakePending = false;
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        if (active === done) active = null;
+        resolve();
+      };
+      // Node's timers wrap above 2^31-1 ms.
+      const timer = setTimeout(done, Math.min(Math.max(ms, 0), 2 ** 31 - 1));
+      active = done;
+    });
+  }
+  /** Ends the current wait without a wake-up: what it waited for came first (an action finished). */
+  const endWait = (): void => active?.();
+  let issueWatcher: FSWatcher | undefined;
+  const issueDir = watching ? ctx.source.watchDir?.() : undefined;
+  if (issueDir !== undefined) {
+    try {
+      issueWatcher = fsWatch(issueDir, () => nudge());
+    } catch (e) {
+      say(`werk: warning: not watching ${issueDir} (${(e as Error).message}); new issues start within [run] poll`);
+    }
+  }
+  /** Failed actions (and a failed `next`, key `next`): how often in a row, and when to try again. */
+  const failures = new Map<string, { count: number; at: number }>();
+  function backOff(k: string, what: string): void {
+    const count = (failures.get(k)?.count ?? 0) + 1;
+    const ms = Math.min(60_000 * 2 ** (count - 1), ctx.config.run.max_backoff);
+    failures.set(k, { count, at: Date.now() + ms });
+    say(`${what}: trying again in ${seconds(ms)}`);
+  }
+  const backedOff = (k: string): boolean => (failures.get(k)?.at ?? 0) > Date.now();
+  /** The last change a person or werk made to a job (a transition, a spec edit): a given-up action of the job starts again once it moves. */
+  const jobMark = (s: Subject): string | undefined => {
+    if (!isIssue(s)) return undefined;
+    const entries = ctx.journal.read();
+    const last = entries.findLast((e) => e.issue === s.issue && (e.kind === 'transition' || e.kind === 'spec-edited' || e.kind === 'claimed'));
+    return last ? `${last.at} ${last.kind}` : undefined;
+  };
+  const givenMark = new Map<string, string | undefined>();
+  /** Whether the action stays given up: always outside a watcher; in one, until its job changes. */
+  function stillGivenUp(a: Action, k: string): boolean {
+    if (!watching || !isIssue(a.subject)) return true;
+    const mark = jobMark(a.subject);
+    if (!givenMark.has(k)) {
+      givenMark.set(k, mark);
+      return true;
+    }
+    if (givenMark.get(k) === mark) return true;
+    givenUp.delete(k);
+    rejected.delete(k);
+    givenMark.delete(k);
+    return false;
+  }
+  /** The config as last loaded; an edit that does not load keeps it, said once per distinct error. */
+  let configError: string | undefined;
+  function reloadConfig(): void {
+    let fresh: Config;
+    let routines: ReturnType<typeof loadRoutines>;
+    try {
+      fresh = loadConfig(ctx.root);
+      routines = loadRoutines(ctx.root, fresh);
+    } catch (e) {
+      const message = (e as Error).message;
+      if (message !== configError) say(`werk: warning: the config does not load, keeping the last one: ${message}`);
+      configError = message;
+      return;
+    }
+    configError = undefined;
+    if (JSON.stringify(fresh) === JSON.stringify(ctx.config) && JSON.stringify(routines) === JSON.stringify(ctx.routines)) return;
+    Object.assign(ctx, engine.makeCtx(ctx.root, fresh, routines));
+    say('config reloaded');
+  }
+  const selfFile = opts.selfFile ?? fileURLToPath(import.meta.url);
+  let selfStamp = mtime(selfFile);
+  /** werk's own code changed on disk (a merge rebuilt it, an install): restart in place, same pid, same lock. */
+  async function restartIfChanged(): Promise<void> {
+    if (mtime(selfFile) === selfStamp) return;
+    say('werk changed on disk, restarting');
+    await closeAllProxies();
+    try {
+      process.execve!(process.execPath, [process.execPath, ...process.execArgv, ...process.argv.slice(1)], process.env);
+    } catch (e) {
+      // Still the old code: it goes on, and says so once per change.
+      selfStamp = mtime(selfFile);
+      say(`werk: warning: could not restart (${(e as Error).message}); still running the code it started with`);
+    }
+  }
+  /** `--watch --only <n>`: that job is done or rejected, or was claimed and is gone since (dropped). */
+  let onlySeen = false;
+  function onlyFinished(): boolean {
+    if (only === undefined) return false;
+    const job = ctx.store.get(only);
+    if (job) onlySeen = true;
+    return job ? job.stage === 'done' || job.stage === 'rejected' : onlySeen;
+  }
 
   const onSignal = (sig: NodeJS.Signals) => {
     if (stopSignal === null) {
@@ -741,6 +866,11 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   /** Reports a finished agent action; a first rejection starts it again. */
   async function finishAgent(a: Action, session?: string, usage?: Usage): Promise<void> {
     const f = await rt.finishAgent(a, session, usage);
+    if (watching && f.kind === 'failed' && !stopped()) {
+      // A failed report (GitHub, git) is tried again later, not given up for the watcher's lifetime.
+      givenUp.delete(key(a));
+      backOff(key(a), who(ctx, a));
+    } else if (f.kind === 'reported') failures.delete(key(a));
     if (f.kind !== 'rerun') return;
     // The rerun continues the session the first run recorded, when there is one.
     const again = rt.rerun(a, f.paragraph, session);
@@ -759,22 +889,29 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
         else {
           failed = true;
           say(`${who(ctx, a)}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
+          if (watching && !stopped()) backOff(r.key, who(ctx, a));
+          return;
         }
       } else if (code === 0 || code === 1) say(`${labelOf(ctx, a.subject)} ${a.stage}: done`);
       else {
         failed = true;
         say(`${labelOf(ctx, a.subject)} ${a.stage}: ${a.command} exited ${code ?? 'by a signal'}, see ${r.log}`);
+        if (watching && !stopped()) backOff(r.key, `${labelOf(ctx, a.subject)} ${a.stage}`);
+        return;
       }
+      failures.delete(r.key);
       return;
     }
     if (r.killed) return;
     await finishAgent(a, r.model ? (r.model.seen ?? r.model.session) : undefined, r.model?.usage);
   }
 
-  /** Waits for any running action to finish and handles it. */
-  async function waitOne(): Promise<void> {
-    const r = await Promise.race([...running.values()].map((x) => x.child.done.then((code) => ({ x, code }))));
-    if (hard) return;
+  /** Waits for any running action to finish and handles it; returns without one when `or` resolves first. */
+  async function waitOne(or?: Promise<void>): Promise<void> {
+    const r = await Promise.race([...[...running.values()].map((x) => x.child.done.then((code) => ({ x, code }))), ...(or ? [or.then(() => null)] : [])]);
+    // The wait lost the race: ended now, so a later wake-up is kept for the next one.
+    if (or && r !== null) endWait();
+    if (hard || r === null) return;
     await handle(r.x, r.code);
   }
 
@@ -794,16 +931,23 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
       let reported = false;
       let actions: Action[];
       try {
-        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines, runStart: startedAt });
+        actions = await engine.next(ctx, only, new Set([...running.values()].filter((r) => r.action.kind === 'agent').map((r) => r.action.result_file!)), { routines: !once && !noRoutines, runStart: watching ? startOfDay() : startedAt });
         touchDriver(ctx.store, 'run');
+        failures.delete('next');
       } catch (e) {
+        // A watcher outlives a failing source or forge; a usage or config error still ends it.
+        if (watching && errorCode(e) !== 2) {
+          backOff('next', `werk next failed: ${(e as Error).message}`);
+          await wakeAfter(failures.get('next')!.at - Date.now());
+          continue;
+        }
         fail((e as Error).message, errorCode(e));
         break;
       }
       for (const a of actions) {
         if (stopped()) break;
         const k = key(a);
-        if (running.has(k) || givenUp.has(k)) continue;
+        if (running.has(k) || (givenUp.has(k) && stillGivenUp(a, k)) || backedOff(k)) continue;
         if (isRoutine(a.subject)) routinesRun.add(a.subject.routine);
         if (a.kind === 'agent') {
           if (handled.has(k) && handled.get(k) === mtime(a.result_file!) && mtime(a.result_file!) !== null) continue;
@@ -833,13 +977,24 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
       }
       if (running.size === 0) {
         if (reported || stops.size) continue;
+        if (watching) {
+          if (onlyFinished()) break;
+          await restartIfChanged();
+          // A backed-off action `next` no longer hands out (its job was dropped or moved on) waits for nothing.
+          for (const k of failures.keys()) if (k !== 'next' && !actions.some((x) => key(x) === k)) failures.delete(k);
+          const retry = Math.min(...[...failures.values()].map((f) => f.at).filter((at) => at > Date.now()));
+          await wakeAfter(Math.min(ctx.config.run.poll, retry - Date.now()));
+          if (!stopped()) reloadConfig();
+          continue;
+        }
         if (engine.status(ctx).some((j) => mine(j.issue) && j.waiting_on === 'checks')) {
           await sleep(checksInterval);
           continue;
         }
         break;
       }
-      await waitOne();
+      // A watcher also asks `next` again while agents run: a new issue may have a free slot.
+      await waitOne(watching ? wakeAfter(ctx.config.run.poll) : undefined);
     }
     // Nothing more starts; what still runs is waited for.
     while (running.size && !hard) await waitOne();
@@ -854,6 +1009,7 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   }
   signals.off('SIGINT', onSignal);
   signals.off('SIGTERM', onSignal);
+  issueWatcher?.close();
   // A job container left running keeps no proxy past this run.
   await closeAllProxies();
 

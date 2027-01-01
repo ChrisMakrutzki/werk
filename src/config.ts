@@ -257,6 +257,10 @@ export const Config = z
         stall_minutes: z.number().positive().default(15),
         /** How many identical tool calls in a row make `werk run` stop a model agent. */
         loop_repeats: z.number().int().min(2).default(5),
+        /** `werk run --watch`: how long an idle watcher waits before it asks `next` again. */
+        poll: Duration.default(2 * 60e3),
+        /** `werk run --watch`: the longest wait before a failed action (or a failed `next`) is tried again; the waits double from a minute. */
+        max_backoff: Duration.default(30 * 60e3),
         /** Removed key: only here to say so. */
         pal_agent: z.unknown().optional(),
       })
