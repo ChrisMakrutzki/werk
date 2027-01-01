@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, EffectError, findingAddressed, findingEntry, makeCtx, next, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
+import { type Action, advance, EffectError, findingAddressed, findingEntry, makeCtx, next, resume, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
 import type { Event } from '../src/machine.js';
 import type { Routine } from '../src/routines.js';
@@ -322,6 +322,19 @@ describe('a refusal to run git', () => {
     assert.equal(entries.length, 2, 'one per refusal');
     assert.deepEqual({ ...entries[0], at: undefined }, { at: undefined, issue: 7, kind: 'git-config', path: wt, keys: ['core.fsmonitor (/repo/.git/config)'] });
     assert.equal(ctx.store.get(7)!.stage, 'ready-to-merge');
+  });
+});
+
+describe('a refusal to run git inside a transition', () => {
+  it('is still journaled when advance wraps it, and keeps its message', async () => {
+    const ctx: Ctx = makeCtx(root, config({}));
+    writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'needs_human' }));
+    ctx.store.save({ ...newJob(7), stage: 'needs-human', left: 'build', branch: 'fix/x-#7', worktree: join(root, 'wt-#7'), intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
+    ctx.source.setStatus = () => Promise.reject(new UnsafeGitConfigError('/wt', ['core.fsmonitor (/repo/.git/config)']));
+    await assert.rejects(resume(ctx, 7), (e: unknown) => e instanceof EffectError && e.message.startsWith('refusing to run git in /wt'));
+    const entries = ctx.journal.read().filter((e) => e.kind === 'git-config');
+    assert.equal(entries.length, 1);
+    assert.deepEqual({ ...entries[0], at: undefined }, { at: undefined, issue: 7, kind: 'git-config', path: '/wt', keys: ['core.fsmonitor (/repo/.git/config)'] });
   });
 });
 

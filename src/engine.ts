@@ -712,8 +712,10 @@ async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => P
     return await f();
   } catch (e) {
     const n = issue();
-    if (e instanceof UnsafeGitConfigError && n !== undefined) {
-      ctx.journal.append({ issue: n }, { kind: 'git-config', path: e.dir, keys: e.keys });
+    // `advance` wraps a failed effect in an EffectError; the refusal is its cause.
+    const refusal = e instanceof EffectError ? e.cause : e;
+    if (refusal instanceof UnsafeGitConfigError && n !== undefined) {
+      ctx.journal.append({ issue: n }, { kind: 'git-config', path: refusal.dir, keys: refusal.keys });
     }
     throw e;
   }
