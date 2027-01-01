@@ -63,6 +63,15 @@ describe('stream: readable lines', () => {
     assert.equal(formatLine({ kind: 'say', text: 'a\u001b[31mred\tb\u0000\u007f\u0085c' }, at), '03:04:05  say  a[31mred bc');
     assert.equal(clean('keep ünï—✓'), 'keep ünï—✓');
   });
+
+  it('strips bidirectional controls and keeps the characters next to them', () => {
+    const at = new Date(2026, 0, 2, 3, 4, 5);
+    assert.equal(clean('a\u202Eb\u2066c\u2069d'), 'abcd');
+    for (const ch of ['\u061c', '\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069']) assert.equal(clean(`x${ch}y`), 'xy', ch.charCodeAt(0).toString(16));
+    for (const ch of ['\u2029', '\u202f', '\u206a', '\u200b', '\u200d', '\u2060', '\u2065']) assert.equal(clean(`x${ch}y`), `x${ch}y`, ch.charCodeAt(0).toString(16));
+    assert.equal(clean('keep ünï—✓'), 'keep ünï—✓');
+    assert.ok(formatLine({ kind: 'say', text: 'x\u202Ey' }, at).endsWith('say  xy'));
+  });
 });
 
 describe('stream: events', () => {
