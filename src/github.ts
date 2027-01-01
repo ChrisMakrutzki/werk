@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.js';
-import { run } from './exec.js';
+import { GH_RETRY_DELAYS_MS, runRetried } from './exec.js';
 import { gitEnv } from './git.js';
 import { type ExportedIssue, type Exporter, type IssueState, ROUTINE_LABEL, type Source, STICKY_MARKER } from './ports.js';
 import { type Issue, type Status, STATUSES } from './types.js';
@@ -25,7 +25,11 @@ interface FieldList {
   fields: { id: string; name: string; type: string; options?: { id: string; name: string }[] }[];
 }
 
-const gh = (args: string[], opts: { cwd?: string; input?: string } = {}) => run('gh', args, { ...opts, env: gitEnv() });
+/** `repeatable: false` for a call that creates something: it is not retried on an error that leaves it unclear whether GitHub got it. */
+const gh = (args: string[], opts: { cwd?: string; input?: string; repeatable?: boolean } = {}) => {
+  const { repeatable = true, ...rest } = opts;
+  return runRetried('gh', args, { ...rest, env: gitEnv(), retry: { delaysMs: GH_RETRY_DELAYS_MS, repeatable } });
+};
 const ghJson = async <T>(args: string[], opts: { cwd?: string } = {}) => JSON.parse(await gh(args, opts)) as T;
 
 async function graphql<T>(query: string, vars: Record<string, string | number | null>): Promise<T> {
@@ -317,7 +321,7 @@ export class GitHubSource implements Source, Exporter {
       }
       this.routineLabel = true;
     }
-    const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-', ...labels.flatMap((l) => ['--label', l])], { input: body })).trim();
+    const url = (await gh(['issue', 'create', '--repo', `${owner}/${name}`, '--title', title, '--body-file', '-', ...labels.flatMap((l) => ['--label', l])], { input: body, repeatable: false })).trim();
     const n = Number(/\/issues\/(\d+)\s*$/.exec(url)?.[1]);
     if (!n) throw new Error(`gh issue create printed no issue URL: ${url}`);
     const added = await ghJson<{ id: string }>(['project', 'item-add', String(this.cfg.number), '--owner', this.cfg.owner, '--url', url, '--format', 'json']);
@@ -363,7 +367,7 @@ export class GitHubSource implements Source, Exporter {
 
   async comment(n: number, body: string): Promise<void> {
     const { owner, name } = await this.repoName();
-    await gh(['issue', 'comment', String(n), '--repo', `${owner}/${name}`, '--body-file', '-'], { input: body });
+    await gh(['issue', 'comment', String(n), '--repo', `${owner}/${name}`, '--body-file', '-'], { input: body, repeatable: false });
   }
 
   async mentions(since: string): Promise<{ number: number; created: string; body: string }[]> {
@@ -387,6 +391,6 @@ export class GitHubSource implements Source, Exporter {
     const text = body.startsWith(STICKY_MARKER) ? body : `${STICKY_MARKER}\n${body}`;
     const input = JSON.stringify({ body: text });
     if (ids[0]) await gh(['api', '-X', 'PATCH', `repos/${owner}/${name}/issues/comments/${ids[0]}`, '--input', '-'], { input });
-    else await gh(['api', '-X', 'POST', `repos/${owner}/${name}/issues/${n}/comments`, '--input', '-'], { input });
+    else await gh(['api', '-X', 'POST', `repos/${owner}/${name}/issues/${n}/comments`, '--input', '-'], { input, repeatable: false });
   }
 }

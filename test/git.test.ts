@@ -626,6 +626,25 @@ describe('repo hooks and repo config', () => {
     }
   });
 
+  it('retries a gh call that fails with a network error', async () => {
+    const bin = join(dir, 'gh-bin');
+    const log = join(dir, 'gh-argv.log');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'gh'),
+      `#!/bin/sh\necho "$*" >> '${log}'\nif [ "$1 $2" = "pr ready" ] && [ "$(grep -c '^pr ready' '${log}')" -eq 1 ]; then echo 'Post "https://api.github.com/graphql": dial tcp 140.82.121.6:443: i/o timeout' >&2; exit 1; fi\nif [ "$1 $2" = "pr view" ]; then echo '{"isDraft": true}'; fi\n`,
+    );
+    chmodSync(join(bin, 'gh'), 0o755);
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}:${savedPath}`;
+    try {
+      await forge.markReady(5);
+      assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['pr view 5 --json isDraft', 'pr ready 5', 'pr ready 5']);
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
   it('keeps git status out of a repo nested in the worktree, and adds to config already in the environment', () => {
     const wt = scenario('nested', () => {});
     const marker = join(dir, 'nested-ran');

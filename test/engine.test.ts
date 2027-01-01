@@ -5,8 +5,9 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, findingAddressed, findingEntry, makeCtx, next, routinesTable, routineStats, sandboxedAsExec, type Ctx } from '../src/engine.js';
+import { type Action, advance, EffectError, findingAddressed, findingEntry, makeCtx, next, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
+import type { Event } from '../src/machine.js';
 import type { Routine } from '../src/routines.js';
 import { type Job, newJob } from '../src/types.js';
 import { config } from './helpers.js';
@@ -372,5 +373,59 @@ describe('routinesTable and routineStats', () => {
     };
     assert.equal((await routinesTable(ctx, now))[0]!.issues, null);
     assert.equal((await routineStats(ctx, now))[0]!.open, null);
+  });
+});
+
+describe('advance failures say whether the job was saved', () => {
+  const inReview = async (): Promise<{ ctx: Ctx; job: Job }> => {
+    const { ctx } = setup(reviewers(), [], 0);
+    return { ctx, job: await enterReview(ctx) };
+  };
+  const approve: Event = { type: 'review', results: { code: { verdict: 'approve', findings: [] } } };
+  const boom = () => Promise.reject(new Error('dial tcp 140.82.121.6:443: i/o timeout'));
+
+  it('an effect that fails leaves the job in its stage, and a second run goes through', async () => {
+    const { ctx, job } = await inReview();
+    const markReady = ctx.forge.markReady.bind(ctx.forge);
+    ctx.forge.markReady = boom;
+    await assert.rejects(advance(ctx, job, approve), (e: unknown) => {
+      assert.ok(e instanceof EffectError);
+      assert.equal(e.stateChanged, false);
+      assert.match(e.message, /^dial tcp .*i\/o timeout; issue #7 is still in review: nothing was saved, so running the same command again retries it \(effects that already ran run again\)$/);
+      return true;
+    });
+    assert.equal(ctx.store.get(7)!.stage, 'review');
+    ctx.forge.markReady = markReady;
+    assert.equal((await advance(ctx, job, approve)).stage, 'ready-to-merge');
+  });
+
+  it('a board update that fails after the save says the job moved', async () => {
+    const { ctx, job } = await inReview();
+    ctx.source.setStatus = boom;
+    await assert.rejects(advance(ctx, job, approve), (e: unknown) => {
+      assert.ok(e instanceof EffectError);
+      assert.equal(e.stateChanged, true);
+      assert.match(e.message, /; issue #7 already moved to ready-to-merge: do not report it again; the board status and sticky comment are set again at its next transition$/);
+      return true;
+    });
+    assert.equal(ctx.store.get(7)!.stage, 'ready-to-merge');
+  });
+
+  it('a sticky comment that fails after the save says the job moved', async () => {
+    const { ctx, job } = await inReview();
+    ctx.source.upsertSticky = boom;
+    await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof EffectError && e.stateChanged && /already moved to ready-to-merge/.test(e.message));
+  });
+
+  it('keeps the original message first, so refusing to run git still leads', async () => {
+    const { ctx, job } = await inReview();
+    ctx.forge.markReady = () => Promise.reject(new UnsafeGitConfigError('/x', ['core.pager (/x/.git/config)']));
+    await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof EffectError && e.message.startsWith('refusing to run git in /x'));
+  });
+
+  it('does not wrap a usage error', async () => {
+    const { ctx, job } = await inReview();
+    ctx.forge.markReady = () => Promise.reject(new UsageError('nope'));
+    await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof UsageError && e.message === 'nope');
   });
 });

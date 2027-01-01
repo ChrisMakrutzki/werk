@@ -505,7 +505,7 @@ async function main(argv: string[]): Promise<number> {
   } catch (e) {
     const usage = e instanceof UsageError || e instanceof ConfigError || e instanceof TransitionError || String((e as { code?: unknown }).code).startsWith('ERR_PARSE_ARGS');
     const message = (e as Error).message;
-    if (json) console.log(JSON.stringify({ error: message }));
+    if (json) console.log(JSON.stringify(e instanceof engine.EffectError ? { error: message, state_changed: e.stateChanged } : { error: message }));
     else console.error(`werk: ${message}`);
     return usage ? 2 : 1;
   }
