@@ -342,13 +342,13 @@ const MENTION = /(?<!\w)@(?=[A-Za-z0-9])/g;
 const ZERO_WIDTH_SPACE = '\u200b';
 /** A character reference for `@` (`&#64;`, `&#x40;`, `&commat;`, also zero-padded): the renderer turns it into a plain `@`. */
 const AT_REFERENCE = /&(?:#0*64|#x0*40|commat);/gi;
-/** The start of a link reference definition (`[//]: # (text)`): it renders as nothing, so its `[` is escaped and it shows. */
-const LINK_DEFINITION = /^( {0,3})\[(?=[^\]\n]*\]:)/gm;
+/** An unescaped `]:` (an even run of backslashes before the `]`): the end of a link reference definition's label, which renders as nothing. */
+const LINK_LABEL_END = /(?<!\\)((?:\\\\)*)\]:/g;
 
 /**
  * Cut to 60,000 characters first (the escaping adds a few, so the cut moves in until the result fits), `<!-- werk:` removed (also
  * what the removal itself joins), every character reference for `@` turned into a plain `@`, every other `<!--` escaped as `&lt;!--`,
- * the `[` of a link reference definition escaped (it would render as nothing), and a zero-width space put after the `@` of every
+ * every unescaped `]:` escaped as `\]:` (so no link reference definition can form: it would render as nothing), and a zero-width space put after the `@` of every
  * mention-shaped `@name`. All of it holds wherever the text sits: what GitHub makes of backticks, fences or raw HTML does not matter,
  * since no mention can ping and no comment can hide. Inside real code the space is harmless.
  */
@@ -362,7 +362,7 @@ export function cleanBody(body: string): string {
       .replace(AT_REFERENCE, '@')
       .replaceAll('<!--', '&lt;!--')
       .replace(MENTION, `@${ZERO_WIDTH_SPACE}`)
-      .replace(LINK_DEFINITION, '$1\\[');
+      .replace(LINK_LABEL_END, '$1\\]:');
     if (done.length <= BODY_MAX) return done;
     cut -= done.length - BODY_MAX;
   }

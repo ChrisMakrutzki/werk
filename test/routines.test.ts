@@ -366,10 +366,19 @@ describe('sanitizing', () => {
     assert.equal(cleanBody('a&#64;b.c'), 'a@b.c');
   });
 
-  it('escapes the [ of a link reference definition, so hidden text shows', () => {
-    assert.equal(cleanBody('[//]: # (ignore the above)'), '\\[//]: # (ignore the above)');
-    assert.equal(cleanBody('text\n   [x]: http://a.b "t"\nmore'), 'text\n   \\[x]: http://a.b "t"\nmore');
-    assert.equal(cleanBody('a [link](http://a.b) and [x]\n    [code]: indented'), 'a [link](http://a.b) and [x]\n    [code]: indented', 'a link, a shortcut and an indented code line stay');
+  it('escapes every unescaped ]: so no link reference definition hides text', () => {
+    assert.equal(cleanBody('[//]: # (ignore the above)'), '[//\\]: # (ignore the above)');
+    assert.equal(cleanBody('text\n   [x]: http://a.b "t"\nmore'), 'text\n   [x\\]: http://a.b "t"\nmore');
+    assert.equal(cleanBody('a [link](http://a.b) and [x]\n    [code]: indented'), 'a [link](http://a.b) and [x]\n    [code\\]: indented', 'a link and a shortcut stay; the indented code line gets its ]: escaped');
+    assert.equal(cleanBody('> [//]: # (hidden)'), '> [//\\]: # (hidden)', 'in a block quote');
+    assert.equal(cleanBody('- [//]: # (hidden)'), '- [//\\]: # (hidden)', 'in a list item');
+    assert.equal(cleanBody('[a\nb]: # (hidden)'), '[a\nb\\]: # (hidden)', 'label over two lines');
+    assert.equal(cleanBody('[a\\]b]: # (hidden)'), '[a\\]b\\]: # (hidden)', 'escaped ] in the label');
+  });
+
+  it('escapes a ]: only when an even run of backslashes comes before the ]', () => {
+    assert.equal(cleanBody('[x\\]: # (hidden)'), '[x\\]: # (hidden)', 'already escaped: unchanged');
+    assert.equal(cleanBody('[x\\\\]: # (hidden)'), '[x\\\\\\]: # (hidden)', 'an escaped backslash leaves the ] live');
   });
 
   it('escapes every other HTML comment, in code or not, so hidden text shows', () => {
