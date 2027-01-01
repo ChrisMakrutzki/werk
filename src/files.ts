@@ -140,6 +140,11 @@ export function slugOf(title: string): string {
   return title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'issue';
 }
 
+/** The title as the `# title` line and the file name use it: newlines and the space around them become one space. */
+export function oneLineTitle(title: string): string {
+  return title.replace(/\s*\n\s*/g, ' ').trim();
+}
+
 interface Entry {
   number: number;
   file: string;
@@ -391,7 +396,7 @@ export class FilesSource implements Source {
     mkdirSync(join(this.lock, '..'), { recursive: true });
     return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
       const n = Math.max(0, ...this.entries().map((e) => e.number)) + 1;
-      const one = title.replace(/\s*\n\s*/g, ' ').trim();
+      const one = oneLineTitle(title);
       const { body } = opts;
       const tail = body === undefined ? '' : `${body}${body.endsWith('\n') ? '' : '\n'}`;
       const text = `---\nstatus: ${opts.status}\nlabels: [${opts.labels.join(', ')}]\ncreated: ${new Date().toISOString()}\nauthor: ${opts.author}\nclosed_as:\n---\n# ${one}\n\n${tail}`;
