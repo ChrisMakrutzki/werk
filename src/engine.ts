@@ -16,12 +16,13 @@ import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, tr
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
-import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
+import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
 import { holdGlobs, intakeFlagsLine, mergePolicy, reviewerProfile, routeReviewers, werkMerges } from './routing.js';
 import { claudeConfigDir, commandExecArgs, closeAllProxies, containerBin, containerName, ensureOwnDir, envFilePath, readyJobContainer, removeJobSandbox, SandboxRefusal, verifyDir } from './sandbox.js';
 import { EXCHANGE_DIR, StateStore, withPidLock } from './state.js';
 import { clean } from './stream.js';
 import { findTranscripts, parseUsageFile, transcriptUsage, type Usage } from './usage.js';
+import type { RoutineStat } from './stats.js';
 import { type ActionStage, isIssue, isRoutine, type Subject, subjectKey } from './subject.js';
 import { type Feedback, isActive, type Issue, issueRef, type Job, newJob, returnKind, STAGE_KIND, type Stage, type Status, statusFor } from './types.js';
 
@@ -2245,16 +2246,23 @@ export interface RoutineRow {
   issues: number[];
 }
 
-/** One row per routine, sorted by name. `now` is for tests. */
-export async function routinesTable(ctx: Ctx, now = Date.now()): Promise<RoutineRow[]> {
+/** A routine's state without the source: what the journal and the live agents say. */
+export type RoutineState = Omit<RoutineRow, 'issues'> & {
+  /** Epoch ms of the last attempt. */
+  last?: number;
+  /** How the last attempt went; an unfinished one that no longer runs counts as failed. */
+  outcome?: { outcome: 'filed' | 'noop' | 'failed' | 'running'; filed: number; error?: string };
+};
+
+/** One state per routine, in `ctx.routines` order (by name); no source call. `now` is for tests. */
+export function routineStates(ctx: Ctx, now = Date.now()): RoutineState[] {
   const entries = ctx.journal.read();
   const live = runningActions(entries);
-  const filed = new Map(ctx.routines.map((r) => [r.name, filedBy(entries, r.name)]));
-  const states = await ctx.source.states([...new Set([...filed.values()].flatMap((f) => f.map((x) => x.number)))]);
-  return ctx.routines.map((r): RoutineRow => {
+  return ctx.routines.map((r): RoutineState => {
     const run = runningAttempt(live, r.name);
     const running = run !== undefined && attemptRunning(Date.parse(run.at), r.timeoutMs, now, ctx.store.liveAgents({ routine: r.name }).length > 0);
     const last = lastAttempt(entries, r.name);
+    const o = lastOutcome(entries, r.name);
     return {
       name: r.name,
       origin: r.origin,
@@ -2265,7 +2273,56 @@ export async function routinesTable(ctx: Ctx, now = Date.now()): Promise<Routine
       ...(r.off && !running ? { reason: r.off } : {}),
       last_attempt: last === undefined ? null : new Date(last).toISOString(),
       due: !running && isDue(r, { ...(last !== undefined ? { last } : {}) }, now),
-      issues: [...new Set(filed.get(r.name)!.map((f) => f.number))].filter((n) => states.get(n)?.open).sort((a, b) => a - b),
+      ...(last !== undefined ? { last } : {}),
+      ...(o ? { outcome: { outcome: o.outcome === 'running' && !running ? 'failed' : o.outcome, filed: o.filed, ...(o.error !== undefined ? { error: o.error } : {}) } } : {}),
+    };
+  });
+}
+
+/** The names of the routines `werk status` says are due, sorted. */
+export function dueRoutines(ctx: Ctx, now = Date.now()): string[] {
+  return routineStates(ctx, now).filter((r) => r.due).map((r) => r.name);
+}
+
+/** The open issues per routine (its `filed` lines, states from the source), one `states` call; null for a routine when the lookup failed. */
+async function openIssues(ctx: Ctx, entries: JournalEntry[]): Promise<Map<string, number[] | null>> {
+  const filed = new Map(ctx.routines.map((r) => [r.name, [...new Set(filedBy(entries, r.name).map((f) => f.number))]]));
+  const all = [...new Set([...filed.values()].flat())];
+  let states: Map<number, { open: boolean }> | undefined;
+  try {
+    states = await ctx.source.states(all);
+  } catch {
+    states = undefined;
+  }
+  return new Map([...filed].map(([name, nums]) => [name, states ? nums.filter((n) => states.get(n)?.open).sort((a, b) => a - b) : null]));
+}
+
+/** One row per routine, sorted by name. `now` is for tests. */
+export async function routinesTable(ctx: Ctx, now = Date.now()): Promise<RoutineRow[]> {
+  const entries = ctx.journal.read();
+  const filed = new Map(ctx.routines.map((r) => [r.name, filedBy(entries, r.name)]));
+  const states = await ctx.source.states([...new Set([...filed.values()].flatMap((f) => f.map((x) => x.number)))]);
+  return routineStates(ctx, now).map(({ last: _l, outcome: _o, ...row }): RoutineRow => ({
+    ...row,
+    issues: [...new Set(filed.get(row.name)!.map((f) => f.number))].filter((n) => states.get(n)?.open).sort((a, b) => a - b),
+  }));
+}
+
+/** The routines `werk log --stats` and the dashboard show: every routine that is on, and every off one with an attempt; one `states` call, `open: null` when it fails. */
+export async function routineStats(ctx: Ctx, now = Date.now()): Promise<RoutineStat[]> {
+  const rows = routineStates(ctx, now).filter((r) => !ctx.routines.find((x) => x.name === r.name)!.off || r.last !== undefined);
+  if (!rows.length) return [];
+  const open = await openIssues(ctx, ctx.journal.read());
+  return rows.map((r): RoutineStat => {
+    const off = ctx.routines.find((x) => x.name === r.name)!.off;
+    return {
+      name: r.name,
+      last_attempt: r.last_attempt,
+      outcome: r.outcome?.outcome ?? null,
+      filed: r.outcome?.filed ?? 0,
+      ...(r.outcome?.error !== undefined ? { error: r.outcome.error } : {}),
+      ...(off ? { off } : {}),
+      open: open.get(r.name) ?? null,
     };
   });
 }

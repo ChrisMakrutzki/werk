@@ -56,6 +56,23 @@ export interface Stats {
   recurring: Recurring;
   /** Merged jobs by rounds and gate runs, and which needed a later fix; absent when no lookup was made. */
   outcomes?: Outcomes | { error: string };
+  /** The routines (`werk log --stats` without a subject): current state, not filtered by `--since`; absent when none is listed. */
+  routines?: RoutineStat[];
+}
+
+/** One routine in the stats: its last attempt, how it went and its open issues. */
+export interface RoutineStat {
+  name: string;
+  last_attempt: string | null;
+  outcome: 'filed' | 'noop' | 'failed' | 'running' | null;
+  /** Issues the last attempt filed. */
+  filed: number;
+  /** The error of an abandoned last attempt. */
+  error?: string;
+  /** Why the routine is off. */
+  off?: string;
+  /** Its open issues; null when the source lookup failed. */
+  open: number[] | null;
 }
 
 export interface RecurringFile {
@@ -324,7 +341,27 @@ function table(head: string[], rows: string[][], right: number[]): string[] {
   return [line(head), ...rows.map(line)];
 }
 
-export function describeStats(s: Stats, source: { kind: string } = { kind: 'github-project' }): string {
+/** Time since `at`: `45m`, `5h`, `3d`. */
+function age(ms: number): string {
+  const m = Math.max(0, Math.floor(ms / 60e3));
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h` : `${Math.floor(h / 24)}d`;
+}
+
+/** The routines as one line: `deps 3d ago, filed 1 (2 open); flaky-tests 9d ago, noop; lint never`. Pure; the dashboard shows the same text. */
+export function routinesLine(rows: RoutineStat[], now: number): string {
+  return rows
+    .map((r) => {
+      const open = r.open === null ? ' (open unknown)' : r.open.length ? ` (${r.open.length} open)` : '';
+      if (r.last_attempt === null || r.outcome === null) return `${r.name} never${open}${r.off ? ', off' : ''}`;
+      const outcome = r.outcome === 'filed' ? `filed ${r.filed}` : r.outcome;
+      return `${r.name} ${age(now - Date.parse(r.last_attempt))} ago, ${outcome}${open}${r.off ? ', off' : ''}`;
+    })
+    .join('; ');
+}
+
+export function describeStats(s: Stats, source: { kind: string } = { kind: 'github-project' }, now = Date.now()): string {
   const out: string[] = [];
   out.push('Time per stage (finished stays)');
   out.push(...(s.stages.length ? table(['stage', 'stays', 'mean', 'max', 'total'], s.stages.map((x) => [x.stage, String(x.stays), duration(x.mean_ms), duration(x.max_ms), duration(x.total_ms)]), [1, 2, 3, 4]).map((l) => `  ${l}`) : ['  none yet']));
@@ -409,5 +446,6 @@ export function describeStats(s: Stats, source: { kind: string } = { kind: 'gith
   }
   out.push('', 'Merges per day');
   out.push(...(s.merges.length ? table(['day', 'by werk', 'by a person'], s.merges.map((m) => [m.day, String(m.by_werk), String(m.by_person)]), [1, 2]).map((l) => `  ${l}`) : ['  none yet']));
+  if (s.routines?.length) out.push('', 'Routines', `  ${routinesLine(s.routines, now)}`);
   return out.join('\n');
 }

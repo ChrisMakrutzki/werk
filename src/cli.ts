@@ -459,6 +459,10 @@ async function main(argv: string[]): Promise<number> {
             fixes = { error: (e as Error).message };
           }
           const s = stats(entries, fixes);
+          if (subject === undefined) {
+            const routines = await engine.routineStats(ctx);
+            if (routines.length) s.routines = routines;
+          }
           if (json) console.log(JSON.stringify(s, null, 2));
           else console.log(describeStats(s, ctx.config.source));
           return 0;
@@ -485,6 +489,8 @@ async function main(argv: string[]): Promise<number> {
       if (cap !== undefined && counted.length >= cap) {
         console.log(`claiming paused: ${counted.length} PRs wait for a person (${counted.map((n) => `#${n}`).join(', ')}), limits.awaiting_review = ${cap}`);
       }
+      const due = engine.dueRoutines(ctx);
+      if (due.length) console.log(`routines: ${due.length} due (${due.join(', ')})`);
     }
     return 0;
   } catch (e) {

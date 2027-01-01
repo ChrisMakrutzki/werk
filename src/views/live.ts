@@ -4,7 +4,7 @@
 import { closeSync, constants, type FSWatcher, fstatSync, openSync, readSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { loadConfig } from '../config.js';
-import { makeCtx, resolveRunner } from '../engine.js';
+import { makeCtx, resolveRunner, routineStats } from '../engine.js';
 import { Journal } from '../journal.js';
 import { StateStore } from '../state.js';
 import { lastTool } from '../stream.js';
@@ -92,6 +92,13 @@ export function startLive(root: string, redraw: () => void): LiveProject {
       } catch {
         // offline or gh missing: keep the last known
       }
+    }
+    try {
+      const rows = await routineStats(ctx);
+      // A failed source lookup (offline, gh missing) leaves the last known rows.
+      if (project.live.routines === undefined || rows.every((r) => r.open !== null)) project.live.routines = rows;
+    } catch {
+      // keep the last known rows
     }
     redraw();
   };

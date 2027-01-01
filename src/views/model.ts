@@ -8,7 +8,7 @@ import { type WaitingOn, waitingFor, waitingOn } from '../engine.js';
 import { readFileNoFollow } from '../exec.js';
 import { type IssueEntry, isIssueEntry, type JournalEntry, type StartedEntry } from '../journal.js';
 import { describe, runningActions } from '../journal.js';
-import { stats, type Stats } from '../stats.js';
+import { type RoutineStat, stats, type Stats } from '../stats.js';
 import { formatTokens } from '../usage.js';
 import { issueRef, type Job, STAGE_KIND, type Stage } from '../types.js';
 
@@ -27,10 +27,12 @@ export interface Checks {
   detail: string;
 }
 
-/** What only the slow timers know: PR checks by PR number, and each running agent's last tool call by `agentKey`. */
+/** What only the slow timers know: PR checks by PR number, each running agent's last tool call by `agentKey`, and the routines (their open issues need the source). */
 export interface Live {
   checks: Map<number, Checks>;
   lastTool: Map<string, string>;
+  /** The routine rows of the last refresh; undefined until the first one has finished. */
+  routines?: RoutineStat[];
 }
 
 export function emptyLive(): Live {

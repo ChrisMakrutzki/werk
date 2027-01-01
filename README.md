@@ -59,7 +59,7 @@ For `fix` and `feature` jobs the gate can also check that the branch's tests fai
 
 ### Routines
 
-A routine is a loosely timed task in `.werk/routines/<name>.md`: every week, say, an agent looks for flaky tests or stale dependencies, or a command checks something, and proposes issues. Werk files each proposal as a Backlog issue for a person to read; a routine never builds anything. `werk next` hands a due routine out when no issue needs an action, so both drivers run them. See [Routines](docs/reference.md#routines).
+A routine is a loosely timed task in `.werk/routines/<name>.md`: every week, say, an agent looks for flaky tests or stale dependencies, or a command checks something, and proposes issues. Werk files each proposal as a Backlog issue for a person to read; a routine never builds anything. `werk next` hands a due routine out when no issue needs an action, so both drivers run them. Two examples to copy (flaky tests, dependencies) are in `skills/werk-setup/routines/`. See [Routines](docs/reference.md#routines).
 
 ## How I use it
 

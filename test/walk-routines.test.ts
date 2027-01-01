@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import type { JournalEntry } from '../src/journal.js';
 import { newJob } from '../src/types.js';
@@ -442,5 +443,92 @@ describe('werk routines', () => {
     assert.match(JSON.parse(r.stdout).error, /\.werk\/routines\/broken\.md: every: 30m is shorter than 1h/);
     setup2('[routines]\nenable = ["nope"]\n');
     assert.match(JSON.parse(cli('--json', 'status').stdout).error, /\[routines\] enable: "nope" is no built-in routine/);
+  });
+});
+
+describe('the example routines, and routine state in werk status and werk log --stats', () => {
+  const EXAMPLES = fileURLToPath(new URL('../../skills/werk-setup/routines/', import.meta.url));
+  const copyExamples = () => {
+    for (const f of ['flaky-tests.md', 'deps.md', 'deps.sh']) writeFileSync(join(root, '.werk', 'routines', f), readFileSync(join(EXAMPLES, f), 'utf8'));
+  };
+  /** The real CLI, text output, with `extra` on PATH in front. */
+  const text = (args: string[], bin?: string) =>
+    spawnSync(process.execPath, [CLI, '-C', root, ...args], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude'), ...(bin ? { PATH: `${bin}:${process.env.PATH}` } : {}) } });
+  const shim = (name: string, script: string) => {
+    mkdirSync(join(root, 'bin'), { recursive: true });
+    writeFileSync(join(root, 'bin', name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    return join(root, 'bin');
+  };
+
+  it('--dry-run of both examples works against a project whose base checkout holds neither file', () => {
+    setup('[agents.balanced]\nmodel = "m-bal"\n');
+    copyExamples();
+    const bin = shim('npm', 'echo "{}"; exit 1');
+    shim('werk', `exec ${process.execPath} ${CLI} -C ${root} "$@"`);
+    const d = text(['routine', 'run', 'deps', '--dry-run'], bin);
+    assert.equal(d.status, 0, d.stderr);
+    assert.match(d.stdout, /routine deps \(dry run\): would file 0 issues/);
+    const f = text(['routine', 'run', 'flaky-tests', '--dry-run'], bin);
+    assert.equal(f.status, 0, f.stderr);
+    assert.match(f.stdout, /look through the test suite|Look through the test suite|Find tests in this repository/);
+    assert.match(f.stdout, /\$ werk log --stats/);
+  });
+
+  it('WERK_ROUTINE_DIR is the folder of the routine file', () => {
+    routine('where', 'every: 7d\ncommand: echo "{\\"title\\":\\"$WERK_ROUTINE_DIR\\",\\"body\\":\\"b\\"}"\n');
+    const d = werk('routine', 'run', 'where', '--dry-run');
+    assert.equal(d.code, 0, d.stderr);
+    assert.equal(d.out.file[0].title.replace(/^\/private/, ''), join(root, '.werk', 'routines').replace(/^\/private/, ''));
+  });
+
+  it('werk status ends with a line of the due routines, and has none when nothing is due', () => {
+    assert.doesNotMatch(text(['status']).stdout, /routines:/);
+    commandRoutine('deps', '', [proposal('A', 'a')]);
+    assert.equal(text(['status']).stdout, 'no jobs in progress\nroutines: 1 due (deps)\n');
+    commandRoutine('aaa', '', []);
+    assert.equal(text(['status']).stdout, 'no jobs in progress\nroutines: 2 due (aaa, deps)\n');
+    assert.ok(Array.isArray(werk('status').out), '--json stays an array');
+    assert.equal(werk('routine', 'run', 'aaa').code, 0);
+    routine('boom', 'every: 7d\ncommand: exit 1\n');
+    assert.equal(werk('routine', 'run', 'boom').code, 1);
+    assert.equal(text(['status']).stdout, 'no jobs in progress\nroutines: 1 due (deps)\n', 'ran (noop) and failed ones are not due again');
+    assert.equal(werk('routine', 'run', 'deps').code, 0);
+    assert.equal(text(['status']).stdout, 'no jobs in progress\n');
+  });
+
+  it('a running attempt and an off routine are not due', () => {
+    commandRoutine('a', '', []);
+    commandRoutine('b', '', []);
+    routine('c', 'every: 7d\ncommand: true\nenabled: false\n');
+    assert.equal(text(['status']).stdout, 'no jobs in progress\nroutines: 2 due (a, b)\n');
+    const [first] = ok('next');
+    assert.equal(first.routine, 'a');
+    assert.equal(text(['status']).stdout, 'no jobs in progress\nroutines: 1 due (b)\n');
+  });
+
+  it('werk log --stats lists a routine that filed, one that failed and one that never ran; closing the issue drops it from open', () => {
+    commandRoutine('filer', '', [proposal('Fix it', 'fix')]);
+    routine('broken', 'every: 7d\ncommand: exit 1\n');
+    routine('never', 'every: 7d\ncommand: true\n');
+    assert.equal(werk('routine', 'run', 'filer').code, 0);
+    assert.equal(werk('routine', 'run', 'broken').code, 1);
+    const t = text(['log', '--stats']).stdout;
+    assert.ok(t.trimEnd().endsWith('Routines\n  broken 0m ago, failed; filer 0m ago, filed 1 (1 open); never never'), t);
+    const s = werk('log', '--stats').out as { routines: { name: string; outcome: string | null; filed: number; error?: string; open: number[] | null; last_attempt: string | null }[] };
+    assert.deepEqual(s.routines.map((r) => [r.name, r.outcome, r.filed, r.open, r.last_attempt === null]), [
+      ['broken', 'failed', 0, [], false],
+      ['filer', 'filed', 1, [1], false],
+      ['never', null, 0, [], true],
+    ]);
+    assert.equal(s.routines[0]!.error, 'exit 1');
+    closeIssue(1, 'completed');
+    assert.deepEqual((werk('log', '--stats').out as typeof s).routines.find((r) => r.name === 'filer')!.open, []);
+    assert.match(text(['log', '--stats']).stdout, /filer 0m ago, filed 1;/);
+    assert.doesNotMatch(text(['log', 'routine:filer', '--stats']).stdout, /Routines/);
+  });
+
+  it('werk log --stats has no routines section without routines', () => {
+    assert.doesNotMatch(text(['log', '--stats']).stdout, /Routines/);
+    assert.equal('routines' in werk('log', '--stats').out, false);
   });
 });
