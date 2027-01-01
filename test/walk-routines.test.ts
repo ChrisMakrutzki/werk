@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -530,5 +530,120 @@ describe('the example routines, and routine state in werk status and werk log --
   it('werk log --stats has no routines section without routines', () => {
     assert.doesNotMatch(text(['log', '--stats']).stdout, /Routines/);
     assert.equal('routines' in werk('log', '--stats').out, false);
+  });
+});
+
+describe('the shipped tune routine', () => {
+  // No WERK_SHIPPED_ROUTINES: the routine of the package itself.
+  const run = (args: string[], bin?: string) =>
+    spawnSync(process.execPath, [CLI, '-C', root, ...args], { encoding: 'utf8', env: { ...process.env, CLAUDE_CONFIG_DIR: join(root, 'claude'), ...(bin ? { PATH: `${bin}:${process.env.PATH}` } : {}) } });
+  const rows = () => Object.fromEntries((JSON.parse(run(['--json', 'routines']).stdout) as { name: string }[]).map((x) => [x.name, x])) as Record<string, any>;
+  const enable = () => writeFileSync(join(root, '.werk', 'config.toml'), `${CONFIG}[routines]\nenable = ["tune"]\n`);
+  const shim = () => {
+    mkdirSync(join(root, 'bin'), { recursive: true });
+    writeFileSync(join(root, 'bin', 'werk'), `#!/bin/sh\nexec ${process.execPath} ${CLI} -C ${root} "$@"\n`, { mode: 0o755 });
+    return join(root, 'bin');
+  };
+  const append = (...entries: object[]) => {
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    appendFileSync(join(root, '.werk', 'state', 'journal.jsonl'), entries.map((e) => `${JSON.stringify(e)}\n`).join(''));
+  };
+  /** `n` jobs that reached done; the first `shared` of them have a finding on src/a.ts. */
+  const jobs = (n: number, shared: number) => {
+    const at = new Date(Date.now() - 3600e3).toISOString();
+    for (let i = 1; i <= n; i++) {
+      append({ at, issue: i, kind: 'claimed', title: `Job ${i}` }, { at, issue: i, kind: 'transition', from: 'ready-to-merge', to: 'done', event: 'merged' });
+      if (i <= shared) append({ at, issue: i, kind: 'finding', reviewer: 'code', severity: 'must', file: 'src/a.ts', line: 3, summary: `Problem ${i} in a.ts`, to: 'builder' });
+    }
+  };
+  /** `werk next` with `werk` on PATH, as the context command needs it. */
+  const next = () => {
+    const r = run(['--json', 'next'], shim());
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(r.stdout) as any[];
+  };
+  /** The JSON of the tune context in a dry-run prompt. */
+  const context = (bin: string) => {
+    const d = run(['routine', 'run', 'tune', '--dry-run'], bin);
+    assert.equal(d.status, 0, d.stderr);
+    assert.match(d.stdout, /Cheapest durable fix/);
+    const start = d.stdout.indexOf('$ werk log --stats --json --since last-routine:tune\n');
+    assert.ok(start >= 0, d.stdout);
+    const from = d.stdout.indexOf('{', start);
+    let depth = 0;
+    let end = from;
+    for (; end < d.stdout.length; end++) {
+      if (d.stdout[end] === '{') depth++;
+      else if (d.stdout[end] === '}' && --depth === 0) break;
+    }
+    return JSON.parse(d.stdout.slice(from, end + 1)) as { jobs: { issue: number; stage: string }[]; recurring: { files: { file: string; jobs: number; issues: number[] }[] } };
+  };
+
+  it('is off until enabled, and then on with agent review and no review profile', () => {
+    assert.deepEqual([rows().tune.origin, rows().tune.state, rows().tune.reason], ['built-in', 'off', 'not enabled']);
+    enable();
+    const t = rows().tune;
+    assert.deepEqual([t.origin, t.kind, t.agent, t.every, t.state], ['built-in', 'agent', 'review', '2w', 'on']);
+    assert.equal(run(['doctor']).stdout.includes('no agent profile'), false);
+  });
+
+  it('is overridden by a project file, which routines show prints', () => {
+    routine('tune', 'every: 7d\ncommand: true\n');
+    assert.equal(rows().tune.origin, 'built-in, overridden');
+    assert.equal(rows().tune.state, 'on');
+    assert.equal(run(['routines', 'show', 'tune']).stdout, '---\nevery: 7d\ncommand: true\n---\n');
+  });
+
+  it('dry-run: the context holds the recurring finding of 3 of 6 finished jobs', () => {
+    enable();
+    jobs(6, 3);
+    const c = context(shim());
+    const f = c.recurring.files.find((x) => x.file === 'src/a.ts')!;
+    assert.deepEqual([f.jobs, f.issues], [3, [1, 2, 3]]);
+    assert.deepEqual(c.jobs.filter((j) => j.stage === 'done').length, 6);
+  });
+
+  it('dry-run: 4 finished jobs show 4 in the context', () => {
+    enable();
+    jobs(4, 3);
+    const c = context(shim());
+    assert.equal(c.jobs.filter((j) => j.stage === 'done').length, 4);
+    assert.equal(c.jobs.length, 4);
+  });
+
+  it('started journals the profile review resolves to: the code reviewer\'s', () => {
+    enable();
+    const [a] = next();
+    assert.equal(a.routine, 'tune');
+    assert.equal(a.agent.profile, 'fast');
+    const started = of('tune')[0]!;
+    assert.ok(started.kind === 'started' && started.profile === 'fast' && started.model === 'm-fast');
+    assert.equal(rows().tune.agent, 'review');
+  });
+
+  it('--since last-routine:<name> starts at the last valid run, skips the running attempt, and is everything before any run', () => {
+    enable();
+    const old = '2020-01-01T00:00:00.000Z';
+    const late = '2099-01-01T00:00:00.000Z';
+    const since = () => werk('log', '--since', 'last-routine:tune');
+    append({ at: old, issue: 50, kind: 'claimed', title: 'early' });
+    assert.equal(since().code, 0, since().stderr);
+    assert.equal(since().out.length, 1, 'never ran: everything');
+    const [a] = next();
+    assert.equal(since().out.length, 1 + 1, 'a running attempt moves nothing: its own started line is the only addition');
+    assert.ok(since().out.some((e: { issue?: number }) => e.issue === 50));
+    write(a.result_file, { noop: true });
+    const rep = werk('report', 'routine:tune');
+    assert.equal(rep.code, 0, JSON.stringify(rep.out) + rep.stderr);
+    append({ at: late, issue: 51, kind: 'claimed', title: 'later' });
+    const out = since().out as { kind: string; issue?: number; routine?: string }[];
+    assert.deepEqual(out.map((e) => e.issue ?? e.routine), ['tune', 'tune', 51]);
+    assert.ok(!out.some((e) => e.issue === 50));
+    assert.equal(werk('status', '--since', 'last-routine:tune').code, 0);
+    const bad = run(['log', '--since', 'last-routine:nope']);
+    assert.equal(bad.status, 2);
+    assert.match(bad.stderr, /--since last-routine:nope: no routine "nope"/);
+    assert.equal(run(['status', '--since', 'last-routine:']).status, 2);
+    assert.match(run(['log', '--since', 'soon']).stderr, /last-routine:<name>/);
   });
 });
