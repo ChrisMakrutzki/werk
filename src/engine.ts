@@ -12,7 +12,7 @@ import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } 
 import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
-import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, transition, unposted } from './machine.js';
+import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, TransitionError, transition, unposted } from './machine.js';
 import type { Forge, Source, Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
@@ -261,35 +261,63 @@ function heldMessage(ctx: Ctx, job: Job, what: string): string {
   return `issue ${ref(ctx, job.issue)} is held: its build has not started and ${what}; ${waitingFor(job, ctx.config, ctx.store.all())}`;
 }
 
+/** A failure inside `advance()`: `stateChanged` says whether the job was already saved in its new stage. The original message comes first. */
+export class EffectError extends Error {
+  constructor(
+    message: string,
+    readonly stateChanged: boolean,
+    override readonly cause: unknown,
+  ) {
+    super(message);
+  }
+}
+
+function wrapFailure(e: unknown, ctx: Ctx, job: Job, next: Job, stateChanged: boolean): unknown {
+  if (e instanceof UsageError || e instanceof TransitionError) return e;
+  const message = (e as Error).message ?? String(e);
+  const where = stateChanged
+    ? `issue ${ref(ctx, job.issue)} already moved to ${next.stage}: do not report it again; the board status and sticky comment are set again at its next transition`
+    : `issue ${ref(ctx, job.issue)} is still in ${job.stage}: nothing was saved, so running the same command again retries it (effects that already ran run again)`;
+  return new EffectError(`${message}; ${where}`, stateChanged, e);
+}
+
 export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
   const { job: next, effects } = transition(job, event, ctx.config);
-  for (const e of effects) {
-    const done = await perform(ctx, next, e);
-    ctx.journal.append({ issue: next.issue }, effectEntry(ctx, next, e, done));
+  try {
+    for (const e of effects) {
+      const done = await perform(ctx, next, e);
+      ctx.journal.append({ issue: next.issue }, effectEntry(ctx, next, e, done));
+    }
+    if (next.stage !== job.stage) {
+      // A resume keeps a result written after the job entered needs-human.
+      const since = event.type === 'resume' && job.updated ? Date.parse(job.updated) : NaN;
+      ctx.store.clearResults(next.issue, next.stage, next.worktree, Number.isNaN(since) ? undefined : since);
+    }
+    if (next.stage === 'review' && next.review.pending === null) {
+      const needs = (f: (r: (typeof ctx.config.reviewers)[number]) => boolean) => ctx.config.reviewers.some(f);
+      const labels = needs((r) => r.labels.length > 0) ? (await ctx.source.get(next.issue)).labels : [];
+      const lines = needs((r) => r.min_diff_lines !== undefined) ? await ctx.forge.changedLines(next.worktree!) : 0;
+      next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!), { labels, lines });
+    }
+    next.updated = new Date().toISOString();
+    ctx.store.save(next);
+  } catch (e) {
+    throw wrapFailure(e, ctx, job, next, false);
   }
-  if (next.stage !== job.stage) {
-    // A resume keeps a result written after the job entered needs-human.
-    const since = event.type === 'resume' && job.updated ? Date.parse(job.updated) : NaN;
-    ctx.store.clearResults(next.issue, next.stage, next.worktree, Number.isNaN(since) ? undefined : since);
+  try {
+    ctx.journal.append({ issue: next.issue }, {
+      kind: 'transition',
+      from: job.stage,
+      to: next.stage,
+      event: event.type,
+      ...(next.reason ? { reason: next.reason } : {}),
+      ...(next.stage === 'review' && next.review.pending ? { reviewers: next.review.pending } : {}),
+    });
+    await ctx.source.setStatus(next.issue, statusFor(next.stage));
+    await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next, ctx.store.all()));
+  } catch (e) {
+    throw wrapFailure(e, ctx, job, next, true);
   }
-  if (next.stage === 'review' && next.review.pending === null) {
-    const needs = (f: (r: (typeof ctx.config.reviewers)[number]) => boolean) => ctx.config.reviewers.some(f);
-    const labels = needs((r) => r.labels.length > 0) ? (await ctx.source.get(next.issue)).labels : [];
-    const lines = needs((r) => r.min_diff_lines !== undefined) ? await ctx.forge.changedLines(next.worktree!) : 0;
-    next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!), { labels, lines });
-  }
-  next.updated = new Date().toISOString();
-  ctx.store.save(next);
-  ctx.journal.append({ issue: next.issue }, {
-    kind: 'transition',
-    from: job.stage,
-    to: next.stage,
-    event: event.type,
-    ...(next.reason ? { reason: next.reason } : {}),
-    ...(next.stage === 'review' && next.review.pending ? { reviewers: next.review.pending } : {}),
-  });
-  await ctx.source.setStatus(next.issue, statusFor(next.stage));
-  await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next, ctx.store.all()));
   return next;
 }
 
@@ -684,8 +712,10 @@ async function refusing<T>(ctx: Ctx, issue: () => number | undefined, f: () => P
     return await f();
   } catch (e) {
     const n = issue();
-    if (e instanceof UnsafeGitConfigError && n !== undefined) {
-      ctx.journal.append({ issue: n }, { kind: 'git-config', path: e.dir, keys: e.keys });
+    // `advance` wraps a failed effect in an EffectError; the refusal is its cause.
+    const refusal = e instanceof EffectError ? e.cause : e;
+    if (refusal instanceof UnsafeGitConfigError && n !== undefined) {
+      ctx.journal.append({ issue: n }, { kind: 'git-config', path: refusal.dir, keys: refusal.keys });
     }
     throw e;
   }

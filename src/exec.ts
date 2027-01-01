@@ -19,6 +19,47 @@ export interface RunOptions {
   env?: NodeJS.ProcessEnv;
 }
 
+/** Waits before the first and the second retry of a `gh` call. */
+export const GH_RETRY_DELAYS_MS: readonly number[] = [1000, 3000];
+
+export interface RetryOptions {
+  /** The wait before each retry; its length is the number of retries. */
+  delaysMs: readonly number[];
+  /** Whether running the call again is harmless. A call that creates something is not: it is retried only on an error that shows nothing was sent. */
+  repeatable: boolean;
+}
+
+/**
+ * Whether a failed `gh` call's stderr shows a transient network problem: `not-sent` when the request never reached GitHub,
+ * `maybe-sent` when it may have, null otherwise.
+ */
+export function transientError(stderr: string): 'not-sent' | 'maybe-sent' | null {
+  if (/dial tcp [^\n]*(?:i\/o timeout|connection refused)|no such host|TLS handshake timeout|network is unreachable/i.test(stderr)) return 'not-sent';
+  if (
+    /connection reset by peer|unexpected EOF|context deadline exceeded|Client\.Timeout exceeded|i\/o timeout|\bHTTP 5\d\d\b|non-200 OK status code: 5\d\d/i.test(stderr)
+  ) {
+    return 'maybe-sent';
+  }
+  return null;
+}
+
+/** `run`, retried as `opts.retry` says when the failure is a transient network error; the last attempt's ExecError is thrown. */
+export async function runRetried(file: string, args: string[], opts: RunOptions & { retry: RetryOptions }): Promise<string> {
+  const { retry, ...rest } = opts;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run(file, args, rest);
+    } catch (e) {
+      const kind = e instanceof ExecError ? transientError(e.stderr) : null;
+      const delay = retry.delaysMs[attempt];
+      if (kind === null || delay === undefined || (kind === 'maybe-sent' && !retry.repeatable)) throw e;
+      const first = (e as ExecError).stderr.trim().split('\n')[0];
+      console.error(`werk: warning: ${file} ${args.slice(0, 2).join(' ')} failed (${first}), retrying in ${delay / 1000}s`);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
 /** Runs a program with an argument array (no shell); resolves stdout, rejects with ExecError. */
 export function run(file: string, args: string[], opts: RunOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {

@@ -1199,3 +1199,23 @@ describe('waiting and limits', () => {
     assert.deepEqual(werk('next', '--only', 'routine:deps').out, { error: '--only needs an issue number' });
   });
 });
+
+describe('a failure after the job was saved', () => {
+  it('exits 1 and says, with --json, that the state changed', () => {
+    addIssue(8, 'ready');
+    const [intake] = ok('next', '--only', '8');
+    write(intake.result_file, { verdict: 'accept', type: 'fix', slug: 'late', risk: 'low', flags: [] });
+    ok('report', '8');
+    const [spec] = ok('next', '--only', '8');
+    write(spec.result_file, { spec_markdown: '# Spec' });
+    ok('report', '8');
+    const [build] = ok('next', '--only', '8');
+    write(build.result_file, { verdict: 'done', pr_title: 'Late', pr_body: 'Body.' });
+    // The board update after the save cannot find the issue.
+    rmSync(join(fixture(), 'issues', '8.json'));
+    const r = werk('report', '8');
+    assert.equal(r.code, 1);
+    assert.equal(r.out.state_changed, true);
+    assert.match(r.out.error, /fixture has no issue #8; issue #8 already moved to gate: do not report it again/);
+  });
+});

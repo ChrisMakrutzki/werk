@@ -3,7 +3,7 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { type ExecError, type RunOptions, run } from './exec.js';
+import { type ExecError, GH_RETRY_DELAYS_MS, type RetryOptions, type RunOptions, run, runRetried } from './exec.js';
 import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
 
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
@@ -100,13 +100,17 @@ async function assertSafe(...dirs: string[]): Promise<void> {
 }
 
 /** Runs a git, gh or wt process for the repo at `dir`: refuses when its config names a program, and never runs its hooks. */
-async function guarded(dir: string, file: string, args: string[], opts: RunOptions = {}): Promise<string> {
+async function guarded(dir: string, file: string, args: string[], opts: RunOptions & { retry?: RetryOptions } = {}): Promise<string> {
   await assertSafe(dir);
-  return run(file, args, { ...opts, env: gitEnv(opts.env) });
+  const { retry, ...rest } = opts;
+  const o = { ...rest, env: gitEnv(rest.env) };
+  return retry ? runRetried(file, args, { ...o, retry }) : run(file, args, o);
 }
 
 const git = (cwd: string, ...args: string[]) => guarded(cwd, 'git', ['-C', cwd, ...args]);
-const gh = (cwd: string, args: string[], input?: string) => guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}) });
+/** `repeatable: false` for a call that creates something: it is not retried on an error that leaves it unclear whether GitHub got it. */
+const gh = (cwd: string, args: string[], input?: string, repeatable = true) =>
+  guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}), retry: { delaysMs: GH_RETRY_DELAYS_MS, repeatable } });
 const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
 
 /** Pull requests via gh, branches via git. `root` is the main checkout. */
@@ -130,7 +134,7 @@ export class GitHubForge implements Forge {
   }
 
   async createDraftPr(worktree: string, branch: string, title: string, body: string) {
-    const out = await gh(worktree, ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'], body);
+    const out = await gh(worktree, ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'], body, false);
     const url = out.trim().split('\n').at(-1)!;
     const m = /\/pull\/(\d+)$/.exec(url);
     if (!m) throw new Error(`could not read the PR number from gh output: ${out}`);
@@ -148,7 +152,7 @@ export class GitHubForge implements Forge {
   }
 
   async commentPr(pr: number, body: string): Promise<void> {
-    await gh(this.root, ['pr', 'comment', String(pr), '--body-file', '-'], body);
+    await gh(this.root, ['pr', 'comment', String(pr), '--body-file', '-'], body, false);
   }
 
   async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
