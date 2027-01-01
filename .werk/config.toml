@@ -23,6 +23,7 @@ kind = "github-project"
 owner = "ChrisMakrutzki"             # user or organisation owning the board
 number = 6                           # the project number from its URL
 status_field = "Status"              # a single-select field
+backlog = "Backlog"                  # the option filed follow-up issues get
 # werk status → board option. ready and approved are read as input,
 # so each needs its own option; the others may share one.
 [source.status]
@@ -46,6 +47,9 @@ review_rounds = 2                    # review rounds asking for changes before n
 
 [spec]
 approval = "none"                    # none | human: wait for the card in approved
+
+[review]
+should = "file"                      # approving reviewers' should findings become follow-up issues
 
 [merge]
 auto = "always"                      # never: people merge; always: werk squash-merges once reviewers approve and CI passes;
@@ -72,3 +76,4 @@ agent_high_risk = "strong"         # replaces agent when intake says risk = high
 name = "security"
 agent = "strong"
 flags = ["security"]
+paths = ["src/routines.ts"]          # Markdown and mention escaping
