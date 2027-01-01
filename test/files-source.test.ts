@@ -272,6 +272,14 @@ describe('create', () => {
     assert.equal(p.body, '');
   });
 
+  it('counts a log left without its issue file as taken', async () => {
+    put('9-z.md', issueText('done'));
+    put('12.log.md', 'leftover\n');
+    const { number } = await src.create('Next', { status: 'backlog', labels: [], author: 'u' });
+    assert.equal(number, 13);
+    assert.equal(read('12.log.md'), 'leftover\n');
+  });
+
   it('writes status backlog and empty labels as a flow list', async () => {
     const { number } = await src.create('Y', { status: 'backlog', labels: [], author: 'u' });
     assert.equal(number, 1);

@@ -185,9 +185,20 @@ export class FilesSource implements Source {
     return e;
   }
 
-  /** The numbers of the issue files, ascending; throws when two files share one. */
+  /** The taken numbers, ascending: those of the issue files (throws when two share one) and of the logs, even one left without its issue file. */
   numbers(): number[] {
-    return this.entries().map((e) => e.number);
+    const out = new Set(this.entries().map((e) => e.number));
+    let names: string[] = [];
+    try {
+      names = readdirSync(this.dir);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+    for (const file of names) {
+      const n = logFileNumber(file);
+      if (n !== null) out.add(n);
+    }
+    return [...out].sort((a, b) => a - b);
   }
 
   /** The `imported_from` of each issue file that has one (URL → number); throws on a file that does not parse. */
@@ -389,13 +400,13 @@ export class FilesSource implements Source {
   }
 
   /**
-   * Writes a new issue file under the number allocation lock: the highest existing number plus 1. Without `body` the file ends
+   * Writes a new issue file under the number allocation lock: the highest number of an issue file or a log plus 1. Without `body` the file ends
    * with the title line and a blank line. Labels must already fit a flow list (no `,`, `[`, `]`, quotes or newlines).
    */
   async create(title: string, opts: { status: Status | 'backlog'; labels: string[]; author: string; body?: string }): Promise<{ number: number; path: string }> {
     mkdirSync(join(this.lock, '..'), { recursive: true });
     return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
-      const n = Math.max(0, ...this.entries().map((e) => e.number)) + 1;
+      const n = Math.max(0, ...this.numbers()) + 1;
       const one = oneLineTitle(title);
       const { body } = opts;
       const tail = body === undefined ? '' : `${body}${body.endsWith('\n') ? '' : '\n'}`;

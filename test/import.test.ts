@@ -118,6 +118,20 @@ describe('werk issue import', () => {
     assert.equal((await new FilesSource(root).get(13)).title, 'Issue 7');
   });
 
+  it('counts a leftover log without an issue file as taken and leaves it alone', async () => {
+    mkdirSync(issuesDir(), { recursive: true });
+    writeFileSync(join(issuesDir(), '5.log.md'), 'left behind\n');
+    put(5, { status: 'ready', comments: [{ author: 'bob', body: 'Hi', created: '2026-12-02T10:00:00Z' }] });
+    const dry = await run({ dryRun: true });
+    assert.deepEqual(dry.imported.map((i) => [i.from, i.number, i.renumbered]), [[5, 6, true]]);
+    const r = await run();
+    assert.deepEqual(r.imported.map((i) => [i.from, i.number, i.renumbered]), [[5, 6, true]]);
+    assert.equal(existsSync(join(issuesDir(), '6-issue-5.md')), true);
+    assert.match(readFileSync(join(issuesDir(), '6.log.md'), 'utf8'), /bob/);
+    assert.equal(readFileSync(join(issuesDir(), '5.log.md'), 'utf8'), 'left behind\n');
+    assert.deepEqual(readdirSync(issuesDir()).filter((f) => /^5-/.test(f)), []);
+  });
+
   it('skips an issue whose job is running, not one whose job is done', async () => {
     mkdirSync(join(root, '.werk', 'state'), { recursive: true });
     writeFileSync(join(root, '.werk', 'state', '3.json'), JSON.stringify({ issue: 3, stage: 'build' }));
