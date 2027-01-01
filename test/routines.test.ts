@@ -634,6 +634,17 @@ describe('deps.sh', () => {
     assert.equal(r.status, 1);
     assert.match(r.stderr, /npm audit --json printed no JSON/);
   });
+
+  it('fails when npm audit reports an error', () => {
+    writeFileSync(join(dir, 'package.json'), '{}');
+    stubNpm('{"error":{"code":"ENOTFOUND","summary":"registry unreachable"}}', JSON.stringify({ zed: { current: '2.0.0', wanted: '2.0.0', latest: '3.0.1' } }));
+    const r = run();
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /npm audit --json reported an error/);
+    assert.match(r.stderr, /ENOTFOUND/);
+    assert.match(r.stderr, /registry unreachable/);
+  });
 });
 
 describe('lastOutcome', () => {

@@ -23,6 +23,12 @@ const fs = require('fs');
 const [auditFile, outdatedFile] = process.argv.slice(2);
 const audit = JSON.parse(fs.readFileSync(auditFile, 'utf8'));
 const outdated = JSON.parse(fs.readFileSync(outdatedFile, 'utf8'));
+if (audit && audit.error) {
+  const e = audit.error;
+  const named = e && typeof e === 'object' && (e.code || e.summary) ? [e.code, e.summary].filter(Boolean).join(' ') : JSON.stringify(e).slice(0, 300);
+  console.error(`npm audit --json reported an error: ${named}`);
+  process.exit(1);
+}
 let lock = {};
 try {
   lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8')).packages || {};
