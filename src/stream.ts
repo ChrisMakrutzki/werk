@@ -16,9 +16,9 @@ export interface Line {
 
 const CUT = 200;
 
-/** Control characters out: U+0000 to U+001F (a tab becomes a space), DEL and U+0080 to U+009F. ESC is one of them. */
+/** Control characters out: U+0000 to U+001F (a tab becomes a space), DEL and U+0080 to U+009F. ESC is one of them. So are the bidirectional controls (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), which would make a line read in a different order than its bytes. */
 export function clean(text: string): string {
-  return text.replace(/\t/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+  return text.replace(/\t/g, ' ').replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '');
 }
 
 const cut = (text: string): string => (text.length > CUT ? `${text.slice(0, CUT)}…` : text);
