@@ -412,6 +412,62 @@ describe('overlapping jobs are built one after the other', () => {
     assert.equal(waiting(302).length, 1);
   });
 
+  /** Job 341 (A) in needs-human after failing checks, with a PR in `prState`, and job 342 (B) held behind it on overlapping files. */
+  function parked(prState: 'open' | 'merged' | 'closed', left: string = 'ready-to-merge') {
+    mkdirSync(join(fixture(), 'prs'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
+    specced(341, ['src/a.ts']);
+    specced(342, ['src/a.ts']);
+    assert.deepEqual(buildActions(), [341]);
+    const state = join(root, '.werk', 'state', '341.json');
+    write(state, { ...JSON.parse(readFileSync(state, 'utf8')), stage: 'needs-human', left, reason: 'PR #9341 cannot auto-merge: checks failed: ci', pr: { number: 9341, url: 'fixture://pr/9341' } });
+    const pr = (st: string) => write(join(fixture(), 'prs', '9341.json'), { number: 9341, branch: 'feature/s341-#341', title: 't', body: 'b', draft: false, state: st, checks: 'failing' });
+    pr(prState);
+    assert.equal(statusOf(342).waiting_for, '#341 to merge first (overlapping files: src/a.ts)');
+    return pr;
+  }
+
+  const transitions = (n: number, event: string) => ok('log', String(n)).filter((e: any) => e.kind === 'transition' && e.event === event);
+
+  it('a needs-human job whose PR a person merged ends done, and releases the job held behind it', () => {
+    parked('merged');
+    const worktree = statusOf(341).worktree;
+    assert.ok(worktree);
+    ok('next');
+    const a = ok('status', '--all').find((j: any) => j.issue === 341);
+    assert.equal(a.stage, 'done');
+    assert.equal(a.worktree, null);
+    assert.ok(!existsSync(worktree));
+    assert.equal(issue(341).status, 'done');
+    assert.deepEqual(transitions(341, 'merged').map((e: any) => [e.from, e.to]), [['needs-human', 'done']]);
+    assert.deepEqual(buildActions(), [342]);
+  });
+
+  it('a needs-human job whose PR was closed unmerged keeps its place, and journals the closing once', () => {
+    parked('closed', 'build');
+    ok('next');
+    for (let i = 0; i < 2; i++) {
+      const a = statusOf(341);
+      assert.equal(a.stage, 'needs-human');
+      assert.match(a.waiting_for, /PR #9341 was closed without merging; reopen it and resume, or drop the job/);
+      assert.ok(a.worktree);
+      assert.equal(JSON.parse(readFileSync(join(root, '.werk', 'state', '341.json'), 'utf8')).left, 'build');
+      assert.equal(statusOf(342).waiting_for, '#341 to merge first (overlapping files: src/a.ts)');
+      ok('next');
+    }
+    assert.deepEqual(transitions(341, 'closed').map((e: any) => [e.from, e.to]), [['needs-human', 'needs-human']]);
+  });
+
+  it('a needs-human job whose PR is open is left alone', () => {
+    parked('open');
+    const state = join(root, '.werk', 'state', '341.json');
+    const before = readFileSync(state, 'utf8');
+    const log = JSON.stringify(ok('log', '341'));
+    ok('next');
+    assert.equal(readFileSync(state, 'utf8'), before);
+    assert.equal(JSON.stringify(ok('log', '341')), log);
+  });
+
   it('builds all of them at once with serialize_overlapping = false, and releases a job held before', () => {
     specced(311, ['src/a.ts']);
     specced(312, ['src/a.ts']);

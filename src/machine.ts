@@ -117,10 +117,10 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   build: ['build'],
   gate: ['gate'],
   review: ['review'],
-  merged: ['ready-to-merge'],
+  merged: ['ready-to-merge', 'needs-human'],
   conflict: ['ready-to-merge'],
   behind: ['ready-to-merge'],
-  closed: ['ready-to-merge'],
+  closed: ['ready-to-merge', 'needs-human'],
   'auto-merge': ['ready-to-merge'],
   diverged: ['ready-to-merge'],
   'checks-failed': ['ready-to-merge'],
@@ -151,6 +151,11 @@ function enterBuild(job: Job, effects: Effect[], hold = false): void {
 /** Spec file paths as compared for overlap: trimmed, a leading `./` removed, duplicates removed. */
 export function normaliseFiles(files: string[]): string[] {
   return [...new Set(files.map((f) => f.trim().replace(/^(\.\/)+/, '')))];
+}
+
+/** The reason of a job whose PR was closed without merging. */
+export function prClosedReason(pr: number | undefined): string {
+  return `PR #${pr} was closed without merging; reopen it and resume, or drop the job`;
 }
 
 function needsHuman(job: Job, left: Stage, reason: string): void {
@@ -447,7 +452,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'closed':
-      needsHuman(job, 'ready-to-merge', `PR #${job.pr?.number} was closed without merging; reopen it and resume, or drop the job`);
+      // From needs-human the job keeps the stage it left, so a resume returns there.
+      needsHuman(job, prev.stage === 'needs-human' ? prev.left! : 'ready-to-merge', prClosedReason(job.pr?.number));
       break;
 
     case 'checks-failed':
@@ -466,6 +472,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       if (job.worktree) effects.push({ type: 'remove-worktree', path: job.worktree, branch: job.branch });
       effects.push({ type: 'update-checkout' });
       delete job.worktree;
+      delete job.left;
       job.stage = 'done';
       break;
 

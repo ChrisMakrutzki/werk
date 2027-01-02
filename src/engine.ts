@@ -13,7 +13,7 @@ import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, 
 import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
-import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, TransitionError, transition, unposted } from './machine.js';
+import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, prClosedReason, TransitionError, transition, unposted } from './machine.js';
 import { BaseDivergedError, BaseMovedError, LandWaitError, MergeRefusedError, type Git, type Proposals, type Source, type Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
@@ -844,6 +844,23 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
     at.issue = job.issue;
     if (job.stage === 'needs-info' || job.stage === 'spec-review' || job.stage === 'needs-human') {
       const issue = await source.get(job.issue);
+      // A person merged or closed the PR of a job waiting for them: the PR check runs before the card is looked at.
+      let ended = false;
+      if (job.stage === 'needs-human' && job.pr && config.merge.via === 'pr') {
+        const pr = await proposals.prState(job.pr.number);
+        const closedReason = prClosedReason(job.pr.number);
+        const event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' && job.reason !== closedReason ? { type: 'closed' } : null;
+        if (event) {
+          await store.withLock({ issue: job.issue }, async () => {
+            const current = store.get(job.issue);
+            if (current?.stage !== 'needs-human') return;
+            if (event.type === 'closed' && current.reason === closedReason) return;
+            await advance(ctx, current, event);
+            ended = event.type === 'merged';
+          });
+        }
+      }
+      if (ended) continue;
       if (!issue.open && !job.pr) {
         // A closed issue ends the job, whatever its card says.
         await store.withLock({ issue: job.issue }, async () => {
