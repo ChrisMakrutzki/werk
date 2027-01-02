@@ -4,8 +4,7 @@ How the console in `SKILL.md` and the session loop in `LOOP.md` map to Claude Co
 
 ## The console
 
-- **Starting the watcher outside Rex**: the Bash tool (not `run_in_background`, whose tasks a long session loses) with `nohup werk -C '<root>' run --watch >> '<root>/.werk/state/watch.log' 2>&1 &`, so it outlives the chat.
-- **Hearing events**: in Rex with `[run] notify`, rex-crew types them into this chat; arm nothing. Otherwise, Monitor on `werk --json events --follow --needs-you --since <at>`, with `<at>` the driver's `started` from `werk driver status --json`: each line it prints is an event as JSON (`at`, `text`, `issue`). When the Monitor ends (it has a time limit), arm it again with the `at` of the last event you handled, so none is lost or repeated.
+- **Hearing events**: when `[run] notify` does not reach this chat, Monitor on `werk --json events --follow --needs-you --since <at>`, with `<at>` the driver's `started` from `werk driver status --json`: each line it prints is an event as JSON (`at`, `text`, `issue`). When the Monitor ends (it has a time limit), arm it again with the `at` of the last event you handled, so none is lost or repeated.
 
 ## The session loop
 

@@ -121,9 +121,12 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # loop_repeats = 5                   # identical tool calls in a row before werk stops a model agent the same way
 # poll = "2m"                        # werk run --watch: how long an idle watcher waits before it asks again
 # max_backoff = "30m"                # werk run --watch: the longest wait before a failed action is tried again (waits double from 1m)
-# notify = 'rex do ~/.claude/skills/rex-crew/scripts/send.lua to="$REX_CREW_OWNER" text="$WERK_EVENTS"'
+# notify = 'notify-send werk "$WERK_EVENTS"'
 #                                    # run with the events that need you (stdin, one per line; $WERK_EVENTS, one line)
 # notify_batch = "1m"                # collect such events this long, then run notify once
+# launch = 'tmux new-window -d {command}'
+#                                    # werk driver start runs this instead of starting the watcher itself (best in config.local.toml);
+#                                    # {command} / $WERK_COMMAND is the watcher's command line; it must exit once the watcher is started
 
 [stages.intake]
 agent = "strong"

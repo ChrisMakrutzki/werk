@@ -87,12 +87,13 @@ function profileChecks(config: Config, root: string): Check[] {
 }
 
 function runCheck(config: Config, root: string): Check[] {
-  const { model_command, model_resume, notify } = config.run;
+  const { model_command, model_resume, notify, launch } = config.run;
   const notifyChecks: Check[] = notify === undefined ? [] : [executable(firstWord(notify), root) ? { name: 'run notify', ok: true, detail: `command ${firstWord(notify)}` } : { name: 'run notify', ok: false, detail: `not on PATH: ${firstWord(notify)}` }];
+  const launchChecks: Check[] = launch === undefined ? [] : [launchCheck(launch, root)];
   if (model_command === undefined) {
     const models = Object.entries(config.agents).filter(([, p]) => p.model !== undefined).map(([name]) => name);
     const missing: Check[] = models.length ? [{ name: 'run model_command', ok: true, warn: true, detail: `not set: werk run, and /werk (which starts werk run --watch), cannot run the model profiles (${models.join(', ')}); only /werk loop can` }] : [];
-    return [...missing, ...notifyChecks];
+    return [...missing, ...notifyChecks, ...launchChecks];
   }
   const words = [firstWord(model_command), ...(model_resume ? [firstWord(model_resume)] : [])];
   const missing = [...new Set(words)].filter((w) => !executable(w, root));
@@ -103,7 +104,15 @@ function runCheck(config: Config, root: string): Check[] {
   if (!model_command.includes('{session}')) {
     checks.push({ name: 'run model_command session', ok: true, warn: true, detail: "werk cannot continue an agent's session; returns start fresh" });
   }
-  return [...checks, ...notifyChecks];
+  return [...checks, ...notifyChecks, ...launchChecks];
+}
+
+/** `[run] launch`: its program is on PATH, and it carries the watcher command in. */
+function launchCheck(launch: string, root: string): Check {
+  const word = firstWord(launch);
+  if (!executable(word, root)) return { name: 'run launch', ok: false, detail: `not on PATH: ${word}` };
+  if (!/\{command\}|\$\{?WERK_COMMAND\b/.test(launch)) return { name: 'run launch', ok: false, detail: "names neither {command} nor $WERK_COMMAND, so it cannot start werk's watcher" };
+  return { name: 'run launch', ok: true, detail: `command ${word}` };
 }
 
 /** The routines: every load problem (invalid files, unknown profiles, a missing `source.backlog`), each on command routine's program, and the `routine` template when an agent routine is on. */

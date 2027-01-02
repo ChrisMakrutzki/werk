@@ -568,6 +568,20 @@ describe('[run] config', () => {
       assert.deepEqual(await notify('[run]\nnotify = "no-such-notifier-xyz --to me"\n'), { name: 'run notify', ok: false, detail: 'not on PATH: no-such-notifier-xyz' });
       assert.equal((await notify('[run]\nnotify = "sh -c true"\nmodel_command = "sh -c true"\n'))?.ok, true);
       assert.equal(await notify(''), undefined);
+      // launch: its program is on PATH, and it carries the watcher command in.
+      const launch = async (extra: string) => {
+        writeFileSync(join(dir, '.werk', 'config.toml'), base + extra);
+        return (await doctor(dir)).find((c) => c.name === 'run launch');
+      };
+      assert.deepEqual(await launch('[run]\nlaunch = "no-such-launcher-xyz {command}"\n'), { name: 'run launch', ok: false, detail: 'not on PATH: no-such-launcher-xyz' });
+      const neither = await launch('[run]\nlaunch = "sh -c true"\n');
+      assert.equal(neither?.ok, false);
+      assert.match(neither!.detail, /\{command\}.*\$WERK_COMMAND/);
+      assert.equal((await launch('[run]\nlaunch = "sh -c {command}"\n'))?.ok, true);
+      assert.equal((await launch('[run]\nlaunch = \'sh -c "$WERK_COMMAND"\'\n'))?.ok, true);
+      assert.equal((await launch('[run]\nlaunch = "sh -c {command}"\nmodel_command = "sh -c true"\n'))?.ok, true);
+      assert.equal(await launch(''), undefined);
+      assert.equal(await launch('[run]\nmodel_command = "sh -c true"\n'), undefined);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
