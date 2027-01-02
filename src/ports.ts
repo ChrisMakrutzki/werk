@@ -81,15 +81,42 @@ export class MergeRefusedError extends Error {
   }
 }
 
+/** Landing found the local base is no longer the commit the gate passed on (a failed compare-and-swap or a rejected lease): nothing was saved. */
+export class BaseMovedError extends Error {
+  constructor(readonly detail: string) {
+    super(`land refused: ${detail}`);
+  }
+}
+
+/** `push = "main"`: the local base has commits that are not on `origin/<default>`; landing would push over them. */
+export class BaseDivergedError extends Error {
+  constructor(readonly branch: string) {
+    super(`${branch} has commits not on origin/${branch}`);
+  }
+}
+
+/** The main checkout has `<default>` checked out with changes to tracked files: the branch is not moved under it. Try again later. */
+export class LandWaitError extends Error {
+  constructor(readonly reason: string) {
+    super(`land waits: ${reason}`);
+  }
+}
+
 /** The repo and its base: what a branch is compared against and kept up to date with. Plain git. */
 export interface Git {
   defaultBranch(): Promise<string>;
-  /** What branches are compared against, e.g. `origin/main`. */
+  /** What branches are compared against: `origin/<default>`, or `refs/heads/<default>` with `merge.via = "local"`. */
   diffBase(): Promise<string>;
-  /** Fetches `origin/<default>` into the main checkout; touches no local branch or working tree. Git failing throws. */
+  /** Fetches `origin/<default>` into the main checkout; touches no local branch or working tree. Local mode with `push = "none"`: does nothing. Git failing throws. */
   fetchBase(): Promise<void>;
-  /** Fetches `origin/<default>` into the main checkout and fast-forwards it when it is on the default branch, has no changes to tracked files and is behind or equal; otherwise leaves it and returns why. Never throws. */
-  updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }>;
+  /** Fetches `origin/<default>` into the main checkout and fast-forwards it when it is on the default branch, has no changes to tracked files and is behind or equal; otherwise leaves it and returns why. Never throws. Local mode: fetches nothing; the base ref already moved, so when the checkout is on the default branch (clean) its index and files move from `from` (the old tip) to it. */
+  updateCheckout(from?: string): Promise<{ reason?: string; branch: string; moved: boolean }>;
+  /**
+   * Local mode: lands the tree of `gated.head` as one commit with `message` on top of `gated.base` and moves `refs/heads/<default>` to it
+   * (compare-and-swap; with `push = "main"` the push to `origin` comes first). Throws `LandWaitError` (dirty main checkout on the default branch),
+   * `BaseMovedError` (the base is no longer `gated.base`) or `BaseDivergedError`.
+   */
+  land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }>;
   /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
   changedFiles(worktree: string): Promise<string[]>;
   /** Lines changed on the branch, added plus deleted, as `git diff <default>...HEAD --numstat` counts them; binary files count 0. */
@@ -106,13 +133,13 @@ export interface Git {
   log(worktree: string): Promise<string>;
   /** The subset of `branches` sharing a commit with `<default>..HEAD` of the worktree; a branch without a local ref is left out. */
   carriedBranches(worktree: string, branches: string[]): Promise<string[]>;
-  /** Fetches the base from origin, then true when the branch in `worktree` contains `origin/<default>`. Git failing throws. */
+  /** Fetches the base from origin, then true when the branch in `worktree` contains the base. Git failing throws. */
   containsBase(worktree: string): Promise<boolean>;
-  /** `HEAD` of the worktree and `merge-base HEAD origin/<default>` (the newest base commit HEAD contains), as of the last fetch; fetches nothing. Git failing throws. */
+  /** `HEAD` of the worktree and `merge-base HEAD <base>` (the newest base commit HEAD contains), as of the last fetch; fetches nothing. Git failing throws. */
   revs(worktree: string): Promise<{ head: string; base: string }>;
-  /** Fetches `origin/<default>`, then returns its tip. Git failing throws. */
+  /** Fetches the base (as `fetchBase`), then returns its tip. Git failing throws. */
   baseTip(worktree: string): Promise<string>;
-  /** Rebases the branch in `worktree` onto `origin/<default>`. Returns the head from before; null when the rebase failed, after aborting it so the worktree is as it was. */
+  /** Rebases the branch in `worktree` onto the base. Returns the head from before; null when the rebase failed, after aborting it so the worktree is as it was. */
   rebaseOntoBase(worktree: string): Promise<{ from: string } | null>;
   /** True when the zero-context diffs `<merge-base of from and the base>..<from>` and `<base>..HEAD` (the branch's own added and removed lines before and after the rebase) are equal and not empty, ignoring `@@` and `index` lines; a git error is false. */
   patchUnchanged(worktree: string, from: string): Promise<boolean>;
@@ -122,7 +149,7 @@ export interface Git {
   baseCheckout(worktree: string, base: string, overlay: { write: string[]; remove: string[] }, parent?: string): Promise<string>;
   /** Removes a checkout `baseCheckout` made. Git failing throws. */
   removeBaseCheckout(worktree: string, path: string): Promise<void>;
-  /** Commits on `origin/<default>` whose subject starts with `Revert`, with their full messages, as of a fetch it does first. Git failing throws. */
+  /** Commits on the base whose subject starts with `Revert`, with their full messages, as of a fetch it does first. Git failing throws. */
   reverts(): Promise<{ sha: string; message: string }[]>;
 }
 

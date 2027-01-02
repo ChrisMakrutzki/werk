@@ -13,7 +13,7 @@ import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, TransitionError, transition, unposted } from './machine.js';
-import { MergeRefusedError, type Git, type Proposals, type Source, type Worktrees } from './ports.js';
+import { BaseDivergedError, BaseMovedError, LandWaitError, MergeRefusedError, type Git, type Proposals, type Source, type Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, routineProfile, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
@@ -54,11 +54,12 @@ export function makeCtx(root: string, config: Config, routines: Routine[] = load
     const dir = resolve(root, config.source.dir);
     return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), git: new FixtureGit(dir), proposals: new FixtureProposals(dir), runner: 'fixture', routines };
   }
-  const git = new LocalGit(root);
+  const git = new LocalGit(root, { via: config.merge.via, push: config.merge.push });
   const proposals = new GitHubProposals(root, git);
   const runner = resolveRunner(config);
   const baseRef = () => git.diffBase();
-  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, baseRef) : new GitWorktrees(root, baseRef);
+  const fetchBase = () => git.fetchBase();
+  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, baseRef, fetchBase) : new GitWorktrees(root, baseRef, fetchBase);
   return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, git, proposals, runner: runner.name, routines };
 }
 
@@ -108,8 +109,22 @@ async function prBody(ctx: Ctx, job: Job): Promise<string> {
   return `${text}\n\nwerk: ${ref(ctx, job.issue)} ${(await ctx.source.get(job.issue)).title}`;
 }
 
+/** Whether the base is fetched from a remote: not with a local merge that pushes nothing. */
+function fetchesBase(ctx: Pick<Ctx, 'config'>): boolean {
+  return ctx.config.merge.via !== 'local' || ctx.config.merge.push === 'main';
+}
+
+/** The start of the rebase instruction in a return prompt: with the fetch, or without when the base is local. */
+function rebaseOnto(ctx: Pick<Ctx, 'config'>, fetch: string): string {
+  return fetchesBase(ctx) ? `${fetch}, rebase` : 'Rebase';
+}
+
+function fetchThen(ctx: Pick<Ctx, 'config'>): string {
+  return fetchesBase(ctx) ? ' run `git fetch origin`, then' : '';
+}
+
 /** What `update-checkout` came to: the forge's answer, and `after_update` when `merge.after_update` ran (`ok` or why it failed). */
-type CheckoutOutcome = { reason?: string; branch: string; after_update?: string };
+type CheckoutOutcome = { reason?: string; branch: string; after_update?: string; commit?: string };
 
 /** How long `merge.after_update` may run. */
 const AFTER_UPDATE_TIMEOUT_MS = 10 * 60e3;
@@ -144,6 +159,12 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
       return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
       return ctx.proposals.merge(job.pr!.number, job.gated!.head);
+    case 'land': {
+      // One landing at a time per repo, whichever process runs it.
+      const message = `${job.prText!.pr_title}\n\n${await prBody(ctx, job)}`;
+      const { commit } = await withPidLock(join(ctx.root, '.werk', 'state', 'land.lock'), 30_000, 'another werk process is landing a job', () => ctx.git.land(job.gated!, message));
+      return { branch: await ctx.git.defaultBranch(), commit };
+    }
     case 'remove-sandbox':
       for (const w of await removeJobSandbox(ctx.root, { issue: n })) console.error(`werk: warning: ${ref(ctx, n)}: ${w}`);
       return;
@@ -151,7 +172,7 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
     case 'update-checkout': {
-      const r = await ctx.git.updateCheckout();
+      const r = await ctx.git.updateCheckout(ctx.config.merge.via === 'local' ? job.gated?.base : undefined);
       if (r.reason) console.error(`werk: warning: ${ref(ctx, n)}: main checkout not updated: ${r.reason}`);
       const command = ctx.config.merge.after_update;
       if (r.reason || !r.moved || !command) return { branch: r.branch, ...(r.reason ? { reason: r.reason } : {}) };
@@ -162,12 +183,17 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
   }
 }
 
-export function stickyBody(config: Config, job: Job, jobs: Job[] = []): string {
+/** The base branch's name for the texts that name it: only a local merge shows it (`waitingFor`); a PR names no branch. */
+export async function localBase(ctx: Pick<Ctx, 'config' | 'git'>): Promise<string | undefined> {
+  return ctx.config.merge.via === 'local' ? ctx.git.defaultBranch() : undefined;
+}
+
+export function stickyBody(config: Config, job: Job, jobs: Job[] = [], base?: string): string {
   const parts = [`stage: \`${job.stage}\``];
   parts.push(`gate attempts ${job.counters.gate_attempts}/${config.limits.gate_attempts}`);
   parts.push(`review rounds ${job.counters.review_rounds}/${config.limits.review_rounds}`);
   if (job.pr) parts.push(`PR: ${job.pr.url}`);
-  const waits = waitingFor(job, config, jobs);
+  const waits = waitingFor(job, config, jobs, base);
   return `<!-- werk:sticky -->\n**werk** · ${parts.join(' · ')}${waits ? `\n\nWaiting for: ${waits}` : ''}`;
 }
 
@@ -212,6 +238,10 @@ function effectEntry(ctx: Ctx, job: Job, e: Effect, done?: number | CheckoutOutc
       return { kind: 'effect', effect: e.type, pr: job.pr!, reviewer: e.reviewer, verdict: e.verdict, findings: e.findings };
     case 'file-issue':
       return { kind: 'effect', effect: e.type, reviewer: e.reviewer, ...(typeof done === 'number' ? { filed: done } : {}) };
+    case 'land': {
+      const r = done && typeof done === 'object' ? done : undefined;
+      return { kind: 'effect', effect: e.type, ...(r?.commit ? { commit: r.commit } : {}), ...(r ? { branch: r.branch } : {}) };
+    }
     case 'update-checkout': {
       const r = done && typeof done === 'object' ? done : undefined;
       return { kind: 'effect', effect: e.type, ...(r ? { branch: r.branch } : {}), ...(r?.reason ? { reason: r.reason } : {}), ...(r?.after_update !== undefined ? { after_update: r.after_update } : {}) };
@@ -316,7 +346,7 @@ export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
       ...(next.stage === 'review' && next.review.pending ? { reviewers: next.review.pending } : {}),
     });
     await ctx.source.setStatus(next.issue, statusFor(next.stage));
-    await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next, ctx.store.all()));
+    await ctx.source.upsertSticky(next.issue, stickyBody(ctx.config, next, ctx.store.all(), await localBase(ctx)));
   } catch (e) {
     throw wrapFailure(e, ctx, job, next, true);
   }
@@ -476,13 +506,13 @@ async function feedbackText(ctx: Ctx, job: Job, f: Exclude<Feedback, { kind: 'an
   }
   if (f.kind === 'behind') {
     const base = await ctx.git.diffBase();
-    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
+    return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. ${rebaseOnto(ctx, 'Run `git fetch origin`')} the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'carried') {
     const base = await ctx.git.diffBase();
     const jobs = f.jobs.map((c) => `- ${ref(ctx, c.issue)} (\`${c.branch}\`)`).join('\n');
     const first = f.jobs[0]!;
-    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on ${ctx.config.source.kind === 'files' ? 'W-N' : '#N'}\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
+    return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`:${fetchThen(ctx)} e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on ${ctx.config.source.kind === 'files' ? 'W-N' : '#N'}\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
   }
   if (f.kind === 'repro') {
     const log = f.log ? `\n\nThe end of the output of that run (full log: ${join(ctx.store.jobDir(job.issue), 'repro.log')}):\n\n${data('repro-log', tail(f.log, 200))}` : '';
@@ -776,6 +806,46 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
           if (current?.stage === 'needs-human') await advance(ctx, current, { type: 'resume' });
         });
       }
+    } else if (job.stage === 'ready-to-merge' && !job.pr && config.merge.via === 'local' && werkMerges(job, config)) {
+      // No PR, no CI checks: the gate is the check. Land the gated commit when the base is still the one it passed on.
+      const wt = job.worktree ?? '';
+      if (!(await git.containsBase(wt))) {
+        behind.push(job);
+        continue;
+      }
+      const tip = await git.baseTip(wt);
+      const { head } = await git.revs(wt);
+      // A job gated before werk recorded holds is gated again, never landed unchecked.
+      if (!(job.gated && job.mergeHolds !== undefined && job.gated.head === head && job.gated.base === tip)) {
+        behind.push(job);
+        continue;
+      }
+      if (merged) continue;
+      await store.withLock({ issue: job.issue }, async () => {
+        const current = store.get(job.issue)!;
+        try {
+          await advance(ctx, current, { type: 'auto-merge' });
+        } catch (err) {
+          // `land` is the first effect of auto-merge: nothing ran and nothing was saved, so the job is still in ready-to-merge.
+          const refusal = err instanceof EffectError ? err.cause : undefined;
+          if (refusal instanceof LandWaitError) {
+            const last = ctx.journal.last({ issue: job.issue }, 'land-waiting');
+            if (last?.reason !== refusal.reason) ctx.journal.append({ issue: job.issue }, { kind: 'land-waiting', reason: refusal.reason });
+            return;
+          }
+          if (refusal instanceof BaseDivergedError) {
+            await advance(ctx, current, { type: 'diverged', branch: refusal.branch });
+            return;
+          }
+          if (!(refusal instanceof BaseMovedError)) throw err;
+          const entry = { kind: 'land-refused' as const, gated: current.gated!.base, detail: refusal.detail };
+          const last = ctx.journal.last({ issue: job.issue }, 'land-refused');
+          if (last?.gated !== entry.gated || last.detail !== entry.detail) ctx.journal.append({ issue: job.issue }, entry);
+          behind.push(current);
+          return;
+        }
+        merged = true;
+      });
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await proposals.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
@@ -1265,7 +1335,7 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       const back = returned === 'conflict' ? 'from a conflict' : returned === 'behind' ? 'because the base moved' : null;
       if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.git.containsBase(job.worktree ?? '')) && !(await ctx.git.rebaseOntoBase(job.worktree ?? ''))) {
         const base = await ctx.git.diffBase();
-        const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
+        const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. ${rebaseOnto(ctx, 'Run git fetch origin')} onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
         ctx.journal.append({ issue: n }, { ...entry, valid: false, error });
         throw new UsageError(error);
       }
@@ -1727,7 +1797,8 @@ export function waitingOn(job: Job, config: Config): WaitingOn {
   }
 }
 
-export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null {
+/** What the job waits for; `base` names the base branch of a local merge. */
+export function waitingFor(job: Job, config: Config, jobs: Job[], base = 'the base branch'): string | null {
   if (job.held) {
     const blockers = config.limits.serialize_overlapping ? blockersOf(job, jobs) : [];
     if (!blockers.length) return 'a free slot';
@@ -1740,6 +1811,10 @@ export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null
     case 'spec-review':
       return 'the card moved to the approved status';
     case 'ready-to-merge':
+      if (config.merge.via === 'local') {
+        if (werkMerges(job, config)) return `the gate to have passed on the branch at the current base; werk lands it on ${base} then`;
+        return `a person to merge branch ${job.branch ?? ''} into ${base} by hand (merge.via = "local", no PR)${mergePolicy(job, config) && job.mergeHolds?.length ? ` (holds: ${job.mergeHolds.join(', ')})` : ''}`;
+      }
       if (werkMerges(job, config)) return 'the gate to have passed on the branch at the current base, and the PR\'s CI checks; werk merges once they pass';
       return mergePolicy(job, config) && job.mergeHolds?.length ? `a person to merge the PR (holds: ${job.mergeHolds.join(', ')})` : 'a person to merge the PR';
     case 'needs-info':
@@ -1754,7 +1829,7 @@ export function waitingFor(job: Job, config: Config, jobs: Job[]): string | null
 }
 
 /** Every job, finished ones (done, rejected) only with all; with since (epoch ms), only jobs with a journal entry at or after it. */
-export function status(ctx: Ctx, all = false, since?: number) {
+export function status(ctx: Ctx, all = false, since?: number, base?: string) {
   const entries = ctx.journal.read();
   const jobs = ctx.store
     .all()
@@ -1769,7 +1844,7 @@ export function status(ctx: Ctx, all = false, since?: number) {
     worktree: j.worktree ?? null,
     pr: j.pr ?? null,
     waiting_on: waitingOn(j, ctx.config),
-    waiting_for: waitingFor(j, ctx.config, ctx.store.all()),
+    waiting_for: waitingFor(j, ctx.config, ctx.store.all(), base),
     reviewers: j.stage === 'review' ? j.review.pending : undefined,
     findings: [
       ...(j.review.findings ?? []).map(({ reviewer, severity, file, line, summary }): StatusFinding => ({ reviewer, severity, file, line, summary })),

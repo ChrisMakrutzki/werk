@@ -22,6 +22,8 @@ export type Event =
   /** The issue of a job waiting on a person, before any PR, was closed. */
   | { type: 'issue-closed'; completed: boolean }
   | { type: 'auto-merge' }
+  /** `merge.push = "main"`: the local base has commits that are not on `origin`, so landing cannot push. */
+  | { type: 'diverged'; branch: string }
   | { type: 'checks-failed'; detail: string }
   /** An agent was given up: `werk run` stopped it (stalled or looping), or `werk next` found its prompt file replaced. */
   | { type: 'stopped'; reason: string }
@@ -56,7 +58,7 @@ export function followUp(job: Job, f: ReviewFinding & { reviewer: string }, sour
   const first = f.summary.split('\n')[0]!;
   const title = first.length > TITLE_MAX ? `${first.slice(0, TITLE_MAX - 1)}…` : first;
   const where = f.file === '' ? '' : `\`${f.file}${f.line > 0 ? `:${f.line}` : ''}\`\n\n`;
-  const intro = `Follow-up to ${issueRef(source, job.issue)} (PR #${job.pr!.number}): the \`${f.reviewer}\` reviewer approved with this \`should\` finding, which the change went ahead without.`;
+  const intro = `Follow-up to ${issueRef(source, job.issue)}${job.pr ? ` (PR #${job.pr.number})` : ''}: the \`${f.reviewer}\` reviewer approved with this \`should\` finding, which the change went ahead without.`;
   return { title, body: `${intro}\n\n${where}${f.summary}` };
 }
 
@@ -87,6 +89,8 @@ export type Effect =
   /** A follow-up issue on the board for a `should` finding (`review.should = "file"`). */
   | { type: 'file-issue'; reviewer: string; title: string; body: string }
   | { type: 'merge' }
+  /** `merge.via = "local"`: the gated tree as one commit on the local base branch. */
+  | { type: 'land' }
   /** The job's sandbox container, its volume and env file; only when some profile has a sandbox. */
   | { type: 'remove-sandbox' }
   | { type: 'remove-worktree'; path: string; branch: string | undefined }
@@ -114,6 +118,7 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   behind: ['ready-to-merge'],
   closed: ['ready-to-merge'],
   'auto-merge': ['ready-to-merge'],
+  diverged: ['ready-to-merge'],
   'checks-failed': ['ready-to-merge'],
   stopped: ['intake', 'spec', 'build', 'review'],
   resume: ['needs-human'],
@@ -199,6 +204,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
   const job = clone(prev);
   const effects: Effect[] = [];
   delete job.reason;
+  // Without a PR nothing is pushed, opened, updated, readied or commented on.
+  const local = config.merge.via === 'local';
 
   switch (event.type) {
     case 'claim':
@@ -290,7 +297,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         // werk's own rebase left the patch as it was: the approval stands, so push and wait to merge.
         job.counters.gate_attempts = 0;
         delete job.feedback;
-        effects.push({ type: 'push' });
+        if (!local) effects.push({ type: 'push' });
         job.stage = 'ready-to-merge';
       } else if (event.pass) {
         // After resolving a conflict or rebasing onto a moved base, every blocking reviewer that reviewed the job checks the result.
@@ -299,8 +306,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         if (job.feedback?.kind === 'rebased') job.review.rebased = true;
         else delete job.review.rebased;
         delete job.feedback;
-        effects.push({ type: 'push' });
-        effects.push({ type: job.pr ? 'update-pr' : 'create-pr' });
+        if (!local) effects.push({ type: 'push' }, { type: job.pr ? 'update-pr' : 'create-pr' });
         job.stage = 'review';
         delete job.review.failed;
         delete job.review.counted;
@@ -363,7 +369,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         const fresh = unposted(before, name, r.findings);
         if (!fresh.length) continue;
         const shown = { ...r, findings: fresh };
-        effects.push(isAdvisory(config, name) ? advisoryComment(name, shown) : approvalComment(name, shown));
+        if (!local) effects.push(isAdvisory(config, name) ? advisoryComment(name, shown) : approvalComment(name, shown));
         (job.review.posted ??= {})[name] = [...(job.review.posted[name] ?? []), ...fresh];
       }
       for (const { name } of config.reviewers) {
@@ -372,7 +378,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
         const fresh = unposted(before, name, outside);
         if (!fresh.length) continue;
         (job.review.posted ??= {})[name] = [...(job.review.posted[name] ?? []), ...fresh];
-        effects.push(reviewComment(name, { ...event.results[name]!, findings: fresh }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
+        if (!local) effects.push(reviewComment(name, { ...event.results[name]!, findings: fresh }, `**werk** · review \`${name}\`: outside the diff (does not block)`));
       }
       const counted = pending.filter((name) => event.results[name]);
       if (counted.length) job.review.counted = counted;
@@ -393,7 +399,7 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
           enterBuild(job, effects);
           break;
         }
-        effects.push({ type: 'pr-ready' });
+        if (!local) effects.push({ type: 'pr-ready' });
         if (config.review.should === 'file') {
           for (const f of should) {
             if (!unmatched(job.review.filed?.[f.reviewer] ?? [], [f]).length) continue;
@@ -442,8 +448,12 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       needsHuman(job, 'ready-to-merge', `PR #${job.pr?.number} cannot auto-merge: ${event.detail}`);
       break;
 
+    case 'diverged':
+      needsHuman(job, 'ready-to-merge', `${event.branch} has commits not on origin/${event.branch}; push or reset it, then werk resume ${job.issue}`);
+      break;
+
     case 'auto-merge':
-      effects.push({ type: 'merge' });
+      effects.push({ type: local ? 'land' : 'merge' });
     // falls through: merged by werk, cleaned up as any merge
     case 'merged':
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });

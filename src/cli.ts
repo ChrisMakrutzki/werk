@@ -516,7 +516,7 @@ async function main(argv: string[]): Promise<number> {
         break;
       }
       case 'status':
-        out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since, ctx));
+        out = engine.status(ctx, values.all ?? false, values.since === undefined ? undefined : cutoffArg(values.since, ctx), await engine.localBase(ctx));
         break;
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd), values.answer);

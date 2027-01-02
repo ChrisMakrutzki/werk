@@ -1136,7 +1136,7 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
 
   // ── summary ──────────────────────────────────────────────────────────────
 
-  const jobs = engine.status(ctx, true, startedAt).filter((j) => mine(j.issue));
+  const jobs = engine.status(ctx, true, startedAt, await engine.localBase(ctx)).filter((j) => mine(j.issue));
   if (json) console.log(JSON.stringify(jobs, null, 2));
   else if (!jobs.length) console.log(routinesRun.size ? `routines run: ${[...routinesRun].join(', ')}` : 'nothing to do');
   else {

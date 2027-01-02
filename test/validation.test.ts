@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { after, describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
-import { conventionsCheck, doctor, fileCountCheck, flagCheck, ignoredCheck, issuesCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
+import { conventionsCheck, doctor, fileCountCheck, flagCheck, ignoredCheck, issuesCheck, mergeChecks, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
 import { FixtureGit } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
@@ -84,6 +84,17 @@ describe('config', () => {
     assert.equal(config({}).merge.after_update, undefined);
     assert.equal(config({ merge: { after_update: 'npm run build' } }).merge.after_update, 'npm run build');
     assert.throws(() => config({ merge: { after_update: '' } }), ConfigError);
+  });
+
+  it('merge.via is pr or local and merge.push is none or main; push = "main" needs via = "local"', () => {
+    assert.equal(config({}).merge.via, 'pr');
+    assert.equal(config({}).merge.push, 'none');
+    assert.equal(config({ merge: { via: 'local' } }).merge.via, 'local');
+    assert.equal(config({ merge: { via: 'local', push: 'main' } }).merge.push, 'main');
+    assert.throws(() => config({ merge: { via: 'sometimes' } }), ConfigError);
+    assert.throws(() => config({ merge: { via: 'local', push: 'all' } }), ConfigError);
+    assert.throws(() => config({ merge: { push: 'main' } }), /"push" needs via = "local"/);
+    assert.throws(() => config({ merge: { via: 'pr', push: 'main' } }), ConfigError);
   });
 
   it('requires the code reviewer', () => {
@@ -1264,5 +1275,73 @@ describe('durations with d and w, and the [routines] table', () => {
     assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { per_run: -1 } }), /per_run/);
     assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { every: '1d' } }), /routines/);
     assert.throws(() => parseConfig({ ...BASE_CONFIG, routines: { enable: 'x' } }), /enable/);
+  });
+});
+
+describe('doctor: merge via', () => {
+  const repo = (withOrigin: boolean) => {
+    const dir = mkdtempSync(join(tmpdir(), 'werk-merge-doctor-'));
+    execFileSync('git', ['-C', dir, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'init']);
+    if (withOrigin) execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', join(dir, 'nowhere.git')]);
+    return dir;
+  };
+  const project = { kind: 'github-project', owner: 'o', number: 1, status: Object.fromEntries(['ready', 'in_progress', 'needs_info', 'spec_review', 'approved', 'needs_human', 'ready_to_merge', 'done', 'rejected'].map((k) => [k, k])) };
+
+  it('needs no origin and no gh with the files source, via = "local" and push = "none"', async () => {
+    const dir = repo(false);
+    try {
+      mkdirSync(join(dir, '.werk'));
+      const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[source]\nkind = "files"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+      writeFileSync(join(dir, '.werk', 'config.toml'), `${base}[merge]\nvia = "local"\n`);
+      const local = await doctor(dir);
+      assert.deepEqual(local.find((c) => c.name === 'git remote'), { name: 'git remote', ok: true, detail: 'no remote origin; not needed with merge.via = "local", push = "none"' });
+      assert.deepEqual(local.filter((c) => ['gh', 'gh auth', 'repo'].includes(c.name)), []);
+      writeFileSync(join(dir, '.werk', 'config.toml'), base);
+      assert.equal((await doctor(dir)).find((c) => c.name === 'git remote')?.ok, false, 'via = "pr" still needs origin');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('says pull requests on GitHub for via = "pr"', async () => {
+    assert.deepEqual(await mergeChecks(config({}), '/nonexistent'), [{ name: 'merge via', ok: true, detail: 'pull requests on GitHub' }]);
+  });
+
+  it('names the base branch and the push mode for via = "local"', async () => {
+    const dir = repo(true);
+    try {
+      const checks = await mergeChecks(config({ merge: { via: 'local' }, source: { kind: 'files' } }), dir);
+      assert.deepEqual(checks, [{ name: 'merge via', ok: true, detail: 'lands on main locally, push = none' }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails push = "main" without a remote named origin, and passes with one', async () => {
+    const without = repo(false);
+    const withRemote = repo(true);
+    try {
+      const failing = await mergeChecks(config({ merge: { via: 'local', push: 'main' }, source: { kind: 'files' } }), without);
+      assert.deepEqual(failing.find((c) => c.name === 'merge push'), { name: 'merge push', ok: false, detail: 'merge.push = "main" needs a remote named origin' });
+      const passing = await mergeChecks(config({ merge: { via: 'local', push: 'main' }, source: { kind: 'files' } }), withRemote);
+      assert.ok(passing.every((c) => c.ok));
+    } finally {
+      rmSync(without, { recursive: true, force: true });
+      rmSync(withRemote, { recursive: true, force: true });
+    }
+  });
+
+  it('warns that a github-project issue stays open with push = "none", and not with push = "main"', async () => {
+    const dir = repo(true);
+    try {
+      const none = await mergeChecks(config({ merge: { via: 'local' }, source: project }), dir);
+      assert.equal(none.find((c) => c.warn)?.ok, true);
+      assert.match(none.find((c) => c.warn)!.detail, /issues are not closed on GitHub/);
+      const main = await mergeChecks(config({ merge: { via: 'local', push: 'main' }, source: project }), dir);
+      assert.equal(main.some((c) => c.warn), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

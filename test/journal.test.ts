@@ -215,3 +215,12 @@ suite('describe: filed and attempt', () => {
     }
   });
 });
+
+suite('describe: land', () => {
+  const at = '2026-01-01T10:00:00Z';
+  it('prints the commit and the branch, the refusal and the wait', () => {
+    assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'land', commit: 'abc123', branch: 'main' }), /#7  land abc123 main$/);
+    assert.match(describe({ at, issue: 7, kind: 'land-refused', gated: 'b1', detail: 'main is b2, the gate passed on b1' }), /#7  land refused: main is b2, the gate passed on b1$/);
+    assert.match(describe({ at, issue: 7, kind: 'land-waiting', reason: 'the main checkout has changes' }), /#7  land waiting: the main checkout has changes$/);
+  });
+});

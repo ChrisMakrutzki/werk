@@ -1,6 +1,6 @@
 # werk
 
-werk (German for *factory*) turns issues on a GitHub Project board into reviewed pull requests: coding agents do the judgement stages, and a deterministic CLI does everything else.
+werk (German for *factory*) turns issues on a GitHub Project board into reviewed pull requests (or, with `[merge] via = "local"`, into commits on the local base branch): coding agents do the judgement stages, and a deterministic CLI does everything else.
 
 werk is a personal experiment in running coding agents through a pipeline. It is not a product and is not meant for production use.
 
@@ -16,18 +16,18 @@ werk is my attempt to hand that bookkeeping to a CLI. It runs the project's chec
 
 ## How it works
 
-The input is a GitHub Project board (or, as an alternative for public repos, one Markdown file per issue in `.werk/issues/` with `[source] kind = "files"`; PRs stay on GitHub, issues show as `W-12`). A person moves a card to the Ready column, and werk claims it. Only someone with write access to the board can do that, so this is the pipeline's trust boundary. An issue whose body says `Depends on #N` is not claimed while that issue is open.
+The input is a GitHub Project board (or, as an alternative for public repos, one Markdown file per issue in `.werk/issues/` with `[source] kind = "files"`; PRs stay on GitHub unless `[merge] via = "local"`, issues show as `W-12`). A person moves a card to the Ready column, and werk claims it. Only someone with write access to the board can do that, so this is the pipeline's trust boundary. An issue whose body says `Depends on #N` is not claimed while that issue is open.
 
-A job is one issue on its way through the pipeline: one worktree, one branch, one pull request that closes the issue. It moves through these stages:
+A job is one issue on its way through the pipeline: one worktree, one branch, one pull request that closes the issue (with `[merge] via = "local"`: no pull request, werk lands the branch as one commit on the local base branch). It moves through these stages:
 
 | Stage | Who | What happens |
 |---|---|---|
 | `intake` | agent | accepts the issue, asks a question on it, or rejects it with a reason |
 | `spec` | agent | writes a spec and posts it on the issue |
 | `build` | agent, in the worktree | implements the spec, or stops with a question |
-| `gate` | CLI | runs the project's check command; a pass pushes the branch and opens a draft PR, a fail goes back to `build` with the log |
+| `gate` | CLI | runs the project's check command; a pass pushes the branch and opens a draft PR (none with `via = "local"`), a fail goes back to `build` with the log |
 | `review` | agents and check commands, in parallel | when every blocking reviewer approves, the PR is marked ready; a `must` finding on a changed line goes back to `build` |
-| `ready-to-merge` | person, or werk with `merge.auto` | the PR is merged, the worktree removed, the job is `done` |
+| `ready-to-merge` | person, or werk with `merge.auto` | the PR is merged (with `via = "local"`: the branch is landed on the base), the worktree removed, the job is `done` |
 
 The full table, with every return path, is under [How a job runs](docs/reference.md#how-a-job-runs).
 

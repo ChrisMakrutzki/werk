@@ -14,7 +14,7 @@
 //   diff-ranges/<issue>.txt  new-side line ranges of the branch's diff against the base, one `path:start-end` per line; `diffRanges` throws when missing, so no split of findings happens
 //   carried/<issue>.txt  branches whose commits the job's branch carries, one per line (the gate sends the job back)
 //   behind/<issue>  marker: the branch is behind the base; a clean rebase removes it; a merge writes it for every other open branch
-//   base  the base tip (default fixture-base); a merge advances it
+//   base  the base tip (default fixture-base); a merge advances it, a land sets it to fixture-land-<issue>
 //   heads/<issue>  the branch's HEAD (default fixture-head-<issue>); a rebase changes it to fixture-head-<issue>-rebased-<tip>
 //   rebase-conflict/<issue>  marker: the automatic rebase fails
 //   ready-fails  marker: `ready()` throws, as a board that does not answer
@@ -24,6 +24,8 @@
 //   issues and prs may carry `created` (ISO time): `mentions(since)` returns those created at or after `since`; one without is never returned
 //   pr-heads/<issue>  marker: the PR branch's head on the remote, as if someone else pushed; `merge` refuses when its trimmed content is not the expected head; a push of the branch removes it
 //   merges.log  one `<pr> <expectedHead>` line per `merge` call, refused or not
+//   lands.log  one `<head> <base> <first line of the message>` line per `land` call, refused or not
+//   push-reject  marker: `land` refuses as a rejected lease would (the remote base moved), whatever the base is
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
@@ -33,7 +35,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { MergeRefusedError, type ExportedIssue, type Exporter, type Git, type IssueState, type PrState, type Proposals, type RemoveOptions, type Source, type Worktrees } from './ports.js';
+import { BaseMovedError, MergeRefusedError, type ExportedIssue, type Exporter, type Git, type IssueState, type PrState, type Proposals, type RemoveOptions, type Source, type Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
 interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs' | 'comments'> {
@@ -203,6 +205,24 @@ export class FixtureGit implements Git {
     const moved = !existsSync(file) || readFileSync(file, 'utf8') !== tip;
     writeFileSync(file, tip);
     return { branch, moved };
+  }
+  async land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }> {
+    appendFileSync(join(this.dir, 'lands.log'), `${gated.head} ${gated.base} ${message.split('\n', 1)[0]}\n`);
+    if (existsSync(join(this.dir, 'push-reject'))) throw new BaseMovedError('the remote base moved on');
+    if (this.tip() !== gated.base) throw new BaseMovedError(`the base is ${this.tip()}, the gate passed on ${gated.base}`);
+    const landed = /^fixture-head-(\d+)/.exec(gated.head)?.[1];
+    const commit = `fixture-land-${landed ?? 'x'}`;
+    writeFileSync(join(this.dir, 'base'), `${commit}\n`);
+    // The base moves: every other open branch is now behind it.
+    const wt = join(this.dir, 'worktrees');
+    if (existsSync(wt)) {
+      mkdirSync(join(this.dir, 'behind'), { recursive: true });
+      for (const d of readdirSync(wt)) {
+        const m = /#(\d+)$/.exec(d);
+        if (m && m[1] !== landed) writeFileSync(join(this.dir, 'behind', m[1]!), '');
+      }
+    }
+    return { commit };
   }
   async changedFiles(worktree: string): Promise<string[]> {
     // The worktree dir name ends in "-#<issue>" with the default template; the fixture keys by issue.
