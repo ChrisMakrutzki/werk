@@ -239,6 +239,8 @@ export const Config = z
           .default('never'),
         /** How long werk waits for a ready PR's pending CI checks before handing it to a person. */
         checks_timeout: Duration.default(2 * 3600e3),
+        /** `ignore`: a CI check GitHub cancelled (it never ran) does not stop werk merging, and the log names it; `fail`: it counts as failed. `via = "pr"` only. */
+        cancelled_checks: z.enum(['ignore', 'fail']).default('ignore'),
         /** Globs of files that keep werk from merging a PR that changes them (added to the defaults and `conventions`); `[]` turns the hold off. Unset is not `[]`. */
         hold_paths: z.array(z.string().min(1)).optional(),
         /**

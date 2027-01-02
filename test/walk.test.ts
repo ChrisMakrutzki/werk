@@ -572,6 +572,43 @@ describe('waiting and limits', () => {
     }
   });
 
+  it('a cancelled check does not stop merge.auto = always, unless merge.cancelled_checks = "fail"', () => {
+    const state = join(root, '.werk', 'state');
+    const ready = (n: number, pr: number) => {
+      mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
+      write(join(state, `${n}.json`), {
+        issue: n, stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n), mergeHolds: [],
+        intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
+        pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
+        review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
+      });
+      addIssue(n, 'ready_to_merge');
+      write(join(fixture(), 'prs', `${pr}.json`), {
+        number: pr, branch: `fix/w-#${n}`, title: 't', body: 'b', draft: false, state: 'open',
+        checks: [{ name: 'ci', bucket: 'pass' }, { name: 'test (macos-latest)', bucket: 'cancel' }],
+      });
+    };
+    try {
+      writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n');
+      ready(70, 2070);
+      ok('next', '--only', '70');
+      assert.equal(ok('status', '--all').find((j: any) => j.issue === 70).stage, 'done');
+      const checks = ok('log', '70').filter((e: any) => e.kind === 'checks');
+      assert.deepEqual(checks.map((e: any) => [e.state, e.detail]), [['passing', '1 checks passed; cancelled: test (macos-latest)']]);
+      assert.equal(JSON.parse(readFileSync(join(fixture(), 'prs', '2070.json'), 'utf8')).state, 'merged');
+      // The merge moved the base, so the next branch reads as behind; this test is about the checks.
+      rmSync(join(fixture(), 'behind'), { recursive: true, force: true });
+      writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\ncancelled_checks = "fail"\n');
+      ready(71, 2071);
+      ok('next', '--only', '71');
+      const j71 = ok('status').find((j: any) => j.issue === 71);
+      assert.equal(j71.stage, 'needs-human');
+      assert.match(j71.waiting_for, /checks failed: test \(macos-latest\)/);
+    } finally {
+      rmSync(join(root, '.werk', 'config.local.toml'), { force: true });
+    }
+  });
+
   it('merge.auto: a branch behind the base goes back to build instead of merging, then merges once it contains the base', () => {
     const state = join(root, '.werk', 'state');
     mkdirSync(join(fixture(), 'worktrees', 'w#60'), { recursive: true });

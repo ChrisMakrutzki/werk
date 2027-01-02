@@ -53,10 +53,10 @@ export function makeCtx(root: string, config: Config, routines: Routine[] = load
   const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
-    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), git: new FixtureGit(dir), proposals: new FixtureProposals(dir), runner: 'fixture', routines };
+    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), git: new FixtureGit(dir), proposals: new FixtureProposals(dir, { cancelledChecks: config.merge.cancelled_checks }), runner: 'fixture', routines };
   }
   const git = new LocalGit(root, { via: config.merge.via, push: config.merge.push });
-  const proposals = new GitHubProposals(root, git);
+  const proposals = new GitHubProposals(root, git, { cancelledChecks: config.merge.cancelled_checks });
   const runner = resolveRunner(config);
   const baseRef = () => git.diffBase();
   const fetchBase = () => git.fetchBase();

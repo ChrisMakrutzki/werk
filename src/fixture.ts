@@ -41,6 +41,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BaseDivergedError, BaseMovedError, LandWaitError, MergeRefusedError, type ExportedIssue, type Exporter, type Git, type IssueState, type PrState, type Proposals, type RemoveOptions, type Source, type Worktrees } from './ports.js';
+import { summarizeChecks } from './git.js';
 import type { Issue, Status } from './types.js';
 
 interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs' | 'comments'> {
@@ -188,7 +189,7 @@ interface PrFile {
   draft: boolean;
   state: PrState['state'];
   conflicting?: boolean;
-  checks?: 'passing' | 'pending' | 'failing';
+  checks?: 'passing' | 'pending' | 'failing' | { name: string; bucket: string }[];
   comments?: string[];
   created?: string;
   merge_body?: string;
@@ -383,7 +384,10 @@ export class FixtureGit implements Git {
 }
 
 export class FixtureProposals implements Proposals {
-  constructor(private dir: string) {}
+  constructor(
+    private dir: string,
+    private opts: { cancelledChecks?: 'ignore' | 'fail' } = {},
+  ) {}
 
   private prPath(n: number) {
     return join(this.dir, 'prs', `${n}.json`);
@@ -415,7 +419,9 @@ export class FixtureProposals implements Proposals {
     writeJson(this.prPath(pr), p);
   }
   async checks(pr: number) {
-    const state = readJson<PrFile>(this.prPath(pr)).checks ?? 'passing';
+    const checks = readJson<PrFile>(this.prPath(pr)).checks ?? 'passing';
+    if (typeof checks !== 'string') return summarizeChecks(checks, this.opts.cancelledChecks);
+    const state = checks;
     return { state, detail: state === 'failing' ? 'checks failed: ci' : state === 'pending' ? 'checks still pending: ci' : state };
   }
   async merge(pr: number, expectedHead: string, body: string): Promise<void> {

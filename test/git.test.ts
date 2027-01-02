@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { ExecError } from '../src/exec.js';
 import { BaseDivergedError, BaseMovedError, LandWaitError } from '../src/ports.js';
-import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
+import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, summarizeChecks, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
 let dir: string;
 let work: string;
@@ -693,6 +693,61 @@ describe('repo hooks and repo config', () => {
     } finally {
       process.env.PATH = savedPath;
     }
+  });
+
+  describe('GitHubProposals.checks', () => {
+    const pass = (name: string) => ({ name, bucket: 'pass' });
+    const fail = (name: string) => ({ name, bucket: 'fail' });
+    const cancel = (name: string) => ({ name, bucket: 'cancel' });
+    const viaGh = async (checks: { name: string; bucket: string }[], exit: number, opts?: { cancelledChecks: 'ignore' | 'fail' }) => {
+      const bin = join(dir, `gh-checks-${Math.random().toString(36).slice(2)}`);
+      mkdirSync(bin);
+      const json = join(bin, 'checks.json');
+      writeFileSync(json, JSON.stringify(checks));
+      writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncat '${json}'\nexit ${exit}\n`);
+      chmodSync(join(bin, 'gh'), 0o755);
+      const savedPath = process.env.PATH;
+      process.env.PATH = `${bin}:${savedPath}`;
+      try {
+        return await new GitHubProposals(dir, local, opts).checks(5);
+      } finally {
+        process.env.PATH = savedPath;
+      }
+    };
+
+    it('passes with the cancelled checks named when the others passed', async () => {
+      assert.deepEqual(await viaGh([pass('test (ubuntu-latest)'), pass('lint'), cancel('test (macos-latest)')], 1), {
+        state: 'passing',
+        detail: '2 checks passed; cancelled: test (macos-latest)',
+      });
+    });
+
+    it('fails on a failed check and does not list the cancelled one', async () => {
+      assert.deepEqual(await viaGh([fail('test (ubuntu-latest)'), cancel('test (macos-latest)')], 1), {
+        state: 'failing',
+        detail: 'checks failed: test (ubuntu-latest)',
+      });
+    });
+
+    it('counts a cancelled check as failed with cancelled_checks = "fail"', async () => {
+      assert.deepEqual(await viaGh([pass('lint'), cancel('test (macos-latest)')], 1, { cancelledChecks: 'fail' }), {
+        state: 'failing',
+        detail: 'checks failed: test (macos-latest)',
+      });
+    });
+
+    it('fails when every check was cancelled', async () => {
+      assert.deepEqual(await viaGh([cancel('test (macos-latest)')], 1), { state: 'failing', detail: 'checks cancelled: test (macos-latest)' });
+    });
+
+    it('keeps its text when all checks passed, and waits on pending ones', async () => {
+      assert.deepEqual(await viaGh([pass('a'), pass('b')], 0), { state: 'passing', detail: '2 checks passed' });
+      assert.deepEqual(await viaGh([pass('a'), { name: 'b', bucket: 'pending' }, cancel('c')], 8), { state: 'pending', detail: 'checks still pending: b' });
+    });
+
+    it('summarizeChecks: cancelled_checks = "fail" lists fail and cancel names', () => {
+      assert.deepEqual(summarizeChecks([fail('a'), cancel('b'), pass('c')], 'fail'), { state: 'failing', detail: 'checks failed: a, b' });
+    });
   });
 
   it('keeps git status out of a repo nested in the worktree, and adds to config already in the environment', () => {

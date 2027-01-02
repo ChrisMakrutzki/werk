@@ -75,6 +75,8 @@ approval = "none"                    # none | human: wait for the card in approv
 auto = "never"                       # never: people merge; always: werk squash-merges once reviewers approve, CI passes and the gate passed on the branch's HEAD at the current origin/<base> (else it rebases and gates again), one PR per `werk next` pass, and only the commit the gate passed on (a PR head that moved since is refused and gated again);
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
+cancelled_checks = "ignore"          # ignore: a check GitHub cancelled before it ran does not block auto-merge, it is named in the log; fail: it counts as failed;
+                                     # a PR whose every check was cancelled always waits for a person
 # hold_paths = ["docs/**"]           # globs added to the built-in hold: CLAUDE.md, **/CLAUDE.md, AGENTS.md, **/AGENTS.md, .werk/**, .claude/**, .mcp.json, CODEOWNERS, .github/CODEOWNERS and every `conventions` path.
                                      # A PR changing one of them waits for a person whatever `auto` says; [] turns the hold off
 # after_update = "npm run build"   # run in the main checkout after werk fast-forwarded it; failure only warns

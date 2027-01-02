@@ -540,11 +540,33 @@ export class LocalGit implements Git {
 }
 
 /** Pull requests via gh; the branch goes up with git. `root` is the main checkout, `git` supplies the default branch. */
+/** Classify `gh pr checks --json name,bucket` entries. `cancelled` is `merge.cancelled_checks`. */
+export function summarizeChecks(
+  checks: { name: string; bucket: string }[],
+  cancelled: 'ignore' | 'fail' = 'ignore',
+): { state: 'passing' | 'pending' | 'failing'; detail: string } {
+  const names = (pred: (bucket: string) => boolean) => checks.filter((c) => pred(c.bucket)).map((c) => c.name);
+  const failed = names((b) => b === 'fail' || (cancelled === 'fail' && b === 'cancel'));
+  if (failed.length) return { state: 'failing', detail: `checks failed: ${failed.join(', ')}` };
+  const pending = names((b) => b === 'pending');
+  if (pending.length) return { state: 'pending', detail: `checks still pending: ${pending.join(', ')}` };
+  const cancelledNames = names((b) => b === 'cancel');
+  if (!cancelledNames.length) return { state: 'passing', detail: `${checks.length} checks passed` };
+  const ran = checks.length - cancelledNames.length;
+  if (!ran) return { state: 'failing', detail: `checks cancelled: ${cancelledNames.join(', ')}` };
+  return { state: 'passing', detail: `${ran} checks passed; cancelled: ${cancelledNames.join(', ')}` };
+}
+
 export class GitHubProposals implements Proposals {
   constructor(
     private root: string,
     private repo: Git,
-  ) {}
+    opts: { cancelledChecks?: 'ignore' | 'fail' } = {},
+  ) {
+    this.cancelledChecks = opts.cancelledChecks ?? 'ignore';
+  }
+
+  private cancelledChecks: 'ignore' | 'fail';
 
   async push(worktree: string, branch: string): Promise<void> {
     // The branch belongs to the job; a builder may have rewritten its own commits.
@@ -585,12 +607,7 @@ export class GitHubProposals implements Proposals {
       out = err.stdout;
       if (!out.trim()) throw e;
     }
-    const checks = JSON.parse(out) as { name: string; bucket: string }[];
-    const failed = checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').map((c) => c.name);
-    if (failed.length) return { state: 'failing', detail: `checks failed: ${failed.join(', ')}` };
-    const pending = checks.filter((c) => c.bucket === 'pending').map((c) => c.name);
-    if (pending.length) return { state: 'pending', detail: `checks still pending: ${pending.join(', ')}` };
-    return { state: 'passing', detail: `${checks.length} checks passed` };
+    return summarizeChecks(JSON.parse(out) as { name: string; bucket: string }[], this.cancelledChecks);
   }
 
   async merge(pr: number, expectedHead: string, body: string): Promise<void> {
