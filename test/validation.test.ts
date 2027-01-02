@@ -534,7 +534,7 @@ describe('[run] config', () => {
       assert.equal(bad?.ok, false);
       assert.match(bad!.detail, /no-such-cmd-xyz/);
       assert.equal((await check('[run]\nmodel_command = "sh -c true"\n'))?.ok, true);
-      assert.equal(await check(''), undefined);
+      assert.deepEqual(await check(''), { name: 'run model_command', ok: true, warn: true, detail: 'not set: werk run, and /werk (which starts werk run --watch), cannot run the model profiles (m); only /werk loop can' });
       // Two warnings, never failures: no stream, and no session to continue.
       const warns = async (extra: string) => {
         writeFileSync(join(dir, '.werk', 'config.toml'), base + extra);

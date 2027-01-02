@@ -89,7 +89,10 @@ As built: `SKILL.md` is the console, the old loop moved unchanged to `LOOP.md` (
 
 *Done when* live in a Rex tab, once with Claude Code and once with Codex: `/werk` opens the watcher pane, an issue filed from chat is built and merged, a blocked build's question wakes the chat and is answered there, pause and stop work, closing and reopening the chat reattaches, and a second `/werk` refuses to start another watcher.
 
-### 6. Docs
+### 6. Docs (built 2027-01-02)
+
+As built: no "not a daemon" line was left to drop. The reference gained a launchd `KeepAlive` example (and the systemd equivalent) for `--watch`; doctor warns when model profiles exist without `[run] model_command`; `/werk-setup` asks about `/werk` versus `/werk loop`.
+
 
 - `docs/reference.md` Drivers: `--watch`, the lock, `werk driver`, `werk events`, `notify`; drop "`werk run` is not a daemon"; a launchd `KeepAlive` example.
 - README drivers and "How I use it"; `config.example.toml` (`[run] poll`, `max_backoff`, `notify`, `notify_batch`); `doctor` for `notify` and a missing `model_command`.

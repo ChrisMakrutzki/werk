@@ -134,13 +134,32 @@ The environment file sets `PATH=...` and `GH_TOKEN=...`. `systemctl stop` sends 
 - Idle (no action, nothing running), it waits `[run] poll` (default `2m`) and asks `next` again. While agents run, it also asks again every `poll`, so a new issue starts as soon as a slot is free. When the source has a local folder (the files source's `.werk/issues/`, the fixture's issues), a change in it wakes the watcher at once.
 - A failed action (an exec action that exits with a werk error, a report that fails on GitHub or git) is tried again after a backoff: 1 minute, then doubling, at most `[run] max_backoff` (default `30m`); a success resets it. A failing `werk next` backs off the same way; a usage or config error still ends the watcher (exit 2).
 - An action rejected twice is left for a person as in any run, but only until its job changes: a transition or `werk spec edit` starts it again.
-- It reloads `.werk/config.toml`, `config.local.toml` and the routines on each idle wake; an edit that does not load keeps the last config and says so once. Changes apply to the actions it starts from then on.
+- It reloads `.werk/config.toml`, `config.local.toml` and the routines on each idle wake; an edit that does not load (a routine file included) keeps the last config and says so once. Changes apply to the actions it starts from then on. `[run] notify` is read afresh for each batch, so one added while the watcher is busy takes effect at once.
+- What needs a person goes to `[run] notify` as it happens; `werk events` shows it and the rest, and `werk events --follow` keeps printing.
 - `[routines] per_run` counts per local day, not per run.
 - When werk's own code changes on disk (a merge rebuilt it through `merge.after_update`, an install), it restarts itself in place once idle: same pid, same driver lock, the same arguments.
 - `werk driver pause` and `resume` reach it at once (it watches its lock), as does `werk driver stop`, after which it waits for what runs and exits 0, or 1 while an action or `next` still fails (waits out its backoff); failures it recovered from do not count.
 - It exits only on `werk driver stop`, SIGINT or SIGTERM (130 or 143, printing the summary of the jobs it touched) or a fatal error. With `--only <issue>` it exits 0 once that job is `done` or `rejected` (or dropped after it was claimed). `--watch` and `--once` do not go together.
 
 The driver lock names it `werk run --watch`; the dashboard and factory headers show `▶ watching`.
+
+As a service that restarts it, on macOS a launchd agent with `KeepAlive` (`~/Library/LaunchAgents/de.example.myproject-werk.plist`, loaded with `launchctl bootstrap gui/$(id -u) <plist>`):
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>de.example.myproject-werk</string>
+  <key>ProgramArguments</key><array><string>/opt/homebrew/bin/werk</string><string>-C</string><string>/Users/me/projects/myproject</string><string>run</string><string>--watch</string></array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin</string></dict>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>StandardErrorPath</key><string>/Users/me/Library/Logs/myproject-werk.log</string>
+</dict>
+</plist>
+```
+
+`SuccessfulExit` false restarts it after a crash or a signal but not after `werk driver stop` (exit 0). A restart finds its own stale lock and takes it over. With systemd, the same is a `simple` service with `ExecStart=/usr/local/bin/werk run --watch` and `Restart=on-failure`.
 
 ### `--once`
 

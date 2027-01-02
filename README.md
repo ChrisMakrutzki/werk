@@ -66,7 +66,7 @@ A routine is a loosely timed task in `.werk/routines/<name>.md`: every week, say
 1. I move the issues I want built to the board's Ready column.
 2. I run `/werk` in the project (`/werk 42` for one issue). It starts the watcher beside the chat, which works every issue that turns ready until I say stop.
 3. I watch the run with `werk factory` or `werk dashboard` in a terminal beside it.
-4. When a builder stops with a question, its job waits in `needs-human`. I answer with `werk resume 42 --answer "..."`, and the next build gets the question and my answer. When intake asks a question on the issue, I answer there and move the card back to Ready.
+4. When a builder stops with a question, its job waits in `needs-human` and `/werk` asks me in the chat. My answer goes back with `werk resume 42 --answer "..."`, and the next build gets the question and my answer. When intake asks a question on the issue, I answer there and move the card back to Ready.
 5. When the reviewers have approved, the PR is marked ready and I merge it. The next run sees the merge, removes the worktree and marks the job `done`. In projects with `merge.auto`, werk merges for me.
 
 Jobs that wait on me stay in werk's state, and the next run picks up every job where it stands, also after the driver was killed.

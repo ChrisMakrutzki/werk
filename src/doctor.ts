@@ -89,7 +89,11 @@ function profileChecks(config: Config, root: string): Check[] {
 function runCheck(config: Config, root: string): Check[] {
   const { model_command, model_resume, notify } = config.run;
   const notifyChecks: Check[] = notify === undefined ? [] : [executable(firstWord(notify), root) ? { name: 'run notify', ok: true, detail: `command ${firstWord(notify)}` } : { name: 'run notify', ok: false, detail: `not on PATH: ${firstWord(notify)}` }];
-  if (model_command === undefined) return notifyChecks;
+  if (model_command === undefined) {
+    const models = Object.entries(config.agents).filter(([, p]) => p.model !== undefined).map(([name]) => name);
+    const missing: Check[] = models.length ? [{ name: 'run model_command', ok: true, warn: true, detail: `not set: werk run, and /werk (which starts werk run --watch), cannot run the model profiles (${models.join(', ')}); only /werk loop can` }] : [];
+    return [...missing, ...notifyChecks];
+  }
   const words = [firstWord(model_command), ...(model_resume ? [firstWord(model_resume)] : [])];
   const missing = [...new Set(words)].filter((w) => !executable(w, root));
   const checks: Check[] = [missing.length ? { name: 'run model_command', ok: false, detail: `not on PATH: ${missing.join(', ')}` } : { name: 'run model_command', ok: true, detail: `command ${words[0]}` }];
