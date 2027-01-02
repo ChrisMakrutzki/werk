@@ -117,6 +117,12 @@ export interface Git {
    * `BaseMovedError` (the base is no longer `gated.base`) or `BaseDivergedError`.
    */
   land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }>;
+  /**
+   * Local mode: the commit `land` made for `gated`, if it is already on the base: a commit in `gated.base..<base>` whose only parent is `gated.base`
+   * and whose tree is that of `gated.head`. Fetches as `fetchBase` does, so a push that reached `origin` first is seen. `undefined` when there is none
+   * or `gated.head` / `gated.base` no longer resolves; git failing otherwise throws.
+   */
+  landed(gated: { head: string; base: string }): Promise<string | undefined>;
   /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
   changedFiles(worktree: string): Promise<string[]>;
   /** Lines changed on the branch, added plus deleted, as `git diff <default>...HEAD --numstat` counts them; binary files count 0. */

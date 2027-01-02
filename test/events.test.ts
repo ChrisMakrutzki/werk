@@ -194,7 +194,8 @@ describe('[run] notify', () => {
     utimesSync(self, later, later);
     await until(() => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
     // Checked while the watcher still runs: exiting would flush too.
-    await until(() => existsSync(join(fixture, 'notified')));
+    // The file exists before `cat` wrote into it: wait for the text.
+    await until(() => existsSync(join(fixture, 'notified')) && readFileSync(join(fixture, 'notified'), 'utf8') !== '');
     assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
     assert.equal(w.exitCode, null, 'still running');
     assert.equal(lock()?.pid, w.pid, 'restarted in place');

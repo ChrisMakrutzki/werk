@@ -141,6 +141,32 @@ describe('merge.via = "local"', () => {
   });
 });
 
+describe('merge.via = "local" after a land whose cleanup failed', () => {
+  beforeEach(() => setup('always'));
+
+  it('finishes with the cleanup only: no rebase, gate or second land', () => {
+    toReady();
+    writeFileSync(join(fixture(), 'remove-fails'), '');
+    assert.notEqual(werk('next', '--only', '7').code, 0);
+    assert.equal(stage(), 'ready-to-merge');
+    assert.equal(lands().length, 1);
+    assert.equal(readFileSync(join(fixture(), 'base'), 'utf8').trim(), 'fixture-land-7');
+    rmSync(join(fixture(), 'remove-fails'));
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'done');
+    assert.equal(lands().length, 1);
+    const entries = log();
+    assert.equal(entries.some((e) => e.kind === 'transition' && e.event === 'behind'), false);
+    assert.equal(entries.filter((e) => e.kind === 'effect' && e.effect === 'land').length, 1);
+    const last = entries.findLastIndex((e) => e.kind === 'transition');
+    assert.equal(entries[last].from, 'ready-to-merge');
+    assert.equal(entries[last].to, 'done');
+    assert.equal(entries[last].event, 'auto-merge');
+    // Effects are journaled before the transition they belong to.
+    assert.deepEqual(entries.slice(0, last).filter((e) => e.kind === 'effect').map((e) => e.effect).slice(-2), ['remove-worktree', 'update-checkout']);
+  });
+});
+
 describe('merge.via = "local" with merge.auto = "never"', () => {
   beforeEach(() => setup('never'));
 

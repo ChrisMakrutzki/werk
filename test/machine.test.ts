@@ -1031,6 +1031,14 @@ rows.push(
     effects: ['land', 'remove-worktree', 'update-checkout'],
   },
   {
+    name: 'local: auto-merge landed → remove worktree, update checkout, done (no land)',
+    config: localCfg,
+    from: job('ready-to-merge', { worktree: '/w' }),
+    event: { type: 'auto-merge', landed: true },
+    to: 'done',
+    effects: ['remove-worktree', 'update-checkout'],
+  },
+  {
     name: 'pr: auto-merge keeps merge',
     config: config({ merge: { via: 'pr' } }),
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
@@ -1106,6 +1114,10 @@ rows.push(
 );
 
 describe('approve and reject', () => {
+  it('auto-merge landed without merge.via = "local" throws', () => {
+    assert.throws(() => transition(job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }), { type: 'auto-merge', landed: true }, config({ merge: { via: 'pr' } })), TransitionError);
+  });
+
   it('approve without a gated commit throws', () => {
     assert.throws(() => transition(job('ready-to-merge', { worktree: '/w' }), { type: 'approve', by: 'alice' }, neverCfg), TransitionError);
   });

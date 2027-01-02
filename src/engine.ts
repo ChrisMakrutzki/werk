@@ -802,10 +802,16 @@ type LandOutcome = 'landed' | 'waiting' | 'behind' | 'diverged';
 /**
  * Local mode: land a job in ready-to-merge that werk merges (`werkMerges`). No PR, no CI checks: the gate is the check, so the gated
  * commit lands when the base is still the one it passed on. `canLand` false reports a job that is ready to land as waiting (one landing per pass).
- * The caller holds the job's lock.
+ * A job whose gated commit is already on the base (a land whose later effect failed) is only cleaned up, even when `canLand` is false: nothing is
+ * rebased, gated or landed again. The caller holds the job's lock.
  */
 async function landLocal(ctx: Ctx, job: Job, canLand: boolean): Promise<LandOutcome> {
   const { git, journal } = ctx;
+  // First: the worktree may already be gone.
+  if (job.gated && (await git.landed(job.gated))) {
+    await advance(ctx, job, { type: 'auto-merge', landed: true });
+    return 'landed';
+  }
   const wt = job.worktree ?? '';
   if (!(await git.containsBase(wt))) return 'behind';
   const tip = await git.baseTip(wt);

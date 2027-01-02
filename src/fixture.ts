@@ -29,6 +29,8 @@
 //   land-wait  marker: `land` refuses with LandWaitError, its trimmed content the reason (a dirty main checkout); changes nothing
 //   diverged  marker: `land` refuses with BaseDivergedError for main (the local base has commits not on origin); changes nothing
 //   push-reject  marker: `land` refuses as a rejected lease would (the remote base moved), whatever the base is
+//   landed/<issue>  written by a successful `land`: `<head> <base> <commit>`; `landed(gated)` returns the commit when the file of the issue in `gated.head` holds the same head and base
+//   remove-fails  marker: `FixtureWorktrees.remove` throws (not on a dry run), as a worktree that cannot be removed after a land
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
@@ -172,6 +174,7 @@ export class FixtureWorktrees implements Worktrees {
     return { path: p };
   }
   async remove(path: string, _branch: string | undefined, opts: RemoveOptions): Promise<string> {
+    if (!opts.dryRun && existsSync(join(this.dir, 'remove-fails'))) throw new Error(`cannot remove ${path}`);
     if (!opts.dryRun) rmSync(path, { recursive: true, force: true });
     return `remove ${path}`;
   }
@@ -223,6 +226,8 @@ export class FixtureGit implements Git {
     const landed = /^fixture-head-(\d+)/.exec(gated.head)?.[1];
     const commit = `fixture-land-${landed ?? 'x'}`;
     writeFileSync(join(this.dir, 'base'), `${commit}\n`);
+    mkdirSync(join(this.dir, 'landed'), { recursive: true });
+    writeFileSync(join(this.dir, 'landed', `${landed ?? 'x'}`), `${gated.head} ${gated.base} ${commit}\n`);
     // The base moves: every other open branch is now behind it.
     const wt = join(this.dir, 'worktrees');
     if (existsSync(wt)) {
@@ -233,6 +238,13 @@ export class FixtureGit implements Git {
       }
     }
     return { commit };
+  }
+  async landed(gated: { head: string; base: string }): Promise<string | undefined> {
+    const issue = /^fixture-head-(\d+)/.exec(gated.head)?.[1];
+    const p = issue ? join(this.dir, 'landed', issue) : '';
+    if (!p || !existsSync(p)) return undefined;
+    const [head, base, commit] = readFileSync(p, 'utf8').trim().split(' ');
+    return head === gated.head && base === gated.base ? commit : undefined;
   }
   async changedFiles(worktree: string): Promise<string[]> {
     // The worktree dir name ends in "-#<issue>" with the default template; the fixture keys by issue.

@@ -797,6 +797,36 @@ describe('LocalGit with merge.via = "local"', () => {
     assert.equal(git(root, 'rev-parse', 'refs/heads/main'), tip);
   });
 
+  it('landed: undefined before the land, the landed commit after it, also with commits on top', async () => {
+    const { root, gated, local } = landing('landed', 'none');
+    assert.equal(await local.landed(gated), undefined);
+    const { commit: landed } = await local.land(gated, 'title\n\nbody');
+    assert.equal(await local.landed(gated), landed);
+    commit(root, 'on-top.txt', 'x\n', 'on top');
+    assert.equal(await local.landed(gated), landed);
+  });
+
+  it('landed: undefined for the same tree on another parent, and for another tree', async () => {
+    const { root, wt, gated, local } = landing('landed-no', 'none');
+    commit(root, 'moved.txt', 'moved\n', 'main moved');
+    const moved = git(root, 'rev-parse', 'main');
+    // A commit with the gated tree whose parent is not the gated base.
+    const tree = git(wt, 'rev-parse', `${gated.head}^{tree}`);
+    const other = git(root, 'commit-tree', tree, '-p', moved, '-m', 'same tree');
+    git(root, 'update-ref', 'refs/heads/main', other);
+    assert.equal(await local.landed(gated), undefined);
+    assert.equal(await local.landed({ head: gated.base, base: gated.base }), undefined, 'a head with another tree');
+    assert.equal(await local.landed({ head: 'f'.repeat(40), base: gated.base }), undefined, 'a head that no longer resolves');
+  });
+
+  it('landed with push main: finds a commit that reached origin but not the local base', async () => {
+    const { root, gated, local } = landing('landed-push', 'main');
+    const { commit: landed } = await local.land(gated, 'title\n\nbody');
+    git(root, 'reset', '-q', '--hard', gated.base);
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), gated.base);
+    assert.equal(await local.landed(gated), landed);
+  });
+
   it('push main: the remote base and the local base both get the new commit', async () => {
     const { origin, root, gated, local } = landing('push', 'main');
     const { commit: landed } = await local.land(gated, 'title\n\nbody');

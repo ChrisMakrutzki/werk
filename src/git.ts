@@ -324,6 +324,25 @@ export class LocalGit implements Git {
     await this.fetchRemote(this.root);
   }
 
+  async landed(gated: { head: string; base: string }): Promise<string | undefined> {
+    await this.fetchBase();
+    let tree: string;
+    try {
+      tree = (await git(this.root, 'rev-parse', '--verify', '-q', `${gated.head}^{tree}`)).trim();
+      await git(this.root, 'rev-parse', '--verify', '-q', `${gated.base}^{commit}`);
+    } catch (e) {
+      // rev-parse --verify -q exits 1 for an object that is gone; anything else is git failing.
+      if ((e as ExecError).code === 1) return undefined;
+      throw e;
+    }
+    const out = await git(this.root, 'log', '--format=%H %P %T', `${gated.base}..${await this.diffBase()}`);
+    for (const line of out.split('\n')) {
+      const [commit, parents, commitTree] = line.trim().split(' ');
+      if (commit && parents === gated.base && commitTree === tree) return commit;
+    }
+    return undefined;
+  }
+
   /** Fetches `origin/<default>` from `cwd` unless the base is purely local; with `push = "main"` a local base that is strictly behind it is moved up. */
   private async fetchRemote(cwd: string): Promise<void> {
     if (!this.remote) return;

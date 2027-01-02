@@ -21,7 +21,8 @@ export type Event =
   | { type: 'closed' }
   /** The issue of a job waiting on a person, before any PR, was closed. */
   | { type: 'issue-closed'; completed: boolean }
-  | { type: 'auto-merge' }
+  /** `landed`: the gated commit is already on the base (a land whose cleanup failed), so only clean up. Local mode only. */
+  | { type: 'auto-merge'; landed?: true }
   /** `merge.push = "main"`: the local base has commits that are not on `origin`, so landing cannot push. */
   | { type: 'diverged'; branch: string }
   | { type: 'checks-failed'; detail: string }
@@ -465,7 +466,8 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       break;
 
     case 'auto-merge':
-      effects.push({ type: local ? 'land' : 'merge' });
+      if (event.landed && !local) throw new TransitionError('auto-merge landed needs merge.via = "local"');
+      if (!event.landed) effects.push({ type: local ? 'land' : 'merge' });
     // falls through: merged by werk, cleaned up as any merge
     case 'merged':
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
