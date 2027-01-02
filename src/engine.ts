@@ -110,6 +110,23 @@ async function prBody(ctx: Ctx, job: Job): Promise<string> {
   return `${text}\n\nwerk: ${ref(ctx, job.issue)} ${(await ctx.source.get(job.issue)).title}`;
 }
 
+/** One line: runs of whitespace and control characters become one space. */
+function oneLine(s: string): string {
+  return s.replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+}
+
+/** The trailer block of a landed commit (`git interpret-trailers` format): the issue, the gated head, the agent reviewers that approved and, when `werk approve` released this gated commit, the approver. Agents never get `Reviewed-by:`, which names a person. */
+export function landTrailers(config: Config, job: Job): string {
+  const lines = [`Werk-Issue: ${issueRef(config.source, job.issue)}`, `Werk-Gate: pass ${job.gated!.head}`];
+  for (const r of config.reviewers) {
+    if (!r.agent || job.review.verdicts[r.name] !== 'approve') continue;
+    const profile = reviewerProfile(r, job.intake);
+    lines.push(`Werk-Agent-Reviewed-by: ${r.name} (${oneLine(profileFor(config, profile).model ?? profile)})`);
+  }
+  if (job.approval && job.approval.head === job.gated!.head) lines.push(`Approved-by: ${oneLine(job.approval.by)}`);
+  return lines.join('\n');
+}
+
 /** Whether the base is fetched from a remote: not with a local merge that pushes nothing. */
 function fetchesBase(ctx: Pick<Ctx, 'config'>): boolean {
   return ctx.config.merge.via !== 'local' || ctx.config.merge.push === 'main';
@@ -159,10 +176,10 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
     case 'file-issue':
       return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
-      return ctx.proposals.merge(job.pr!.number, job.gated!.head);
+      return ctx.proposals.merge(job.pr!.number, job.gated!.head, `${await prBody(ctx, job)}\n\n${landTrailers(ctx.config, job)}`);
     case 'land': {
       // One landing at a time per repo, whichever process runs it.
-      const message = `${job.prText!.pr_title}\n\n${await prBody(ctx, job)}`;
+      const message = `${job.prText!.pr_title}\n\n${await prBody(ctx, job)}\n\n${landTrailers(ctx.config, job)}`;
       const { commit } = await withPidLock(join(ctx.root, '.werk', 'state', 'land.lock'), 30_000, 'another werk process is landing a job', () => ctx.git.land(job.gated!, message));
       return { branch: await ctx.git.defaultBranch(), commit };
     }

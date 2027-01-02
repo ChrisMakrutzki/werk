@@ -509,7 +509,7 @@ describe('waiting and limits', () => {
     const ready = (n: number, pr: number, risk: 'low' | 'high' = 'low') => {
       mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
       write(join(state, `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n), mergeHolds: [],
+        issue: n, stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`), gated: gatedFor(n), mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk, flags: [] },
         pr: { number: pr, url: `fixture://pr/${pr}` }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -576,7 +576,7 @@ describe('waiting and limits', () => {
     const state = join(root, '.werk', 'state');
     mkdirSync(join(fixture(), 'worktrees', 'w#60'), { recursive: true });
     write(join(state, '60.json'), {
-      issue: 60, stage: 'ready-to-merge', branch: 'fix/w-#60', worktree: join(fixture(), 'worktrees', 'w#60'),
+      issue: 60, stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: 'fix/w-#60', worktree: join(fixture(), 'worktrees', 'w#60'),
       intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
       pr: { number: 6000, url: 'fixture://pr/6000' }, counters: { gate_attempts: 0, review_rounds: 0 },
       review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -682,6 +682,10 @@ describe('waiting and limits', () => {
         assert.equal(prState(72), 'merged');
         const gated = JSON.parse(readFileSync(join(root, '.werk', 'state', '72.json'), 'utf8')).gated.head;
         assert.deepEqual(merges(), [`${7000 + 72} ${gated}`]);
+        const body = JSON.parse(readFileSync(join(prs, `${7000 + 72}.json`), 'utf8')).merge_body as string;
+        assert.match(body, /^B\.\n\nCloses #72\n\nWerk-Issue: #72\n/);
+        const parsed = spawnSync('git', ['interpret-trailers', '--parse'], { input: body, encoding: 'utf8' }).stdout;
+        assert.equal(parsed, `Werk-Issue: #72\nWerk-Gate: pass ${gated}\nWerk-Agent-Reviewed-by: code (m-fast)\n`);
       } finally {
         reset(72);
       }
@@ -696,6 +700,7 @@ describe('waiting and limits', () => {
       try {
         ok('next');
         assert.equal(prState(73), 'open');
+        assert.equal(JSON.parse(readFileSync(join(prs, `${7000 + 73}.json`), 'utf8')).merge_body, undefined);
         assert.deepEqual(merges(), [`${7000 + 73} ${old.head}`]);
         assert.equal(stage(73), 'gate');
         assert.ok(transitions(73).includes('ready-to-merge > gate on behind'));
@@ -1004,7 +1009,7 @@ describe('waiting and limits', () => {
     const state = join(root, '.werk', 'state');
     mkdirSync(join(fixture(), 'worktrees', 'w#61'), { recursive: true });
     write(join(state, '61.json'), {
-      issue: 61, stage: 'ready-to-merge', branch: 'fix/w-#61', worktree: join(fixture(), 'worktrees', 'w#61'),
+      issue: 61, stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: 'fix/w-#61', worktree: join(fixture(), 'worktrees', 'w#61'),
       intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
       pr: { number: 6100, url: 'fixture://pr/6100' }, counters: { gate_attempts: 0, review_rounds: 0 },
       review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},
@@ -1025,7 +1030,7 @@ describe('waiting and limits', () => {
       const state = join(root, '.werk', 'state');
       mkdirSync(join(fixture(), 'worktrees', `w#${n}`), { recursive: true });
       write(join(state, `${n}.json`), {
-        issue: n, stage: 'ready-to-merge', branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`),
+        issue: n, stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/w-#${n}`, worktree: join(fixture(), 'worktrees', `w#${n}`),
         intake: { verdict: 'accept', type: 'fix', slug: 'w', risk: 'low', flags: [] },
         pr: { number: 7000 + n, url: `fixture://pr/${7000 + n}` }, counters: { gate_attempts: 0, review_rounds: 0 },
         review: { verdicts: { code: 'approve' }, pending: null }, sessions: {},

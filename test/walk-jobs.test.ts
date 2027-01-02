@@ -210,7 +210,7 @@ describe('limits.awaiting_review', () => {
       addIssue(n, 'ready_to_merge');
       write(join(fixture(), 'prs', `${n}00.json`), { number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'pending' });
       write(join(root, '.werk', 'state', `${n}.json`), {
-        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: join(fixture(), 'worktrees', `w-#${n}`), pr: { number: n * 100, url: 'u' },
+        ...newJob(n), stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/x-#${n}`, worktree: join(fixture(), 'worktrees', `w-#${n}`), pr: { number: n * 100, url: 'u' },
         intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'high', flags: [] },
       });
     }

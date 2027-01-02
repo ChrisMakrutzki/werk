@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, EffectError, findingAddressed, findingEntry, makeCtx, next, resume, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
+import { type Action, advance, EffectError, landTrailers, findingAddressed, findingEntry, makeCtx, next, resume, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
 import { UnsafeGitConfigError } from '../src/git.js';
 import type { Event } from '../src/machine.js';
 import type { Routine } from '../src/routines.js';
@@ -233,7 +233,7 @@ describe('one auto-merge per next pass', () => {
       writeFileSync(join(root, 'fixture', 'issues', `${n}.json`), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
       writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' }));
       ctx.store.save({
-        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
+        ...newJob(n), stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
         gated: { head: `fixture-head-${n}`, base: 'tip' }, mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] },
       });
@@ -259,7 +259,7 @@ describe('limits.awaiting_review', () => {
       writeFileSync(join(root, 'fixture', 'issues', `${n}.json`), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
       writeFileSync(join(root, 'fixture', 'prs', `${n}00.json`), JSON.stringify({ number: n * 100, branch: `fix/x-#${n}`, title: 't', body: 'b', draft: false, state, checks: 'pending' }));
       ctx.store.save({
-        ...newJob(n), stage: 'ready-to-merge', branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
+        ...newJob(n), stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: `fix/x-#${n}`, worktree: wt, pr: { number: n * 100, url: 'u' },
         gated: { head: `fixture-head-${n}`, base: 'tip' }, mergeHolds: [],
         intake: { verdict: 'accept', type: 'fix', slug: 'x', risk, flags: [] },
       });
@@ -312,7 +312,7 @@ describe('a refusal to run git', () => {
     const wt = join(root, 'fixture', 'worktrees', 'w-#7');
     mkdirSync(wt, { recursive: true });
     writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
-    ctx.store.save({ ...newJob(7), stage: 'ready-to-merge', branch: 'fix/x-#7', worktree: wt, pr: { number: 700, url: 'u' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
+    ctx.store.save({ ...newJob(7), stage: 'ready-to-merge', prText: { pr_title: 'T', pr_body: 'B.' }, branch: 'fix/x-#7', worktree: wt, pr: { number: 700, url: 'u' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
     ctx.proposals.prState = async () => {
       throw new UnsafeGitConfigError(wt, ['core.fsmonitor (/repo/.git/config)']);
     };
@@ -440,5 +440,47 @@ describe('advance failures say whether the job was saved', () => {
     const { ctx, job } = await inReview();
     ctx.proposals.markReady = () => Promise.reject(new UsageError('nope'));
     await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof UsageError && e.message === 'nope');
+  });
+});
+
+describe('landTrailers', () => {
+  const job = (over: Partial<Job> = {}): Job => ({
+    ...newJob(7),
+    intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] },
+    gated: { head: 'h1', base: 'b1' } as Job['gated'],
+    review: { verdicts: { code: 'approve' }, pending: null },
+    ...over,
+  });
+  const lines = (c: ReturnType<typeof config>, j: Job) => landTrailers(c, j).split('\n');
+
+  it('names the issue as werk prints it: #n, or W-n with the files source', () => {
+    assert.deepEqual(lines(config(), job()), ['Werk-Issue: #7', 'Werk-Gate: pass h1', 'Werk-Agent-Reviewed-by: code (m-fast)']);
+    assert.equal(lines(config({ source: { kind: 'files' } }), job())[0], 'Werk-Issue: W-7');
+  });
+
+  it('names the high-risk profile when intake rated the job high', () => {
+    const j = job({ intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'high', flags: [] } });
+    assert.equal(lines(config(), j)[2], 'Werk-Agent-Reviewed-by: code (m-balanced)');
+  });
+
+  it('leaves out check reviewers, changes, no verdict and reviewers gone from the config; lists advisory ones in config order', () => {
+    const c = config({
+      reviewers: [{ name: 'code', agent: 'fast' }, { name: 'lint', check: 'true' }, { name: 'ux', agent: 'balanced', mode: 'advisory' }, { name: 'security', agent: 'strong' }, { name: 'docs', agent: 'fast', mode: 'advisory' }],
+    });
+    const j = job({ review: { verdicts: { docs: 'approve', ux: 'approve', lint: 'approve', security: 'changes', gone: 'approve', code: 'approve' }, pending: null } });
+    assert.deepEqual(lines(c, j).slice(2), ['Werk-Agent-Reviewed-by: code (m-fast)', 'Werk-Agent-Reviewed-by: ux (m-balanced)', 'Werk-Agent-Reviewed-by: docs (m-fast)']);
+  });
+
+  it('shows the profile name for a command profile', () => {
+    const c = config({ agents: { fast: { command: 'x {prompt_file} {result_file}' }, balanced: { model: 'm-balanced' }, strong: { model: 'm-strong' } } });
+    assert.equal(lines(c, job())[2], 'Werk-Agent-Reviewed-by: code (fast)');
+  });
+
+  it('adds Approved-by only for an approval of the gated head, on one line', () => {
+    assert.equal(lines(config(), job({ approval: { by: 'Ada', head: 'h1' } })).at(-1), 'Approved-by: Ada');
+    assert.equal(lines(config(), job({ approval: { by: 'Ada', head: 'old' } })).some((l) => l.startsWith('Approved-by')), false);
+    const multi = lines(config(), job({ approval: { by: ' Ada\r\n Reviewed-by: Eve\t', head: 'h1' } }));
+    assert.equal(multi.at(-1), 'Approved-by: Ada Reviewed-by: Eve');
+    assert.equal(multi.length, 4);
   });
 });
