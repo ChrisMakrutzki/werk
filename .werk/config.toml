@@ -35,6 +35,8 @@ approval = "none"                    # none | human: wait for the card in approv
 should = "file"                      # approving reviewers' should findings become follow-up issues
 
 [merge]
+via = "local"                        # no PRs: werk lands the gated branch as one commit on main
+push = "main"                        # then pushes that commit to origin
 auto = "always"                      # never: people merge; always: werk squash-merges once reviewers approve and CI passes;
                                      # low-risk: as always, but only PRs intake rated risk = "low"
 checks_timeout = "2h"                # when werk merges: pending CI checks this long hand the PR to a person
