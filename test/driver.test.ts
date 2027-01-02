@@ -72,7 +72,7 @@ describe('driver lock', () => {
     plant({ pid });
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, new RegExp(`^took over the driver lock of werk run \\(pid ${pid}\\) since .*, not running$`, 'm'));
+    assert.match(r.err, new RegExp(`^\\d\\d:\\d\\d:\\d\\d {2}werk {2,}took over the driver lock of werk run \\(pid ${pid}\\) since .*, not running$`, 'm'));
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(lock(), undefined);
   });
@@ -111,7 +111,7 @@ describe('driver lock', () => {
     assert.match(werk('driver', 'status').out, /^a session driver since .*, stale\n$/);
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, /^took over the driver lock of a session driver since .*, stale$/m);
+    assert.match(r.err, /^\d\d:\d\d:\d\d {2}werk {2,}took over the driver lock of a session driver since .*, stale$/m);
     assert.equal(lock(), undefined);
   });
 

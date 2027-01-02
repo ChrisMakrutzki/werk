@@ -89,7 +89,7 @@ describe('werk run --watch', () => {
     const times = readFileSync(join(root, 'gate-times'), 'utf8').trim().split('\n').map(Number);
     assert.equal(times.length, 2);
     assert.ok(times[1]! - times[0]! >= 250, `backed off ${times[1]! - times[0]!}ms`);
-    assert.match(w.err(), /#7 gate: trying again in 300ms/);
+    assert.match(w.err(), /#7 +gate +trying again in 300ms/);
     w.child.kill('SIGTERM');
     assert.equal(await w.exited, 143);
   });
@@ -101,7 +101,7 @@ describe('werk run --watch', () => {
     chmodSync(join(root, 'bin', 'werk'), 0o755);
     addIssue(7);
     const w = watcher();
-    await until('the gate failed', () => /#7 gate: trying again/.test(w.err()));
+    await until('the gate failed', () => /#7 +gate +trying again/.test(w.err()));
     assert.equal(werk('drop', '7').code, 0);
     await new Promise((r) => setTimeout(r, 800));
     const seen = lock()!.seen;
@@ -122,7 +122,7 @@ describe('werk run --watch', () => {
     await new Promise((r) => setTimeout(r, 500));
     assert.equal(w.err().match(/the config does not load/g)!.length, 1, 'said once');
     writeFileSync(file, good.replace('concurrency = 2', 'concurrency = 1'));
-    await until('config reloaded', () => /^config reloaded$/m.test(w.err()));
+    await until('config reloaded', () => /^\d\d:\d\d:\d\d {2}werk {2,}config reloaded$/m.test(w.err()));
     addIssue(7);
     await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
     w.child.kill('SIGTERM');
@@ -161,7 +161,7 @@ describe('werk run --watch', () => {
     await until('a first pass', () => lock()!.seen !== started);
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
-    await until('the restart', () => /^werk changed on disk, restarting$/m.test(err));
+    await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
     await new Promise((r) => setTimeout(r, 800));
     assert.equal(w.exitCode, null, 'still running');
     assert.deepEqual([lock()?.mode, lock()?.pid, lock()?.started], ['watch', w.pid, started]);
@@ -203,7 +203,7 @@ describe('werk run --watch', () => {
     await until('#7 building', () => existsSync(join(fixture, 'building-7')));
     const p = werk('driver', 'pause');
     assert.equal(p.code, 0, p.err);
-    await until('the watcher paused', () => /^paused: claiming nothing new; jobs in flight go on$/m.test(w.err()), 5_000);
+    await until('the watcher paused', () => /^\d\d:\d\d:\d\d {2}werk {2,}paused: claiming nothing new; jobs in flight go on$/m.test(w.err()), 5_000);
     assert.match(werk('driver', 'status').out, /^werk run --watch \(pid \d+\) since .*, paused\n/);
     addIssue(8);
     writeFileSync(join(fixture, 'go-7'), '');
@@ -211,7 +211,7 @@ describe('werk run --watch', () => {
     await new Promise((r) => setTimeout(r, 600));
     assert.equal(stage(8), undefined, '#8 not claimed while paused');
     assert.equal(werk('driver', 'resume').code, 0);
-    await until('the watcher resumed', () => /^resumed: claiming again$/m.test(w.err()), 5_000);
+    await until('the watcher resumed', () => /^\d\d:\d\d:\d\d {2}werk {2,}resumed: claiming again$/m.test(w.err()), 5_000);
     await until('#8 building', () => existsSync(join(fixture, 'building-8')));
     writeFileSync(join(fixture, 'go-8'), '');
     await until('#8 ready to merge', () => stage(8) === 'ready-to-merge');
@@ -237,7 +237,7 @@ describe('werk run --watch', () => {
     assert.equal(await exited, 0, err);
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(stage(8), undefined, '#8 not claimed while paused');
-    assert.match(err, /^paused: claiming nothing new; jobs in flight go on$/m);
+    assert.match(err, /^\d\d:\d\d:\d\d {2}werk {2,}paused: claiming nothing new; jobs in flight go on$/m);
     assert.equal(lock(), undefined);
     assert.equal(werk('driver', 'resume').code, 2, 'no live driver; the pause ended with the run');
     const again = werk('run');
@@ -267,7 +267,7 @@ describe('werk run --watch', () => {
     const s = werk('driver', 'stop');
     assert.equal(s.code, 0, s.err);
     assert.match(s.out, /^stopping werk run --watch \(pid \d+\) since .*: it starts nothing more, waits for what runs, then exits\n$/);
-    await until('the watcher stopping', () => /^stopping: starting nothing more, waiting for what runs$/m.test(w.err()), 5_000);
+    await until('the watcher stopping', () => /^\d\d:\d\d:\d\d {2}werk {2,}stopping: starting nothing more, waiting for what runs$/m.test(w.err()), 5_000);
     assert.match(werk('driver', 'status').out, /, stopping\n/);
     await new Promise((r) => setTimeout(r, 400));
     assert.equal(w.child.exitCode, null, 'waits for the build');
@@ -288,10 +288,10 @@ describe('werk run --watch', () => {
     const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
     await until('the lock', () => lock()?.mode === 'watch');
     assert.equal(werk('driver', 'pause').code, 0);
-    await until('paused', () => /^paused: /m.test(err), 5_000);
+    await until('paused', () => /^\d\d:\d\d:\d\d {2}werk {2,}paused: /m.test(err), 5_000);
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
-    await until('the restart', () => /^werk changed on disk, restarting$/m.test(err));
+    await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
     addIssue(7);
     await new Promise((r) => setTimeout(r, 800));
     assert.equal(lock()?.paused, true);
@@ -308,7 +308,7 @@ describe('werk run --watch', () => {
     addIssue(7);
     const w = watcher();
     await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
-    assert.match(w.err(), /#7 gate: trying again/);
+    assert.match(w.err(), /#7 +gate +trying again/);
     assert.equal(werk('driver', 'stop').code, 0);
     assert.equal(await w.exited, 0, w.err());
   });

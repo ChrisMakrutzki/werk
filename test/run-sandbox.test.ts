@@ -120,7 +120,7 @@ describe('werk run, sandboxed profiles', () => {
       assert.equal(agents.length, 2, 'build and review');
       for (const c of agents) assert.deepEqual([c[0], c[3], c[4], c[5], c[6], c[7]], ['exec', '-w', wt, name(7), 'sh', '-c']);
       assert.equal(stubLines(), stubs.length, 'every stub call is a container call');
-      assert.match(r.err, /#7 build: started \(model m-x\)/);
+      assert.match(r.err, /#7 +build +started \(model m-x\)/);
     });
 
     it('without model_command is a usage error: nothing started, no container call', () => {
@@ -165,7 +165,7 @@ describe('werk run, sandboxed profiles', () => {
       assert.ok(deleted().includes(name(7)), `the job container is removed: ${JSON.stringify(deleted())}`);
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
       assert.match(readFileSync(join(root, '.werk', 'state', 'live', '7', 'build.log'), 'utf8'), /werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
-      assert.match(r.err, /#7 build: stopped \(stall\)/);
+      assert.match(r.err, /#7 +build +stopped \(stall\)/);
     });
   });
 

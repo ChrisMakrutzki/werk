@@ -31,7 +31,7 @@ describe('werk run, sandboxed profiles', () => {
       const r = sh(a);
       assert.equal(r.code, 0, r.err);
       assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'gate' });
-      assert.match(r.err, /#7 build: started \(model m-x\)/);
+      assert.match(r.err, /#7 +build +started \(model m-x\)/);
       assert.equal(stage(7), 'gate');
       const wt = worktree(7);
       const stubs = execs().filter((c) => c.at(-1)!.startsWith('stub-claude '));
@@ -68,7 +68,7 @@ describe('werk run, sandboxed profiles', () => {
       const first = sh(ux);
       assert.equal(first.code, 0, first.err);
       assert.deepEqual(JSON.parse(first.out), { issue: 7, stage: 'review', waiting_for: ['code'] });
-      assert.match(first.err, /#7 review \(ux\): started \(model m-x\)/);
+      assert.match(first.err, /#7 +review \(ux\) +started \(model m-x\)/);
       const second = sh(code);
       assert.equal(second.code, 0, second.err);
       assert.deepEqual(JSON.parse(second.out), { issue: 7, stage: 'ready-to-merge' });
@@ -99,7 +99,7 @@ describe('werk run, sandboxed profiles', () => {
       const r = sh(only(7, 'build'));
       assert.equal(r.code, 0, r.err);
       assert.deepEqual(JSON.parse(r.out), { issue: 7, stage: 'gate' });
-      assert.match(r.err, /#7 build: result rejected, starting again/);
+      assert.match(r.err, /#7 +build +result rejected, starting again/);
       const [first, again] = claudeCalls('build');
       assert.equal(first!.mode, 'new');
       assert.equal(again!.mode, 'resume');
