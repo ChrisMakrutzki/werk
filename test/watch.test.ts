@@ -88,6 +88,56 @@ describe('werk run --watch', () => {
     assert.equal(await w.exited, 0, w.err());
     assert.equal(stage(7), 'done');
     assert.equal(stage(8), undefined, 'only #7');
+    assert.match(w.err(), /werk {2,}watching: \d+ ready, \d+ in progress, only #7 · checks every 200ms/);
+  });
+
+  it('says it is watching and goes idle once, across several wakes', async () => {
+    setup(config('stub', FAST));
+    const w = watcher();
+    const idle = /werk {2,}idle: nothing ready; next check \d\d:\d\d, or at once on a new issue$/gm;
+    await until('the idle line', () => idle.test(w.err()));
+    const start = w.err().match(/^\d\d:\d\d:\d\d {2}werk {2,}watching: 0 ready, 0 in progress · checks every 200ms and on each change in .+$/gm);
+    assert.equal(start?.length, 1, w.err());
+    assert.ok(w.err().search(/watching:/) < w.err().search(/idle:/));
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(w.err().match(idle)?.length, 1, w.err());
+    w.child.kill('SIGTERM');
+    await w.exited;
+  });
+
+  it('a job ends an idle spell silently, and the next idle gets one new line', async () => {
+    setup(config('stub', FAST));
+    const w = watcher();
+    const idle = /werk {2,}idle: nothing ready/g;
+    const count = () => w.err().match(idle)?.length ?? 0;
+    await until('the first idle line', () => count() === 1);
+    addIssue(7);
+    await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
+    await until('the second idle line', () => count() === 2);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(count(), 2, w.err());
+    const err = w.err();
+    const first = err.search(/#7 /);
+    assert.ok(first >= 0);
+    const lines = [...err.matchAll(/idle: nothing ready/g)].map((m) => m.index!);
+    assert.ok(lines[0]! < first && lines[1]! > err.lastIndexOf('#7 '), err);
+    w.child.kill('SIGTERM');
+    await w.exited;
+  });
+
+  it('says idle: paused while paused, and the ready form again on resume', async () => {
+    setup(config('stub', FAST));
+    const w = watcher();
+    await until('the idle line', () => /idle: nothing ready/.test(w.err()));
+    assert.equal(werk('driver', 'pause').code, 0);
+    const paused = /werk {2,}idle: paused; werk driver resume to claim again$/gm;
+    await until('the paused idle line', () => paused.test(w.err()));
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(w.err().match(paused)?.length, 1, w.err());
+    assert.equal(werk('driver', 'resume').code, 0);
+    await until('the ready form again', () => (w.err().match(/idle: nothing ready/g)?.length ?? 0) === 2);
+    w.child.kill('SIGTERM');
+    await w.exited;
   });
 
   it('tries a failing exec action again after a backoff, not in a tight loop, and the job goes on once it passes', async () => {

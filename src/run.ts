@@ -10,7 +10,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, type FSWatcher, lstatSync, mkdirSync, statSync, watch as fsWatch, writeSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentInJobContainer, buildSandbox, type Config, ConfigError, loadConfig } from './config.js';
 import * as engine from './engine.js';
@@ -828,6 +828,25 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
       warnWerk(`not watching ${issueDir} (${(e as Error).message}); new issues start within [run] poll`);
     }
   }
+  /** What the watcher said when it went idle, until something ends the spell: one line per spell and form. */
+  let idle: 'ready' | 'paused' | null = null;
+  /** Whether the issue folder is watched, and how the lines name it. */
+  const watchedDir = issueWatcher && issueDir !== undefined ? (() => { const rel = relative(ctx.root, issueDir); return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel : issueDir; })() : undefined;
+  if (watching) {
+    let ready = '?';
+    try {
+      ready = String((await ctx.source.ready()).length);
+    } catch {
+      // A board that does not answer: the first pass's `next` handles it.
+    }
+    let inProgress = '?';
+    try {
+      inProgress = String(engine.status(ctx).length);
+    } catch {
+      // Same: not the start line's business.
+    }
+    sayWerk(`watching: ${ready} ready, ${inProgress} in progress${only !== undefined ? `, only ${ref(only)}` : ''} · checks every ${seconds(ctx.config.run.poll)}${watchedDir !== undefined ? ` and on each change in ${watchedDir}` : ''}`);
+  }
   /** Failed actions (and a failed `next`, key `next`): how often in a row, and when to try again. */
   const failures = new Map<string, { count: number; at: number }>();
   function backOff(k: string, line: { subject: string; stage?: string; role?: StageRole; text?: string }): void {
@@ -1158,6 +1177,7 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
         start(a);
       }
       if (stopped()) break;
+      if (running.size || reported || stops.size) idle = null;
       if (once) {
         while (running.size && !stopped()) await waitOne();
         break;
@@ -1169,6 +1189,18 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
           await restartIfChanged();
           // A backed-off action `next` no longer hands out (its job was dropped or moved on) waits for nothing.
           for (const k of failures.keys()) if (k !== 'next' && !actions.some((x) => key(x) === k)) failures.delete(k);
+          if (failures.size === 0) {
+            const form = asked.paused ? 'paused' : 'ready';
+            if (idle !== form) {
+              idle = form;
+              if (form === 'paused') sayWerk('idle: paused; werk driver resume to claim again');
+              else {
+                const at = new Date(Date.now() + ctx.config.run.poll);
+                const hhmm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+                sayWerk(`idle: nothing ready; next check ${hhmm}${issueWatcher ? ', or at once on a new issue' : ''}`);
+              }
+            }
+          }
           const retry = Math.min(...[...failures.values()].map((f) => f.at).filter((at) => at > Date.now()));
           await wakeAfter(Math.min(ctx.config.run.poll, retry - Date.now()));
           if (!stopped()) reloadConfig();
