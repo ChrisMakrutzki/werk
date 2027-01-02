@@ -225,11 +225,12 @@ describe('werk run --watch', () => {
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
     await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
-    await new Promise((r) => setTimeout(r, 800));
+    // The re-executed process handles SIGTERM only once it runs its loop, which goes idle at once.
+    await until('the restarted watcher idle', () => /idle: nothing ready/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
     assert.equal(w.exitCode, null, 'still running');
     assert.deepEqual([lock()?.mode, lock()?.pid, lock()?.started], ['watch', w.pid, started]);
     addIssue(7);
-    await until('#7 ready to merge', () => stage(7) === 'ready-to-merge');
+    await until('#7 ready to merge', () => stage(7) === 'ready-to-merge', 60_000);
     w.kill('SIGTERM');
     assert.equal(await exited, 143);
     assert.equal(lock(), undefined);
@@ -355,6 +356,8 @@ describe('werk run --watch', () => {
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
     await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
+    // The re-executed process handles SIGTERM only once it runs its loop, which says it is idle: paused.
+    await until('the restarted watcher idle', () => /idle: paused/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
     addIssue(7);
     await new Promise((r) => setTimeout(r, 800));
     assert.equal(lock()?.paused, true);

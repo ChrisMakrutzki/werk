@@ -198,7 +198,8 @@ describe('[run] notify', () => {
     assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
     assert.equal(w.exitCode, null, 'still running');
     assert.equal(lock()?.pid, w.pid, 'restarted in place');
-    await new Promise((r) => setTimeout(r, 800));
+    // The re-executed process handles SIGTERM only once it runs its loop, which goes idle at once; booting node can be slow on a loaded machine.
+    await until(() => /idle: nothing ready/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
     w.kill('SIGTERM');
     assert.equal(await exited, 143);
   });
