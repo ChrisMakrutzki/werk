@@ -8,6 +8,8 @@ import { basename, dirname, join } from 'node:path';
 import { afterEach, beforeEach } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { repoSlug } from '../src/config.js';
+import type { DriverLock } from '../src/driver.js';
+import type { DriverLogEntry } from '../src/events.js';
 import { type JournalEntry } from '../src/journal.js';
 
 export const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -299,6 +301,57 @@ export const journal = (): JournalEntry[] =>
 
 export const stubCalls = (name: string) => (existsSync(stubLog) ? readFileSync(stubLog, 'utf8').split('\n').filter((l) => l === name).length : 0);
 export const worktree = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; worktree: string }[]).find((j) => j.issue === n)!.worktree;
+/** The driver lock, or undefined while it is missing (or being rewritten). */
+export function driverLock(): DriverLock | undefined {
+  try {
+    return JSON.parse(readFileSync(join(root, '.werk', 'state', 'driver.json'), 'utf8')) as DriverLock;
+  } catch {
+    return undefined;
+  }
+}
+
+function driverLog(): DriverLogEntry[] {
+  try {
+    return readFileSync(join(root, '.werk', 'state', 'driver.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as DriverLogEntry);
+  } catch {
+    return [];
+  }
+}
+
+async function poll(what: string, ok: () => boolean, ms: number): Promise<void> {
+  for (const end = Date.now() + ms; !ok(); ) {
+    if (Date.now() > end) assert.fail(`timed out waiting for ${what}\ndriver log tail:\n${driverLog().slice(-6).map((e) => JSON.stringify(e)).join('\n')}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+/** Waits until the watcher `pid` that re-executed itself is up: a `started` note after its last `restarting` note, then a lock `seen` later than it (only a loop pass writes that, after the signal handlers exist). */
+export async function untilRestarted(pid: number, ms = 60_000): Promise<void> {
+  const startedAfterRestart = (): string | undefined => {
+    const log = driverLog();
+    const at = log.findLastIndex((e) => e.pid === pid && e.note === 'restarting');
+    return at < 0 ? undefined : log.slice(at + 1).find((e) => e.pid === pid && e.note === 'started')?.at;
+  };
+  await poll(`watcher ${pid} to start again after restarting, and pass once`, () => {
+    const at = startedAfterRestart();
+    const seen = driverLock()?.seen;
+    return at !== undefined && seen !== undefined && seen > at;
+  }, ms);
+}
+
+/** Waits until the lock's `seen` took `passes` distinct values later than `since` (an ISO time): that many passes of the loop. */
+export async function untilPasses(since: string, passes: number, ms = 60_000): Promise<void> {
+  const seen = new Set<string>();
+  await poll(`${passes} passes after ${since}`, () => {
+    const s = driverLock()?.seen;
+    if (s !== undefined && s > since) seen.add(s);
+    return seen.size >= passes;
+  }, ms);
+}
+
 export const stage = (n: number) => (JSON.parse(werk('--json', 'status', '--all').out) as { issue: number; stage: string }[]).find((j) => j.issue === n)?.stage;
 
 export const mark = (name: string) => writeFileSync(join(fixture, name), '');

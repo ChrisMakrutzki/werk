@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, wri
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import type { DriverLock } from '../src/driver.js';
-import { addIssue, CLI, config, env, fixture, mark, procs, registerHooks, root, setup, stage, stubCalls, werk } from './run-harness.js';
+import { addIssue, CLI, config, env, fixture, mark, procs, registerHooks, root, setup, stage, stubCalls, untilPasses, untilRestarted, werk } from './run-harness.js';
 
 registerHooks();
 
@@ -225,8 +225,7 @@ describe('werk run --watch', () => {
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
     await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
-    // The re-executed process handles SIGTERM only once it runs its loop, which goes idle at once.
-    await until('the restarted watcher idle', () => /idle: nothing ready/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
+    await untilRestarted(w.pid!);
     assert.equal(w.exitCode, null, 'still running');
     assert.deepEqual([lock()?.mode, lock()?.pid, lock()?.started], ['watch', w.pid, started]);
     addIssue(7);
@@ -356,10 +355,10 @@ describe('werk run --watch', () => {
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
     await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
-    // The re-executed process handles SIGTERM only once it runs its loop, which says it is idle: paused.
-    await until('the restarted watcher idle', () => /idle: paused/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
+    await untilRestarted(w.pid!);
     addIssue(7);
-    await new Promise((r) => setTimeout(r, 800));
+    // The first pass may have begun its `next` before the issue existed; the second began after.
+    await untilPasses(new Date().toISOString(), 2);
     assert.equal(lock()?.paused, true);
     assert.equal(stage(7), undefined, 'claims nothing after the restart');
     w.kill('SIGTERM');

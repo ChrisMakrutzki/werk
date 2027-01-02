@@ -9,7 +9,7 @@ import type { DriverLock } from '../src/driver.js';
 import { driverEvent, EVENT_KINDS, type EventContext, journalEvent, type WerkEvent } from '../src/events.js';
 import type { JournalEntry } from '../src/journal.js';
 import { newJob } from '../src/types.js';
-import { addIssue, CLI, config, env, fixture, procs, registerHooks, root, setup, stage, werk } from './run-harness.js';
+import { addIssue, CLI, config, env, fixture, procs, registerHooks, root, setup, stage, untilRestarted, werk } from './run-harness.js';
 
 const AT = '2027-01-02T10:04:00.000Z';
 const files: EventContext = {
@@ -198,8 +198,7 @@ describe('[run] notify', () => {
     assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
     assert.equal(w.exitCode, null, 'still running');
     assert.equal(lock()?.pid, w.pid, 'restarted in place');
-    // The re-executed process handles SIGTERM only once it runs its loop, which goes idle at once; booting node can be slow on a loaded machine.
-    await until(() => /idle: nothing ready/.test(err.slice(err.indexOf('werk changed on disk, restarting'))), 60_000);
+    await untilRestarted(w.pid!);
     w.kill('SIGTERM');
     assert.equal(await exited, 143);
   });
