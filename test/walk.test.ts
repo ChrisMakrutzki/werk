@@ -645,8 +645,11 @@ describe('waiting and limits', () => {
       rmSync(join(fixture(), 'base'), { force: true });
       rmSync(join(fixture(), 'behind'), { recursive: true, force: true });
       rmSync(join(fixture(), 'heads'), { recursive: true, force: true });
+      rmSync(join(fixture(), 'pr-heads'), { recursive: true, force: true });
+      rmSync(join(fixture(), 'merges.log'), { force: true });
       for (const n of ns) ok('drop', String(n));
     };
+    const merges = () => (existsSync(join(fixture(), 'merges.log')) ? readFileSync(join(fixture(), 'merges.log'), 'utf8').split('\n').filter(Boolean) : []);
     beforeEach(() => writeFileSync(join(root, '.werk', 'config.local.toml'), '[merge]\nauto = "always"\n'));
 
     it('two gated jobs: one next merges one, the other is rebased and gated, then merges', () => {
@@ -668,6 +671,50 @@ describe('waiting and limits', () => {
         assert.equal(stage(other), 'done');
       } finally {
         reset(70, 71);
+      }
+    });
+
+    it('merges exactly the gated head, and records it', () => {
+      addIssue(10, 'in_progress');
+      setupJob(72, gatedFor(72));
+      try {
+        ok('next');
+        assert.equal(prState(72), 'merged');
+        const gated = JSON.parse(readFileSync(join(root, '.werk', 'state', '72.json'), 'utf8')).gated.head;
+        assert.deepEqual(merges(), [`${7000 + 72} ${gated}`]);
+      } finally {
+        reset(72);
+      }
+    });
+
+    it('a PR head that moved after the gate refuses the merge: rebased, gated again, journaled once', () => {
+      addIssue(10, 'in_progress');
+      const old = gatedFor(73);
+      setupJob(73, old);
+      mkdirSync(join(fixture(), 'pr-heads'), { recursive: true });
+      writeFileSync(join(fixture(), 'pr-heads', '73'), 'someone-elses-head\n');
+      try {
+        ok('next');
+        assert.equal(prState(73), 'open');
+        assert.deepEqual(merges(), [`${7000 + 73} ${old.head}`]);
+        assert.equal(stage(73), 'gate');
+        assert.ok(transitions(73).includes('ready-to-merge > gate on behind'));
+        const refused = (ok('log', '73') as any[]).filter((e) => e.kind === 'merge-refused');
+        assert.equal(refused.length, 1);
+        assert.equal(refused[0].head, 'someone-elses-head');
+        assert.equal(refused[0].gated, old.head);
+        assert.equal(refused[0].pr, 7000 + 73);
+        assert.ok(spawnSync(process.execPath, [CLI, '-C', root, 'log', '73'], { encoding: 'utf8' }).stdout.includes(`merge refused: the PR head is someone-elses-head, the gate passed on ${old.head}`));
+        ok('next');
+        assert.equal((ok('log', '73') as any[]).filter((e) => e.kind === 'merge-refused').length, 1);
+        assert.equal(ok('gate', '73').stage, 'ready-to-merge');
+        assert.equal(existsSync(join(fixture(), 'pr-heads', '73')), false);
+        ok('next');
+        assert.equal(prState(73), 'merged');
+        assert.equal(stage(73), 'done');
+        assert.match(merges().at(-1)!, new RegExp(`^${7000 + 73} fixture-head-73-rebased-`));
+      } finally {
+        reset(73);
       }
     });
 

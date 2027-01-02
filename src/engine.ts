@@ -13,7 +13,7 @@ import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, TransitionError, transition, unposted } from './machine.js';
-import type { Forge, Source, Worktrees } from './ports.js';
+import { MergeRefusedError, type Forge, type Source, type Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, routineProfile, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
@@ -141,7 +141,7 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
     case 'file-issue':
       return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
-      return ctx.forge.merge(job.pr!.number);
+      return ctx.forge.merge(job.pr!.number, job.gated!.head);
     case 'remove-sandbox':
       for (const w of await removeJobSandbox(ctx.root, { issue: n })) console.error(`werk: warning: ${ref(ctx, n)}: ${w}`);
       return;
@@ -809,7 +809,18 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
         const e = event;
         await store.withLock({ issue: job.issue }, async () => {
           const current = store.get(job.issue)!;
-          await advance(ctx, current, e);
+          try {
+            await advance(ctx, current, e);
+          } catch (err) {
+            // `merge` is the first effect of auto-merge: nothing ran and nothing was saved, so the job is still in ready-to-merge.
+            const refusal = err instanceof EffectError ? err.cause : undefined;
+            if (e.type !== 'auto-merge' || !(refusal instanceof MergeRefusedError)) throw err;
+            const entry = { kind: 'merge-refused' as const, pr: current.pr!.number, head: refusal.head, gated: refusal.expected };
+            const last = ctx.journal.last({ issue: job.issue }, 'merge-refused');
+            if (last?.pr !== entry.pr || last.head !== entry.head || last.gated !== entry.gated) ctx.journal.append({ issue: job.issue }, entry);
+            behind.push(current);
+            return;
+          }
           if (e.type === 'auto-merge') merged = true;
         });
       }

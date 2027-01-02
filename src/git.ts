@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { type ExecError, GH_RETRY_DELAYS_MS, type RetryOptions, type RunOptions, run, runRetried } from './exec.js';
-import type { Forge, PrState, RemoveOptions, Worktrees } from './ports.js';
+import { MergeRefusedError, type Forge, type PrState, type RemoveOptions, type Worktrees } from './ports.js';
 
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
 
@@ -175,8 +175,15 @@ export class GitHubForge implements Forge {
     return { state: 'passing', detail: `${checks.length} checks passed` };
   }
 
-  async merge(pr: number): Promise<void> {
-    await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false']);
+  async merge(pr: number, expectedHead: string): Promise<void> {
+    try {
+      await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false', '--match-head-commit', expectedHead]);
+    } catch (e) {
+      // Compare heads rather than gh's message: a refusal is the PR head not being the gated one.
+      const head = await ghJson<{ headRefOid: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefOid']).then((r) => r.headRefOid, () => expectedHead);
+      if (head !== expectedHead) throw new MergeRefusedError(head, expectedHead);
+      throw e;
+    }
     // The local branch belongs to the worktree, which cleanup removes; the remote branch goes here.
     const { headRefName } = await ghJson<{ headRefName: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefName']);
     await git(this.root, 'push', 'origin', '--delete', headRefName).catch(() => undefined);
