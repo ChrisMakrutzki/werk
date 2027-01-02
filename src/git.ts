@@ -539,7 +539,6 @@ export class LocalGit implements Git {
   }
 }
 
-/** Pull requests via gh; the branch goes up with git. `root` is the main checkout, `git` supplies the default branch. */
 /** Classify `gh pr checks --json name,bucket` entries. `cancelled` is `merge.cancelled_checks`. */
 export function summarizeChecks(
   checks: { name: string; bucket: string }[],
@@ -557,6 +556,7 @@ export function summarizeChecks(
   return { state: 'passing', detail: `${ran} checks passed; cancelled: ${cancelledNames.join(', ')}` };
 }
 
+/** Pull requests via gh; the branch goes up with git. `root` is the main checkout, `git` supplies the default branch. */
 export class GitHubProposals implements Proposals {
   constructor(
     private root: string,
