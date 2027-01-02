@@ -37,6 +37,14 @@ describe('StateStore.remove', () => {
   });
 });
 
+describe('StateStore.all', () => {
+  it('names the file of a state file that does not parse', () => {
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'state', '7.json'), '{not json');
+    assert.throws(() => new StateStore(root).all(), /7\.json: /);
+  });
+});
+
 describe('StateStore: subjects', () => {
   const state = () => join(root, '.werk', 'state');
 

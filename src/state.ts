@@ -81,7 +81,12 @@ export class StateStore {
 
   get(issue: number): Job | undefined {
     const f = this.file(issue);
-    return existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')) as Job) : undefined;
+    if (!existsSync(f)) return undefined;
+    try {
+      return JSON.parse(readFileSync(f, 'utf8')) as Job;
+    } catch (e) {
+      throw new Error(`${f}: ${e instanceof Error ? e.message : String(e)}`);
+    }
   }
 
   all(): Job[] {

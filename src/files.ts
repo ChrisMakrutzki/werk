@@ -411,13 +411,20 @@ export class FilesSource implements Source {
   }
 
   /**
-   * Writes a new issue file under the number allocation lock: one above the highest number of an issue file, a log, a job in `.werk/state/` and the PR of such a job (a finished job's number is never reused). Without `body` the file ends
+   * Writes a new issue file under the number allocation lock: one above the highest number of an issue file, a log, a job in `.werk/state/` and the PR of such a job (a finished job's number is never reused). A `.werk/state/<n>.json` that cannot be read (not JSON, or no numeric `issue`) stops the allocation with an error naming the file, so its number is never handed out again. Without `body` the file ends
    * with the title line and a blank line. Labels must already fit a flow list (no `,`, `[`, `]`, quotes or newlines).
    */
   async create(title: string, opts: { status: Status | 'backlog'; labels: string[]; author: string; body?: string }): Promise<{ number: number; path: string }> {
     mkdirSync(join(this.lock, '..'), { recursive: true });
     return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
-      const jobs = new StateStore(this.root).allReadable();
+      const store = new StateStore(this.root);
+      const jobs = readdirSync(join(this.root, '.werk', 'state'))
+        .filter((f) => /^\d+\.json$/.test(f))
+        .map((f) => {
+          const job = store.get(Number(f.slice(0, -5)));
+          if (typeof job?.issue !== 'number') throw new Error(`${join(this.root, '.werk', 'state', f)}: no numeric "issue"`);
+          return job;
+        });
       const n = Math.max(0, ...this.numbers(), ...jobs.map((j) => j.issue), ...jobs.flatMap((j) => (j.pr ? [j.pr.number] : []))) + 1;
       const one = oneLineTitle(title);
       const { body } = opts;

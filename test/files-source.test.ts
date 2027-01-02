@@ -1,7 +1,7 @@
 // The files issue source on a temp directory: .werk/issues/<n>-<slug>.md written by people, <n>.log.md written by werk.
 
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
@@ -296,6 +296,26 @@ describe('create', () => {
     assert.equal((await src.create('A', { status: 'backlog', labels: [], author: 'u' })).number, 3);
     state(5, { stage: 'done', pr: { number: 11, url: 'u' } });
     assert.equal(await src.fileIssue('B', 'b'), 12);
+  });
+
+  it('stops on a state file that does not parse, naming it, and allocates again once it is fixed', async () => {
+    put('1-a.md', issueText('ready'));
+    const dir = join(root, '.werk', 'state');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '4.json'), '{not json');
+    await assert.rejects(src.create('A', { status: 'backlog', labels: [], author: 'u' }), /4\.json/);
+    assert.deepEqual(readdirSync(join(root, '.werk', 'issues')).filter((f) => f.endsWith('.md')), ['1-a.md']);
+    assert.equal(existsSync(join(dir, 'issues.lock')), false);
+    rmSync(join(dir, '4.json'));
+    assert.equal((await src.create('A', { status: 'backlog', labels: [], author: 'u' })).number, 2);
+  });
+
+  it('stops on a state file without a numeric issue, naming it', async () => {
+    const dir = join(root, '.werk', 'state');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '3.json'), '{"stage":"done"}');
+    await assert.rejects(src.create('A', { status: 'backlog', labels: [], author: 'u' }), /3\.json/);
+    assert.deepEqual(readdirSync(join(root, '.werk', 'issues')).filter((f) => f.endsWith('.md')), []);
   });
 
   it('starts at 1 with an empty state directory', async () => {
