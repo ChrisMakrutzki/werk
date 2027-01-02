@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { repoSlug, sandboxImage } from '../src/config.js';
 import { orphanedNetworks } from '../src/doctor.js';
 import { StateStore } from '../src/state.js';
-import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, hostPortsWarning, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyLogPath, readyJobContainer, removeJobSandbox, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, startLockPath, unsafeMarkerPath, verifyDir, volumeName } from '../src/sandbox.js';
+import { claudeConfigDir, containerName, DEFAULT_ALLOW, effectiveAllow, envFileContent, envFilePath, ensureOwnDir, hostPortsText, hostPortsWarning, commandExecArgs, execArgs, jobRunArgs, networkName, oneShotArgs, oneShotName, parseProbe, planSandboxBuild, proxyLogPath, readyJobContainer, removeJobSandbox, SandboxRefusal, SHIPPED_SANDBOX, startJobContainer, startLockPath, unsafeMarkerPath, verifyDir, volumeName } from '../src/sandbox.js';
 import { config } from './helpers.js';
 
 const CLI = fileURLToPath(new URL('../src/cli.js', import.meta.url));
@@ -440,6 +440,17 @@ describe('names and paths by subject', () => {
   it('says a routine in the host-port warning, and an issue as before', () => {
     assert.match(hostPortsWarning({ issue: 12 }), /^werk: warning: #12: host ports are reachable/);
     assert.match(hostPortsWarning({ routine: 'deps' }), /^werk: warning: routine deps: host ports are reachable/);
+  });
+
+  it('builds the warning line from the shared text', () => {
+    const listeners = [{ command: 'node', pid: 1, ports: [5173] }];
+    for (const [subject, label] of [[{ issue: 12 }, '#12'], [{ routine: 'deps' }, 'routine deps']] as const) {
+      for (const l of [[], listeners]) assert.equal(hostPortsWarning(subject, l), `werk: warning: ${label}: ${hostPortsText(l)}`);
+    }
+    for (const text of [hostPortsText(), hostPortsText(listeners)]) {
+      assert.ok(text.startsWith('host ports are reachable from the sandbox'));
+      assert.ok(!text.includes('werk: warning'));
+    }
   });
 });
 

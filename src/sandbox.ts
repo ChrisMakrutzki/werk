@@ -542,12 +542,15 @@ export async function hostListeners(env: NodeJS.ProcessEnv): Promise<{ ok: true;
   }
 }
 
-/** The line printed, and appended to the action's log, when host ports answered the probe; it names the listeners when there are any. */
-export const hostPortsWarning = (subject: Subject, listeners: Listener[] = []): string =>
+/** The host-ports message without a prefix; it names the listeners when there are any. `hostPortsWarning` and the stderr line in `werk run` both build on it. */
+export const hostPortsText = (listeners: Listener[] = []): string =>
   listeners.length
-    ? `werk: warning: ${subjectLabel(subject, { kind: 'github-project' })}: host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see docs/reference.md "Network"`
-    : `werk: warning: ${subjectLabel(subject, { kind: 'github-project' })}: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"`;
+    ? `host ports are reachable from the sandbox; listening on all interfaces: ${listeners.flatMap((l) => l.ports.map((p) => `${l.command}:${p}`)).join(', ')}; bind them to 127.0.0.1, see docs/reference.md "Network"`
+    : 'host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"';
 
+/** The line appended to the action's log when host ports answered the probe: `hostPortsText` behind `werk: warning: <label>: `. */
+export const hostPortsWarning = (subject: Subject, listeners: Listener[] = []): string =>
+  `werk: warning: ${subjectLabel(subject, { kind: 'github-project' })}: ${hostPortsText(listeners)}`;
 
 export type State = 'running' | 'stopped' | 'none';
 

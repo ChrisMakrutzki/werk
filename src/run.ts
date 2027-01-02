@@ -28,7 +28,7 @@ import type { JournalEntry } from './journal.js';
 import { clean, eventSession, formatLine, LineSplitter, LoopCounter, parseEvent, readable, resultUsage, toolCalls } from './stream.js';
 import type { Usage } from './usage.js';
 import { logKey } from './views/model.js';
-import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostListeners, hostPortsWarning, MovedOn, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
+import { closeAllProxies, containerBin, containerName, envFilePath, execArgs, ForeignNetwork, hostListeners, hostPortsText, hostPortsWarning, MovedOn, oneShotName, prepareOneShot, removeJobSandbox, removeOneShot, startJobContainer } from './sandbox.js';
 
 export const CHECKS_INTERVAL_MS = 5 * 60_000;
 
@@ -498,10 +498,10 @@ export function createRunner(ctx: Ctx, hooks: Hooks, handlers: Handlers = (s) =>
       if (hostOpen && !hostWarned.has(subjectKey(a.subject))) {
         hostWarned.add(subjectKey(a.subject));
         const found = await hostListeners(process.env);
-        const line = hostPortsWarning(a.subject, found.ok ? found.listeners : []);
-        warnSubject(labelOf(ctx, a.subject), line.replace(/^werk: warning: .*?: host ports/, 'host ports'));
+        const listeners = found.ok ? found.listeners : [];
+        warnSubject(labelOf(ctx, a.subject), hostPortsText(listeners));
         try {
-          appendNoFollow(log, `${line}\n`);
+          appendNoFollow(log, `${hostPortsWarning(a.subject, listeners)}\n`);
         } catch {
           // the log is a courtesy
         }
