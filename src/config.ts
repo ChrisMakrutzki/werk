@@ -270,6 +270,12 @@ export const Config = z
         max_backoff: Duration.default(30 * 60e3),
         /** `werk run`: a shell command run with the events that need a person (`werk events --needs-you`), one per line on stdin and joined in $WERK_EVENTS. */
         notify: z.string().min(1).optional(),
+        /**
+         * `werk driver start`: a shell command, run with `/bin/sh -c` in the main checkout, that starts the watcher instead of werk's own
+         * detached start. `{command}` is replaced by the shell-quoted watcher command line, which `$WERK_COMMAND` holds too. It must exit
+         * once it has started the watcher. Meant for `.werk/config.local.toml`; `werk run` ignores it.
+         */
+        launch: z.string().min(1).optional(),
         /** How long `werk run` collects events that need a person before it runs `notify` once with all of them. */
         notify_batch: Duration.default(60e3),
         /** Removed key: only here to say so. */

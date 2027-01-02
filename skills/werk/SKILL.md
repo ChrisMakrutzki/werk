@@ -9,7 +9,7 @@ With the argument `loop` (`/werk loop`, `/werk loop 42`), read [`LOOP.md`](LOOP.
 
 Otherwise you are the **console** of werk. The watcher, `werk run --watch` in its own terminal, works the pipeline: it claims ready issues, starts the agents, runs the gate and merges. This chat starts it, tells the user what it does, asks the user what a job needs of them, and steers it with `werk` commands. Every fact you tell the user comes from a `werk` command run just now, so the chat's memory of jobs is only a hint; every change goes through a `werk` command.
 
-Harness specifics (starting the watcher outside Rex, hearing its events) live in a file per harness. Read the one for yours before step 1: [`CLAUDE-CODE.md`](CLAUDE-CODE.md), its "The console" part, for Claude Code. Without one: the generic way named in each step.
+Harness specifics (hearing the watcher's events) live in a file per harness. Read the one for yours before step 1: [`CLAUDE-CODE.md`](CLAUDE-CODE.md), its "The console" part, for Claude Code. Without one: the generic way named in each step.
 
 ## Start
 
@@ -18,15 +18,10 @@ Harness specifics (starting the watcher outside Rex, hearing its events) live in
    - `driver` is live with another mode: tell the user which driver works the project (the `werk driver status` line) and stop here. werk allows one driver per project.
    - No live driver: go to step 2.
 2. **Start the watcher.** Run `werk doctor` first: without a `run model_command` row the watcher cannot run model agents, so offer `/werk loop` and stop. Fix failing rows with the user.
-   - In Rex (`$REX_BLOCK` set) with the rex-crew skill: start it as a rex-crew service beside the chat: `rex do <rex-crew>/scripts/spawn.lua service=true name="werk watch" cwd=<project root> command="werk run --watch" split=right` (add ` --only <issue>` to the command for an issue). When doctor has no `run notify` row, offer to add the line below to `.werk/config.local.toml` (gitignored, so only this person gets it), and add it once they agree; the watcher reloads its config, so no restart. It wakes this chat with the events that need the user:
-     ```toml
-     [run]
-     notify = 'rex do ~/.claude/skills/rex-crew/scripts/send.lua to="$REX_CREW_OWNER" text="$WERK_EVENTS"'
-     ```
-   - Elsewhere: the harness file says how; generic: `nohup werk -C <root> run --watch >> <root>/.werk/state/watch.log 2>&1 &`, detached from this chat so it outlives it.
-   - The start is done when `werk driver status` shows `werk run --watch` with a fresh `seen` (it writes the lock within seconds; a missing lock after 30 s means it failed: show the user its pane or `watch.log`).
+   - Run `werk driver start` (`werk driver start --only <issue>` for `/werk <issue>`). It starts `werk run --watch` so it outlives this chat (or through the person's `[run] launch`), waits until the watcher holds the driver lock and prints the driver line.
+   - Exit 0: the start is done, and its line is the driver line. Exit 1: show the user its message, which names where the watcher's output is. Exit 2: a driver took the lock meanwhile; go back to step 1.
 3. **The picture.** Rebuild it from werk, never from the chat: `werk driver status`, `werk status --json` and `werk events --needs-you --since <the driver's started>`. Tell the user the driver line, one line per job (issue, stage, PR link, `waiting_for`), then each event that still needs them: one whose job is still at the stage the event names. This is done when every job of `werk status` has its line. Do the same on "status?", after a compaction, and in a new chat.
-4. **Hear events.** In Rex with `notify` set, the events reach you as messages starting `werk:`; do nothing between them. Otherwise, per the harness file; generic: run `werk --json events --wait --needs-you --since <at>` in the foreground, with `<at>` the `at` of the last event you handled (the first time: the driver's `started` from `werk driver status --json`). It prints each event as a JSON line (`at`, `text`, `issue`); handle them, and run it again with the last one's `at`.
+4. **Hear events.** When doctor showed a `run notify` row, the person's notify command is meant to bring the events into this chat: ask once whether events reach this chat (they arrive as messages starting `werk:`), and if they do, do nothing between them. If not, or without `notify`, listen per the harness file; generic: run `werk --json events --wait --needs-you --since <at>` in the foreground, with `<at>` the `at` of the last event you handled (the first time: the driver's `started` from `werk driver status --json`). It prints each event as a JSON line (`at`, `text`, `issue`); handle them, and run it again with the last one's `at`.
 
 ## Events
 
@@ -51,4 +46,4 @@ What the user says in chat, and the command it becomes. Run it, then tell the us
 | status?, what runs? | step 3 |
 | why is W-12 stuck? | `werk status --json` (`waiting_for`, reason) and `werk log <id>` |
 
-The watcher runs on when this chat ends; only "stop" ends it. In Rex, rex-crew tells this chat once when the watcher's terminal exits.
+The watcher runs on when this chat ends; only "stop" ends it.

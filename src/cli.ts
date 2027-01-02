@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -43,6 +43,8 @@ Commands:
                                            holds the driver lock, and refuses while another driver works the project
   driver status|claim [--force]|release    the driver lock (.werk/state/driver.json): who drives the project, since when, last seen;
                                            claim/release: for a session driver (/werk loop) at the start and end of its loop; --force replaces a live holder
+  driver start [--only <issue>]            start werk run --watch so it outlives this command (output in .werk/state/watch.log, or through [run] launch),
+                                           wait until it holds the driver lock, print its status line; refuses while another driver works the project
   events [--follow | --wait] [--since <duration|time>] [--needs-you]
                                            what a person watching cares about, one line each: claims, jobs that need you (with what to run),
                                            PRs ready, merges, the driver's own life; --follow: keep printing; --wait: wait for the next, print it, exit;
@@ -401,7 +403,7 @@ async function main(argv: string[]): Promise<number> {
       case 'events':
         return await eventsCommand(ctx, { follow: values.follow ?? false, wait: values.wait ?? false, needsYou: values['needs-you'] ?? false, ...(values.since !== undefined ? { since: cutoffArg(values.since, ctx) } : {}) }, json);
       case 'driver':
-        return await driverCommand(ctx, positionals, { force: values.force ?? false, now: values.now ?? false }, json);
+        return await driverCommand(ctx, positionals, { force: values.force ?? false, now: values.now ?? false, only: onlyArg(values.only) }, json);
       case 'next': {
         const other = otherDriver(ctx.store);
         if (other && other.mode !== 'session') throw new UsageError(`${describeDriver(other, (n) => issueRef(ctx.config.source, n))} drives this project; run one driver per project at a time`);
@@ -610,16 +612,61 @@ async function eventsCommand(ctx: engine.Ctx, opts: { follow: boolean; wait: boo
   }
 }
 
-const DRIVER_USAGE = 'usage: werk driver status|claim [--force]|release|pause|resume|stop [--now]';
+const DRIVER_USAGE = 'usage: werk driver status|claim [--force]|release|start [--only <issue>]|pause|resume|stop [--now]';
 
-/** `werk driver status|claim|release|pause|resume|stop`. */
-async function driverCommand(ctx: engine.Ctx, positionals: string[], opts: { force: boolean; now: boolean }, json: boolean): Promise<number> {
+/** `werk driver start`: `werk run --watch` detached (or through `[run] launch`), then waits until it holds the driver lock. */
+async function driverStart(ctx: engine.Ctx, only: number | undefined, json: boolean): Promise<number> {
+  const ref = (n: number) => issueRef(ctx.config.source, n);
+  const other = otherDriver(ctx.store);
+  if (other) throw new UsageError(`${describeDriver(other, ref)} drives this project; run one driver per project at a time`);
+  const began = Date.now();
+  const argv = [process.execPath, process.argv[1]!, '-C', ctx.root, 'run', '--watch', ...(only !== undefined ? ['--only', String(only)] : [])];
+  const command = argv.map(engine.shellQuote).join(' ');
+  const { launch } = ctx.config.run;
+  const log = join(ctx.store.dir, 'watch.log');
+  if (launch === undefined) {
+    mkdirSync(ctx.store.dir, { recursive: true });
+    const fd = openSync(log, 'a');
+    try {
+      const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: ['ignore', fd, fd], cwd: ctx.root });
+      child.unref();
+    } finally {
+      closeSync(fd);
+    }
+  } else {
+    const child = spawn('/bin/sh', ['-c', launch.replaceAll('{command}', () => command)], { cwd: ctx.root, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, WERK_COMMAND: command } });
+    let stderr = '';
+    child.stderr.on('data', (d: Buffer) => { stderr += d.toString(); });
+    const status = await new Promise<string>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('exit', (code, signal) => resolve(code === 0 ? '' : String(code ?? signal)));
+    });
+    child.stderr.destroy();
+    if (status !== '') throw new Error(`[run] launch exited ${status}${stderr.trim() ? `: ${stderr.trim()}` : ''}`);
+  }
+  const wait = Number(process.env.WERK_TEST_START_WAIT_MS) > 0 ? Number(process.env.WERK_TEST_START_WAIT_MS) : 30_000;
+  for (const deadline = Date.now() + wait; ; ) {
+    const lock = readDriver(ctx.store);
+    if (lock && lock.mode === 'watch' && driverLive(lock) && Date.parse(lock.started) >= began - 1000) {
+      if (json) console.log(JSON.stringify({ driver: { ...lock, live: true } }, null, 2));
+      else console.log(describeDriver(lock, ref));
+      return 0;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  throw new Error(`the watcher did not take the driver lock within ${wait % 1000 === 0 ? `${wait / 1000} s` : `${wait} ms`}; its output is ${launch === undefined ? `in ${log}` : 'wherever [run] launch sends it'}`);
+}
+
+/** `werk driver status|claim|release|start|pause|resume|stop`. */
+async function driverCommand(ctx: engine.Ctx, positionals: string[], opts: { force: boolean; now: boolean; only: number | undefined }, json: boolean): Promise<number> {
   const ref = (n: number) => issueRef(ctx.config.source, n);
   const { force, now } = opts;
   const sub = positionals[1];
-  if (positionals.length > 2 || !['status', 'claim', 'release', 'pause', 'resume', 'stop'].includes(sub ?? '')) throw new UsageError(DRIVER_USAGE);
+  if (positionals.length > 2 || !['status', 'claim', 'release', 'start', 'pause', 'resume', 'stop'].includes(sub ?? '')) throw new UsageError(DRIVER_USAGE);
   if (force && sub !== 'claim') throw new UsageError('--force goes with werk driver claim');
   if (now && sub !== 'stop') throw new UsageError('--now goes with werk driver stop');
+  if (sub === 'start') return await driverStart(ctx, opts.only, json);
   const say = (out: Record<string, unknown>, text: string) => console.log(json ? JSON.stringify(out, null, 2) : text);
   if (sub === 'pause' || sub === 'resume' || sub === 'stop') {
     const lock = readDriver(ctx.store);

@@ -136,7 +136,7 @@ describe('driver lock', () => {
     for (const args of [['driver'], ['driver', 'halt'], ['driver', 'status', '--force'], ['driver', 'claim', 'x'], ['driver', 'pause', '--now']]) {
       const r = werk(...args);
       assert.equal(r.code, 2, args.join(' '));
-      assert.match(r.err, /usage: werk driver status\|claim \[--force\]\|release\|pause\|resume\|stop \[--now\]|--force goes with werk driver claim|--now goes with werk driver stop/);
+      assert.match(r.err, /usage: werk driver status\|claim \[--force\]\|release\|start \[--only <issue>\]\|pause\|resume\|stop \[--now\]|--force goes with werk driver claim|--now goes with werk driver stop/);
     }
   });
 
