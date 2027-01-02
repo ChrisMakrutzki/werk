@@ -2,13 +2,14 @@
 
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import type { DriverLock } from '../src/driver.js';
 import { driverEvent, EVENT_KINDS, type EventContext, journalEvent, type WerkEvent } from '../src/events.js';
 import type { JournalEntry } from '../src/journal.js';
 import { newJob } from '../src/types.js';
-import { addIssue, CLI, config, env, fixture, procs, registerHooks, root, setup, werk } from './run-harness.js';
+import { addIssue, CLI, config, env, fixture, procs, registerHooks, root, setup, stage, werk } from './run-harness.js';
 
 const AT = '2027-01-02T10:04:00.000Z';
 const files: EventContext = {
@@ -162,6 +163,39 @@ describe('[run] notify', () => {
     assert.equal(existsSync(join(fixture, 'go-8')), false, '#8 still builds: the watcher never idled');
     w.kill('SIGTERM');
     await exited;
+  });
+
+  it('a watcher that restarts itself in place sends its pending events first', async () => {
+    setup(config('stub', `[run]\npoll = "200ms"\nmax_backoff = "300ms"\nnotify = 'cat >> "$FIXTURE/notified"'\nnotify_batch = "1h"\n`));
+    const lock = () => {
+      const f = join(root, '.werk', 'state', 'driver.json');
+      return existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')) as DriverLock) : undefined;
+    };
+    const self = join(root, 'self.js');
+    writeFileSync(self, '');
+    const w = spawn(process.execPath, [CLI, '-C', root, 'run', '--watch'], { env: { ...env(), WERK_TEST_SELF_FILE: self }, stdio: ['ignore', 'ignore', 'pipe'] });
+    procs.push(w);
+    let err = '';
+    w.stderr.on('data', (d) => (err += d));
+    const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
+    await until(() => lock()?.mode === 'watch');
+    const started = lock()!.started;
+    await until(() => lock()!.seen !== started);
+    addIssue(7);
+    await until(() => stage(7) === 'ready-to-merge');
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(existsSync(join(fixture, 'notified')), false, 'the 1h batch holds the event');
+    const later = new Date(Date.now() + 5000);
+    utimesSync(self, later, later);
+    await until(() => /^werk changed on disk, restarting$/m.test(err));
+    // Checked while the watcher still runs: exiting would flush too.
+    await until(() => existsSync(join(fixture, 'notified')));
+    assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
+    assert.equal(w.exitCode, null, 'still running');
+    assert.equal(lock()?.pid, w.pid, 'restarted in place');
+    await new Promise((r) => setTimeout(r, 800));
+    w.kill('SIGTERM');
+    assert.equal(await exited, 143);
   });
 
   it('a failing notify only warns', () => {
