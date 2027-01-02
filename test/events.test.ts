@@ -5,11 +5,10 @@ import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import type { DriverLock } from '../src/driver.js';
 import { driverEvent, EVENT_KINDS, type EventContext, journalEvent, type WerkEvent } from '../src/events.js';
 import type { JournalEntry } from '../src/journal.js';
 import { newJob } from '../src/types.js';
-import { addIssue, CLI, config, env, fixture, procs, registerHooks, root, setup, stage, untilRestarted, werk } from './run-harness.js';
+import { addIssue, CLI, config, driverLock, env, fixture, procs, registerHooks, root, setup, stage, untilRestarted, werk } from './run-harness.js';
 
 const AT = '2027-01-02T10:04:00.000Z';
 const files: EventContext = {
@@ -172,10 +171,6 @@ describe('[run] notify', () => {
 
   it('a watcher that restarts itself in place sends its pending events first', async () => {
     setup(config('stub', `[run]\npoll = "200ms"\nmax_backoff = "300ms"\nnotify = 'cat >> "$FIXTURE/notified"'\nnotify_batch = "1h"\n`));
-    const lock = () => {
-      const f = join(root, '.werk', 'state', 'driver.json');
-      return existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')) as DriverLock) : undefined;
-    };
     const self = join(root, 'self.js');
     writeFileSync(self, '');
     const w = spawn(process.execPath, [CLI, '-C', root, 'run', '--watch'], { env: { ...env(), WERK_TEST_SELF_FILE: self }, stdio: ['ignore', 'ignore', 'pipe'] });
@@ -183,9 +178,9 @@ describe('[run] notify', () => {
     let err = '';
     w.stderr.on('data', (d) => (err += d));
     const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
-    await until(() => lock()?.mode === 'watch');
-    const started = lock()!.started;
-    await until(() => lock()!.seen !== started);
+    await until(() => driverLock()?.mode === 'watch');
+    const started = driverLock()!.started;
+    await until(() => driverLock()!.seen !== started);
     addIssue(7);
     await until(() => stage(7) === 'ready-to-merge');
     await new Promise((r) => setTimeout(r, 600));
@@ -198,7 +193,7 @@ describe('[run] notify', () => {
     await until(() => existsSync(join(fixture, 'notified')) && readFileSync(join(fixture, 'notified'), 'utf8') !== '');
     assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
     assert.equal(w.exitCode, null, 'still running');
-    assert.equal(lock()?.pid, w.pid, 'restarted in place');
+    assert.equal(driverLock()?.pid, w.pid, 'restarted in place');
     await untilRestarted(w.pid!);
     w.kill('SIGTERM');
     assert.equal(await exited, 143);

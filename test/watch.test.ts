@@ -6,16 +6,11 @@ import { type ChildProcess, spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import type { DriverLock } from '../src/driver.js';
-import { addIssue, CLI, config, env, fixture, mark, procs, registerHooks, root, setup, stage, stubCalls, untilPasses, untilRestarted, werk } from './run-harness.js';
+import { addIssue, CLI, config, driverLock, env, fixture, mark, procs, registerHooks, root, setup, stage, stubCalls, untilPasses, untilRestarted, werk } from './run-harness.js';
 
 registerHooks();
 
 const FAST = '[run]\npoll = "200ms"\nmax_backoff = "300ms"\n';
-const lock = (): DriverLock | undefined => {
-  const f = join(root, '.werk', 'state', 'driver.json');
-  return existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')) as DriverLock) : undefined;
-};
 
 /** Starts `werk run --watch` with these arguments; `err()` is its stderr so far. */
 function watcher(...args: string[]) {
@@ -40,7 +35,7 @@ describe('werk run --watch', () => {
   it('stays up when idle, picks up an issue that turns ready, goes idle again, and exits 143 on SIGTERM', async () => {
     setup(config('stub', FAST));
     const w = watcher();
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     await new Promise((r) => setTimeout(r, 700));
     assert.equal(w.child.exitCode, null, 'still up with nothing to do');
     assert.match(werk('driver', 'status').out, /^werk run --watch \(pid \d+\) since /);
@@ -53,13 +48,13 @@ describe('werk run --watch', () => {
     assert.equal(await w.exited, 143);
     assert.match(w.out(), /^#7 ready-to-merge/m);
     assert.match(w.out(), /^#8 ready-to-merge/m);
-    assert.equal(lock(), undefined);
+    assert.equal(driverLock(), undefined);
   });
 
   it('starts a new issue at once when the source folder changes, long before the poll', async () => {
     setup(config('stub', '[run]\npoll = "1h"\n'));
     const w = watcher();
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     await new Promise((r) => setTimeout(r, 300));
     addIssue(7);
     await until('#7 claimed', () => stage(7) !== undefined, 10_000);
@@ -71,7 +66,7 @@ describe('werk run --watch', () => {
     setup(config('stub', '[run]\npoll = "1h"\n').replace('kind = "fixture"\ndir = "fixture"', 'kind = "files"'));
     assert.equal(existsSync(join(root, '.werk', 'issues')), false);
     const w = watcher();
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     await new Promise((r) => setTimeout(r, 300));
     assert.doesNotMatch(w.err(), /not watching/);
     assert.equal(werk('issue', 'new', 'First issue', '--ready', '--no-edit').code, 0);
@@ -167,9 +162,9 @@ describe('werk run --watch', () => {
     await until('the gate failed', () => /#7 +gate +trying again/.test(w.err()));
     assert.equal(werk('drop', '7').code, 0);
     await new Promise((r) => setTimeout(r, 800));
-    const seen = lock()!.seen;
+    const seen = driverLock()!.seen;
     await new Promise((r) => setTimeout(r, 1000));
-    assert.equal(lock()!.seen, seen, 'no pass while idle: it waits for the poll');
+    assert.equal(driverLock()!.seen, seen, 'no pass while idle: it waits for the poll');
     w.child.kill('SIGTERM');
     await w.exited;
   });
@@ -177,7 +172,7 @@ describe('werk run --watch', () => {
   it('reloads an edited config, and keeps the last one while an edit does not load', async () => {
     setup(config('stub', FAST));
     const w = watcher();
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     const file = join(root, '.werk', 'config.toml');
     const good = readFileSync(file, 'utf8');
     writeFileSync(file, `${good}\nnot toml [[\n`);
@@ -195,7 +190,7 @@ describe('werk run --watch', () => {
   it('keeps the last routines while a routine file does not load, and still exits on SIGTERM', async () => {
     setup(config('stub', FAST));
     const w = watcher();
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     mkdirSync(join(root, '.werk', 'routines'), { recursive: true });
     writeFileSync(join(root, '.werk', 'routines', 'half.md'), '---\nevery: 7d\nagent: nope\n---\nhalf written\n');
     await until('a warning', () => /the config does not load, keeping the last one: routines are invalid/.test(w.err()));
@@ -218,21 +213,21 @@ describe('werk run --watch', () => {
     let err = '';
     w.stderr.on('data', (d) => (err += d));
     const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
-    await until('the lock', () => lock()?.mode === 'watch');
-    const started = lock()!.started;
+    await until('the lock', () => driverLock()?.mode === 'watch');
+    const started = driverLock()!.started;
     // The lock comes before the loop notes werk's mtime; the first pass's `seen` comes after.
-    await until('a first pass', () => lock()!.seen !== started);
+    await until('a first pass', () => driverLock()!.seen !== started);
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
     await until('the restart', () => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
     await untilRestarted(w.pid!);
     assert.equal(w.exitCode, null, 'still running');
-    assert.deepEqual([lock()?.mode, lock()?.pid, lock()?.started], ['watch', w.pid, started]);
+    assert.deepEqual([driverLock()?.mode, driverLock()?.pid, driverLock()?.started], ['watch', w.pid, started]);
     addIssue(7);
     await until('#7 ready to merge', () => stage(7) === 'ready-to-merge', 60_000);
     w.kill('SIGTERM');
     assert.equal(await exited, 143);
-    assert.equal(lock(), undefined);
+    assert.equal(driverLock(), undefined);
   });
 
   it('leaves an action rejected twice alone until its job changes, then starts it again', async () => {
@@ -301,7 +296,7 @@ describe('werk run --watch', () => {
     assert.equal(stage(7), 'ready-to-merge');
     assert.equal(stage(8), undefined, '#8 not claimed while paused');
     assert.match(err, /^\d\d:\d\d:\d\d {2}werk {2,}paused: claiming nothing new; jobs in flight go on$/m);
-    assert.equal(lock(), undefined);
+    assert.equal(driverLock(), undefined);
     assert.equal(werk('driver', 'resume').code, 2, 'no live driver; the pause ended with the run');
     const again = werk('run');
     assert.equal(again.code, 0, again.err);
@@ -337,7 +332,7 @@ describe('werk run --watch', () => {
     writeFileSync(join(fixture, 'go-7'), '');
     assert.equal(await w.exited, 0, w.err());
     assert.equal(stage(7), 'gate', 'the build was reported; the gate did not start');
-    assert.equal(lock(), undefined);
+    assert.equal(driverLock(), undefined);
   });
 
   it('a paused watcher that restarts itself in place stays paused', async () => {
@@ -349,7 +344,7 @@ describe('werk run --watch', () => {
     let err = '';
     w.stderr.on('data', (d) => (err += d));
     const exited = new Promise<number | null>((r) => w.on('close', (code) => r(code)));
-    await until('the lock', () => lock()?.mode === 'watch');
+    await until('the lock', () => driverLock()?.mode === 'watch');
     assert.equal(werk('driver', 'pause').code, 0);
     await until('paused', () => /^\d\d:\d\d:\d\d {2}werk {2,}paused: /m.test(err), 5_000);
     const later = new Date(Date.now() + 5000);
@@ -359,7 +354,7 @@ describe('werk run --watch', () => {
     addIssue(7);
     // The first pass may have begun its `next` before the issue existed; the second began after.
     await untilPasses(new Date().toISOString(), 2);
-    assert.equal(lock()?.paused, true);
+    assert.equal(driverLock()?.paused, true);
     assert.equal(stage(7), undefined, 'claims nothing after the restart');
     w.kill('SIGTERM');
     assert.equal(await exited, 143);
@@ -388,7 +383,7 @@ describe('werk run --watch', () => {
     assert.match(s.out, /^sent SIGTERM to werk run --watch/);
     assert.equal(await w.exited, 143);
     assert.equal(stage(7), 'build');
-    assert.equal(lock(), undefined);
+    assert.equal(driverLock(), undefined);
   });
 
   it('refuses --once with --watch', () => {
