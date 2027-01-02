@@ -133,6 +133,8 @@ export interface Git {
   log(worktree: string): Promise<string>;
   /** The subset of `branches` sharing a commit with `<default>..HEAD` of the worktree; a branch without a local ref is left out. */
   carriedBranches(worktree: string, branches: string[]): Promise<string[]>;
+  /** `git config user.name` in the main checkout; undefined when unset or empty. */
+  userName(): Promise<string | undefined>;
   /** Fetches the base from origin, then true when the branch in `worktree` contains the base. Git failing throws. */
   containsBase(worktree: string): Promise<boolean>;
   /** `HEAD` of the worktree and `merge-base HEAD <base>` (the newest base commit HEAD contains), as of the last fetch; fetches nothing. Git failing throws. */

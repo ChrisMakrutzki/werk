@@ -62,6 +62,8 @@ Commands:
   status [--all] [--since <duration|time|last-routine:<name>>] jobs: stage, counters, worktree, PR, what each waits for (--all: finished ones too);
                                            --since: only jobs with a journal entry at or after that time (last-routine:<name>: when that routine last ran)
   resume <issue> [--answer <text>]         take a job out of needs-human; --answer: the person's answer to the question a builder stopped with (a job that left build)
+  approve <issue>                          local mode: approve the gated commit of a job in ready-to-merge and land it
+  reject <issue> [--reason <text>]         local mode: send a job in ready-to-merge to needs-human
   drop <issue> [--dry-run]                 remove worktree and state; leaves PR and issue alone
   spec edit <issue> [--file <path>]        replace the job's stored spec with the file, or with what $VISUAL or $EDITOR leaves; journals it, posts it on the issue, keeps the stage
   log [<subject>] [--since <duration|time|last-routine:<name>>] [--stats]
@@ -296,6 +298,7 @@ async function main(argv: string[]): Promise<number> {
         follow: { type: 'boolean', short: 'f' },
         stage: { type: 'string' },
         answer: { type: 'string' },
+        reason: { type: 'string' },
         file: { type: 'string' },
         reviewer: { type: 'string' },
         failed: { type: 'boolean' },
@@ -520,6 +523,12 @@ async function main(argv: string[]): Promise<number> {
         break;
       case 'resume':
         out = await engine.resume(ctx, issueArg(positionals, cmd), values.answer);
+        break;
+      case 'approve':
+        out = await engine.approve(ctx, issueArg(positionals, cmd));
+        break;
+      case 'reject':
+        out = await engine.reject(ctx, issueArg(positionals, cmd), values.reason);
         break;
       case 'spec': {
         const usage = 'usage: werk spec edit <issue> [--file <path>]';

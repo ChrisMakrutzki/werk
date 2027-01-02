@@ -222,5 +222,6 @@ suite('describe: land', () => {
     assert.match(describe({ at, issue: 7, kind: 'effect', effect: 'land', commit: 'abc123', branch: 'main' }), /#7  land abc123 main$/);
     assert.match(describe({ at, issue: 7, kind: 'land-refused', gated: 'b1', detail: 'main is b2, the gate passed on b1' }), /#7  land refused: main is b2, the gate passed on b1$/);
     assert.match(describe({ at, issue: 7, kind: 'land-waiting', reason: 'the main checkout has changes' }), /#7  land waiting: the main checkout has changes$/);
+    assert.match(describe({ at, issue: 7, kind: 'approved', by: 'Ada', head: 'abc' }), /#7  approved by Ada at abc$/);
   });
 });

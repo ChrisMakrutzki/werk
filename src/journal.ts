@@ -42,6 +42,8 @@ export type JournalEvent =
   | { kind: 'merge-refused'; pr: number; head: string; gated: string }
   /** Landing found the base moved since the gate: `gated` is the base the gate passed on. */
   | { kind: 'land-refused'; gated: string; detail: string }
+  /** local mode: a person approved the gated commit `head` of a job in ready-to-merge. */
+  | { kind: 'approved'; by: string; head: string }
   /** Landing waits: the main checkout has the base branch checked out with changes to tracked files. */
   | { kind: 'land-waiting'; reason: string }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
@@ -248,6 +250,9 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       break;
     case 'land-refused':
       what = `land refused: ${e.detail}`;
+      break;
+    case 'approved':
+      what = `approved by ${e.by} at ${e.head}`;
       break;
     case 'land-waiting':
       what = `land waiting: ${e.reason}`;

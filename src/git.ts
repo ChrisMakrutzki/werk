@@ -315,6 +315,11 @@ export class LocalGit implements Git {
     }
   }
 
+  async userName(): Promise<string | undefined> {
+    const name = await git(this.root, 'config', 'user.name').then((o) => o.trim(), (e) => (e instanceof UnsafeGitConfigError ? Promise.reject(e) : ''));
+    return name || undefined;
+  }
+
   async fetchBase(): Promise<void> {
     await this.fetchRemote(this.root);
   }

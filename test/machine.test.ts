@@ -1032,6 +1032,72 @@ rows.push(
   },
 );
 
+const readyGated = () => job('ready-to-merge', { worktree: '/w', gated: { head: 'h1', base: 'b1' } });
+const neverCfg = config({ merge: { via: 'local', auto: 'never' } });
+rows.push(
+  {
+    name: 'local: approve in ready-to-merge → stays, approval = { by, head: gated.head }',
+    config: neverCfg,
+    from: readyGated(),
+    event: { type: 'approve', by: 'alice' },
+    to: 'ready-to-merge',
+    effects: [],
+    check: (j) => assert.deepEqual(j.approval, { by: 'alice', head: 'h1' }),
+  },
+  {
+    name: 'local: a new approval replaces the earlier one',
+    config: neverCfg,
+    from: job('ready-to-merge', { worktree: '/w', gated: { head: 'h2', base: 'b1' }, approval: { by: 'bob', head: 'h1' } }),
+    event: { type: 'approve', by: 'alice' },
+    to: 'ready-to-merge',
+    effects: [],
+    check: (j) => assert.deepEqual(j.approval, { by: 'alice', head: 'h2' }),
+  },
+  {
+    name: 'local: reject → needs-human with the reason, approval deleted',
+    config: neverCfg,
+    from: job('ready-to-merge', { worktree: '/w', gated: { head: 'h1', base: 'b1' }, approval: { by: 'bob', head: 'h1' } }),
+    event: { type: 'reject', by: 'alice', reason: 'too risky' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.equal(j.reason, 'rejected by alice: too risky'), assert.equal(j.approval, undefined)),
+  },
+  {
+    name: 'local: reject without a reason',
+    config: neverCfg,
+    from: readyGated(),
+    event: { type: 'reject', by: 'alice' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.equal(j.reason, 'rejected by alice')),
+  },
+  {
+    name: 'local: resume after a reject → ready-to-merge',
+    config: neverCfg,
+    from: job('needs-human', { worktree: '/w', left: 'ready-to-merge', reason: 'rejected by alice' }),
+    event: { type: 'resume' },
+    to: 'ready-to-merge',
+    effects: [],
+  },
+);
+
+describe('approve and reject', () => {
+  it('approve without a gated commit throws', () => {
+    assert.throws(() => transition(job('ready-to-merge', { worktree: '/w' }), { type: 'approve', by: 'alice' }, neverCfg), TransitionError);
+  });
+  it('both throw in PR mode', () => {
+    const pr = config({ merge: { via: 'pr', auto: 'never' } });
+    assert.throws(() => transition(readyGated(), { type: 'approve', by: 'alice' }, pr), TransitionError);
+    assert.throws(() => transition(readyGated(), { type: 'reject', by: 'alice' }, pr), TransitionError);
+  });
+  it('are refused outside ready-to-merge', () => {
+    for (const stage of ['build', 'gate', 'review', 'needs-human', 'done'] as const) {
+      assert.throws(() => transition(job(stage, { gated: { head: 'h1', base: 'b1' } }), { type: 'approve', by: 'alice' }, neverCfg), TransitionError, stage);
+      assert.throws(() => transition(job(stage), { type: 'reject', by: 'alice' }, neverCfg), TransitionError, stage);
+    }
+  });
+});
+
 const shouldFinding = { file: 'a.ts', line: 3, severity: 'should' as const, summary: 'rename' };
 const keptCode = { reviewer: 'code', ...shouldFinding };
 const inReview = (over: Partial<Job['review']> = {}) =>

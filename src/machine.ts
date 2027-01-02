@@ -27,7 +27,11 @@ export type Event =
   | { type: 'checks-failed'; detail: string }
   /** An agent was given up: `werk run` stopped it (stalled or looping), or `werk next` found its prompt file replaced. */
   | { type: 'stopped'; reason: string }
-  | { type: 'resume'; /** The person's answer to the question the builder stopped with. */ answer?: string };
+  | { type: 'resume'; /** The person's answer to the question the builder stopped with. */ answer?: string }
+  /** `merge.via = "local"`: a person approves the gated commit of a job werk does not land itself. */
+  | { type: 'approve'; by: string }
+  /** `merge.via = "local"`: a person sends a job in ready-to-merge to needs-human. */
+  | { type: 'reject'; by: string; reason?: string };
 
 /** A finding counts as addressed when a build hunk lies within this many lines of it. */
 export const FINDING_WINDOW = 3;
@@ -122,6 +126,8 @@ const ACCEPTS: Record<Event['type'], Stage[]> = {
   'checks-failed': ['ready-to-merge'],
   stopped: ['intake', 'spec', 'build', 'review'],
   resume: ['needs-human'],
+  approve: ['ready-to-merge'],
+  reject: ['ready-to-merge'],
   'issue-closed': ['needs-info', 'spec-review', 'needs-human'],
 };
 
@@ -473,6 +479,18 @@ export function transition(prev: Job, event: Event, config: Config): Transition 
       job.stage = event.completed ? 'done' : 'rejected';
       job.reason = `issue ${issueRef(config.source, job.issue)} was closed ${event.completed ? 'as completed' : 'without being completed'}`;
       if (usesSandbox(config)) effects.push({ type: 'remove-sandbox' });
+      break;
+
+    case 'approve':
+      if (!local) throw new TransitionError(`issue ${issueRef(config.source, job.issue)}: approve is for merge.via = "local"`);
+      if (!job.gated) throw new TransitionError(`issue ${issueRef(config.source, job.issue)} has no gated commit to approve`);
+      job.approval = { by: event.by, head: job.gated.head };
+      break;
+
+    case 'reject':
+      if (!local) throw new TransitionError(`issue ${issueRef(config.source, job.issue)}: reject is for merge.via = "local"`);
+      delete job.approval;
+      needsHuman(job, 'ready-to-merge', event.reason === undefined ? `rejected by ${event.by}` : `rejected by ${event.by}: ${event.reason}`);
       break;
 
     case 'resume': {

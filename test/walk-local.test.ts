@@ -2,13 +2,13 @@
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { CONFIG, walkHelpers } from './walk-harness.js';
 
 let root: string;
-const { fixture, ok, write, issue, toReview } = walkHelpers(() => root);
+const { fixture, ok, werk, write, issue, toReview } = walkHelpers(() => root);
 
 function setup(auto: string) {
   root = mkdtempSync(join(tmpdir(), 'werk-walk-local-'));
@@ -94,8 +94,126 @@ describe('merge.via = "local" with merge.auto = "never"', () => {
     assert.equal(stage(), 'ready-to-merge');
     const job = ok('status').find((j: any) => j.issue === 7);
     assert.equal(job.waiting_on, 'person');
-    assert.match(job.waiting_for, /^a person to merge branch \S+ into main by hand \(merge\.via = "local", no PR\)$/);
+    assert.match(job.waiting_for, /^a person to approve it: werk approve #7 \(merge\.via = "local", no PR\)$/);
     assert.deepEqual(lands(), []);
     assert.deepEqual(readdirSync(fixture()).filter((f) => f === 'prs'), []);
+  });
+
+  it('werk approve lands the job and journals the approver and the head', () => {
+    toReady();
+    writeFileSync(join(fixture(), 'user-name'), 'Ada\n');
+    const r = ok('approve', '7');
+    assert.deepEqual({ stage: r.stage, by: r.by, head: r.head, commit: r.commit }, { stage: 'done', by: 'Ada', head: 'fixture-head-7', commit: 'fixture-land-7' });
+    assert.equal(lands().length, 1);
+  });
+
+  it('falls back to the login name when git has no user.name', () => {
+    toReady();
+    const r = ok('approve', '7');
+    assert.equal(r.by, userInfo().username);
+  });
+
+  it('a new gated head is not landed on the old approval', () => {
+    toReady();
+    writeFileSync(join(fixture(), 'user-name'), 'Ada\n');
+    writeFileSync(join(fixture(), 'base'), 'fixture-base-moved\n');
+    const first = ok('approve', '7');
+    assert.equal(first.stage, 'ready-to-merge');
+    assert.match(first.waiting_for, /./);
+    assert.deepEqual(lands(), []);
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'gate');
+    const gated = ok('gate', '7');
+    assert.equal(gated.stage, 'ready-to-merge');
+    ok('next', '--only', '7');
+    assert.deepEqual(lands(), []);
+    const job = ok('status').find((j: any) => j.issue === 7);
+    assert.equal(job.waiting_on, 'person');
+    const second = ok('approve', '7');
+    assert.equal(second.stage, 'done');
+    assert.match(second.head, /^fixture-head-7-rebased-/);
+    assert.match(lands().at(-1)!, /^fixture-head-7-rebased-/);
+    const approvals = log().filter((e) => e.kind === 'approved');
+    assert.deepEqual(approvals.map((e) => e.head), ['fixture-head-7', second.head]);
+  });
+
+  it('werk reject sends the job to needs-human; resume brings it back', () => {
+    toReady();
+    writeFileSync(join(fixture(), 'user-name'), 'Ada\n');
+    assert.equal(werk('reject', '7', '--reason', '').code, 2);
+    assert.equal(werk('reject', '7', '--reason', '  ').code, 2);
+    assert.equal(stage(), 'ready-to-merge');
+    assert.deepEqual(ok('reject', '7', '--reason', 'not now'), { issue: 7, stage: 'needs-human' });
+    const job = ok('status').find((j: any) => j.issue === 7);
+    assert.match(job.reason ?? job.waiting_for, /rejected by Ada: not now/);
+    assert.deepEqual(lands(), []);
+    assert.equal(ok('resume', '7').stage, 'ready-to-merge');
+  });
+
+  it('approve outside ready-to-merge is refused', () => {
+    toReview(7, []);
+    const r = werk('approve', '7');
+    assert.equal(r.code, 2);
+    assert.match(`${JSON.stringify(r.out)}${r.stderr}`, /not \\"ready-to-merge\\"/);
+    assert.equal(werk('reject', '7').code, 2);
+  });
+});
+
+describe('merge.via = "local" with a held path', () => {
+  beforeEach(() => {
+    setup('always');
+    writeFileSync(join(root, '.werk', 'config.toml'), `${CONFIG}\n[merge]\nvia = "local"\nauto = "always"\nhold_paths = ["src/**"]\n`);
+    writeFileSync(join(fixture(), 'changed', '7.status'), 'M src/a.ts\n');
+  });
+
+  it('waits for a person; werk approve lands it, and the journal has the approval before the land', () => {
+    toReady();
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'ready-to-merge');
+    const job = ok('status').find((j: any) => j.issue === 7);
+    assert.equal(job.waiting_on, 'person');
+    assert.match(job.waiting_for, /werk approve #7 \(merge\.via = "local", no PR\) \(holds: src\/a\.ts\)$/);
+    assert.deepEqual(lands(), []);
+    writeFileSync(join(fixture(), 'user-name'), 'Ada\n');
+    assert.equal(ok('approve', '7').stage, 'done');
+    assert.deepEqual(lands(), ['fixture-head-7 fixture-base Checked']);
+    const entries = log();
+    const approved = entries.findIndex((e) => e.kind === 'approved');
+    assert.ok(approved >= 0);
+    assert.deepEqual({ by: entries[approved].by, head: entries[approved].head }, { by: 'Ada', head: 'fixture-head-7' });
+    assert.ok(approved < entries.findIndex((e) => e.kind === 'effect' && e.effect === 'land'));
+  });
+
+  it('an approval on a branch that is behind lands nothing; approve does not rebase', () => {
+    toReady();
+    writeFileSync(join(fixture(), 'base'), 'fixture-base-moved\n');
+    assert.equal(ok('approve', '7').stage, 'ready-to-merge');
+    assert.deepEqual(lands(), []);
+  });
+});
+
+describe('merge.via = "pr"', () => {
+  beforeEach(() => {
+    root = mkdtempSync(join(tmpdir(), 'werk-walk-pr-'));
+    mkdirSync(join(root, '.werk'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'config.toml'), CONFIG);
+    mkdirSync(join(fixture(), 'issues'), { recursive: true });
+    mkdirSync(join(fixture(), 'changed'));
+  });
+
+  it('refuses approve and reject, naming the PR, and changes nothing', () => {
+    toReview(7, []);
+    const [review] = ok('next', '--only', '7');
+    write(review.result_file, { verdict: 'approve', findings: [] });
+    assert.equal(ok('report', '7', '--reviewer', 'code').stage, 'ready-to-merge');
+    const before = JSON.stringify(ok('status', '--all'));
+    const entries = log().length;
+    for (const cmd of ['approve', 'reject']) {
+      const r = werk(cmd, '7');
+      assert.equal(r.code, 2, cmd);
+      assert.match(`${JSON.stringify(r.out)}${r.stderr}`, /merge or close the PR/);
+    }
+    assert.equal(JSON.stringify(ok('status', '--all')), before);
+    assert.equal(log().length, entries);
   });
 });
