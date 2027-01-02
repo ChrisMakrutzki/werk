@@ -219,6 +219,32 @@ describe('werk run --watch', () => {
     assert.equal(await w.exited, 143);
   });
 
+  it('a paused plain werk run finishes the job in flight, claims nothing new and exits 0', async () => {
+    gatedBuilds();
+    addIssue(7);
+    mark('go-8');
+    const run = spawn(process.execPath, [CLI, '-C', root, 'run'], { env: env(), stdio: ['ignore', 'pipe', 'pipe'] });
+    procs.push(run);
+    let err = '';
+    run.stderr.on('data', (d) => (err += d));
+    const exited = new Promise<number | null>((r) => run.on('close', (code) => r(code)));
+    await until('#7 building', () => existsSync(join(fixture, 'building-7')));
+    const p = werk('driver', 'pause');
+    assert.equal(p.code, 0, p.err);
+    assert.match(werk('driver', 'status').out, /^werk run \(pid \d+\) since .*, paused\n/);
+    addIssue(8);
+    writeFileSync(join(fixture, 'go-7'), '');
+    assert.equal(await exited, 0, err);
+    assert.equal(stage(7), 'ready-to-merge');
+    assert.equal(stage(8), undefined, '#8 not claimed while paused');
+    assert.match(err, /^paused: claiming nothing new; jobs in flight go on$/m);
+    assert.equal(lock(), undefined);
+    assert.equal(werk('driver', 'resume').code, 2, 'no live driver; the pause ended with the run');
+    const again = werk('run');
+    assert.equal(again.code, 0, again.err);
+    assert.equal(stage(8), 'ready-to-merge');
+  });
+
   it('reports an agent that finishes while a failing next backs off, without waiting for the backoff', async () => {
     gatedBuilds();
     writeFileSync(join(root, '.werk', 'config.toml'), readFileSync(join(root, '.werk', 'config.toml'), 'utf8').replace('max_backoff = "300ms"', 'max_backoff = "1h"'));
