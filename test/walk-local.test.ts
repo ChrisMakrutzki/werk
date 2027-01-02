@@ -81,6 +81,49 @@ describe('merge.via = "local"', () => {
     assert.equal(log().filter((e) => e.kind === 'land-refused').length, 1);
   });
 
+  it('a land that must wait is journaled once per reason and lands once the wait is over', () => {
+    toReady();
+    const marker = join(fixture(), 'land-wait');
+    const first = 'the main checkout has main checked out with changes to tracked files';
+    const waits = () => log().filter((e) => e.kind === 'land-waiting');
+    writeFileSync(marker, `${first}\n`);
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'ready-to-merge');
+    assert.equal(waits().length, 1);
+    assert.equal(waits()[0].reason, first);
+    assert.equal(lands().length, 1);
+    assert.equal(log().some((e) => e.kind === 'land-refused' || (e.kind === 'transition' && (e.event === 'diverged' || e.event === 'behind'))), false);
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'ready-to-merge');
+    assert.equal(waits().length, 1);
+    assert.equal(lands().length, 2);
+    writeFileSync(marker, 'another reason\n');
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'ready-to-merge');
+    assert.deepEqual(waits().map((e) => e.reason), [first, 'another reason']);
+    rmSync(marker);
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'done');
+    assert.match(lands().at(-1)!, /^fixture-head-7 fixture-base /);
+  });
+
+  it('a diverged base sends the job to needs-human; resume brings it back and it lands', () => {
+    toReady();
+    const marker = join(fixture(), 'diverged');
+    writeFileSync(marker, '');
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'needs-human');
+    const job = ok('status', '--all').find((j: any) => j.issue === 7);
+    assert.match(job.reason ?? job.waiting_for, /main has commits not on origin\/main; push or reset it, then werk resume 7/);
+    assert.ok(log().some((e) => e.kind === 'transition' && e.event === 'diverged'));
+    assert.equal(lands().length, 1);
+    assert.equal(existsSync(join(fixture(), 'base')), false, 'nothing landed');
+    rmSync(marker);
+    assert.equal(ok('resume', '7').stage, 'ready-to-merge');
+    ok('next', '--only', '7');
+    assert.equal(stage(), 'done');
+  });
+
   it('a base that moved after the gate sends the job back through a rebase and the gate, then lands on the new base', () => {
     toReady();
     writeFileSync(join(fixture(), 'base'), 'fixture-base-moved\n');

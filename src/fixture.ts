@@ -26,6 +26,8 @@
 //   merges.log  one `<pr> <expectedHead>` line per `merge` call, refused or not
 //   lands/<issue>.msg  the full message of the last `land` call for the issue (`x` when none), refused or not
 //   lands.log  one `<head> <base> <first line of the message>` line per `land` call, refused or not
+//   land-wait  marker: `land` refuses with LandWaitError, its trimmed content the reason (a dirty main checkout); changes nothing
+//   diverged  marker: `land` refuses with BaseDivergedError for main (the local base has commits not on origin); changes nothing
 //   push-reject  marker: `land` refuses as a rejected lease would (the remote base moved), whatever the base is
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
@@ -36,7 +38,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BaseMovedError, MergeRefusedError, type ExportedIssue, type Exporter, type Git, type IssueState, type PrState, type Proposals, type RemoveOptions, type Source, type Worktrees } from './ports.js';
+import { BaseDivergedError, BaseMovedError, LandWaitError, MergeRefusedError, type ExportedIssue, type Exporter, type Git, type IssueState, type PrState, type Proposals, type RemoveOptions, type Source, type Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
 interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs' | 'comments'> {
@@ -213,6 +215,9 @@ export class FixtureGit implements Git {
     const issue = /^fixture-head-(\d+)/.exec(gated.head)?.[1] ?? 'x';
     mkdirSync(join(this.dir, 'lands'), { recursive: true });
     writeFileSync(join(this.dir, 'lands', `${issue}.msg`), message);
+    const wait = join(this.dir, 'land-wait');
+    if (existsSync(wait)) throw new LandWaitError(readFileSync(wait, 'utf8').trim());
+    if (existsSync(join(this.dir, 'diverged'))) throw new BaseDivergedError(await this.defaultBranch());
     if (existsSync(join(this.dir, 'push-reject'))) throw new BaseMovedError('the remote base moved on');
     if (this.tip() !== gated.base) throw new BaseMovedError(`the base is ${this.tip()}, the gate passed on ${gated.base}`);
     const landed = /^fixture-head-(\d+)/.exec(gated.head)?.[1];
