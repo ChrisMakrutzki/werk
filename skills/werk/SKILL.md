@@ -30,7 +30,7 @@ Harness specifics (starting the watcher outside Rex, hearing its events) live in
 
 ## Events
 
-Each event line stands on its own and names the command that answers it. Tell the user each in one line. For one that needs them, ask what it asks, and once they answer, run the command the line names with their answer: `werk resume <n> --answer "<answer>"` after a build that stopped with a question, `werk resume <n>` once they fixed what a gate or review limit found, `werk issue move <n> ready` after they answered intake's question in the issue, `werk issue move <n> approved` when they approve a spec. A PR to merge or a held merge is the user's to merge; a `werk:` line about the driver (its config does not load, it crashed) is for them to fix, then start at step 1. Then re-arm step 4.
+Each event line stands on its own and names the command that answers it. Tell the user each in one line. For one that needs them, ask what it asks, and once they answer, run the command the line names with their answer: `werk resume <n> --answer "<answer>"` after a build that stopped with a question, `werk resume <n>` once they fixed what a gate or review limit found, `werk issue move <n> ready` after they answered intake's question in the issue, `werk issue move <n> approved` when they approve a spec. A PR to merge or a held merge is the user's to merge (with `[merge] via = "local"` there is no PR: once the user says so, run `werk approve <n>`, or `werk reject <n> --reason "<why>"`); a `werk:` line about the driver (its config does not load, it crashed) is for them to fix, then start at step 1. Then re-arm step 4.
 
 ## Steering
 
@@ -40,6 +40,8 @@ What the user says in chat, and the command it becomes. Run it, then tell the us
 |---|---|
 | build X, fix Y (a new issue) | With `[source] kind = "files"`: `werk issue new "<title>" --no-edit --json`, write the body from the chat (what to change, the files, the tests that prove it) into the `path` it prints, then `werk issue move <id> ready`. In that order: a ready issue is claimed within seconds. With a board: file it there (`gh issue create`) and ask the user to move it to ready. |
 | do W-12, queue #12 | `werk issue move <id> ready` (files), or ask the user to move the card (board) |
+| approve W-12, ship it (local mode) | `werk approve <id>` |
+| reject W-12 (local mode) | `werk reject <id> --reason "<why>"` |
 | pause, hold on | `werk driver pause` |
 | go on, resume | `werk driver resume` |
 | stop | `werk driver stop`: the watcher starts nothing more, waits for the agents that run, then exits |

@@ -80,12 +80,15 @@ export function journalEvent(e: JournalEntry, c: EventContext): WerkEvent | unde
       return ev('claimed', false, `${ref} claimed: ${e.title}`);
     case 'merge-hold': {
       if (!e.paths.length) return undefined;
+      if (c.config.merge.via === 'local') return ev('merge-held', true, `werk: ${ref} needs you: its branch changes ${e.paths.join(', ')}, so werk leaves the merge to you. Approve with: werk approve ${ref}`);
       const pr = c.job(n)?.pr;
       return ev('merge-held', true, `werk: ${ref} needs you: its PR changes ${e.paths.join(', ')}, so werk leaves the merge to you${pr ? `: ${pr.url}` : ''}`);
     }
     case 'abandoned':
       return ev('given-up', true, `werk: ${ref} needs you: its ${e.stage}${e.reviewer ? ` (${e.reviewer})` : ''} gave no valid result twice: ${e.error}. Fix it, or werk drop ${ref}`);
     case 'transition':
+      // An approval leaves the job in ready-to-merge: it is no second arrival there.
+      if (e.event === 'approve') return undefined;
       switch (e.to) {
         case 'needs-human': {
           const answer = e.from === 'build' ? `Answer with: werk resume ${ref} --answer "<answer>"` : `Then: werk resume ${ref}`;
@@ -99,6 +102,7 @@ export function journalEvent(e: JournalEntry, c: EventContext): WerkEvent | unde
           const job = c.job(n);
           const auto = c.config.merge.auto;
           const werkMerges = auto === 'always' || (auto === 'low-risk' && job?.intake?.risk === 'low');
+          if (c.config.merge.via === 'local' && !werkMerges) return ev('ready-to-merge', true, `werk: ${ref} needs you: the reviewers approved. Approve with: werk approve ${ref}`);
           const pr = job?.pr ? ` ${job.pr.url}` : '';
           return werkMerges ? ev('ready-to-merge', false, `${ref} approved; werk merges the PR${pr} once CI passes`) : ev('ready-to-merge', true, `werk: ${ref} needs you: the reviewers approved; merge the PR${pr}`);
         }

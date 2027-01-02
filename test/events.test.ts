@@ -21,6 +21,7 @@ const withMerge = (auto: 'never' | 'low-risk' | 'always', risk?: 'low' | 'high')
   config: { ...files.config, merge: { auto } as EventContext['config']['merge'] },
   job: (n) => ({ ...files.job(n)!, ...(risk ? { intake: { risk } as never } : {}) }),
 });
+const localNever: EventContext = { ...files, config: { ...files.config, merge: { auto: 'never', via: 'local' } as EventContext['config']['merge'] }, job: (n) => newJob(n) };
 const entry = (e: Record<string, unknown>) => ({ at: AT, issue: 12, ...e }) as JournalEntry;
 const pick = (ev: WerkEvent | undefined) => ev && [ev.kind, ev.needs_you, ev.text];
 
@@ -36,6 +37,10 @@ describe('events from the journal', () => {
     ['a low-risk PR under low-risk', entry({ kind: 'transition', from: 'review', to: 'ready-to-merge', event: 'review' }), withMerge('low-risk', 'low'), ['ready-to-merge', false, 'W-12 approved; werk merges the PR https://github.com/o/r/pull/40 once CI passes']],
     ['a high-risk PR under low-risk', entry({ kind: 'transition', from: 'review', to: 'ready-to-merge', event: 'review' }), withMerge('low-risk', 'high'), ['ready-to-merge', true, 'werk: W-12 needs you: the reviewers approved; merge the PR https://github.com/o/r/pull/40']],
     ['a held merge', entry({ kind: 'merge-hold', paths: ['CLAUDE.md'] }), files, ['merge-held', true, 'werk: W-12 needs you: its PR changes CLAUDE.md, so werk leaves the merge to you: https://github.com/o/r/pull/40']],
+    ['local: a branch a person approves', entry({ kind: 'transition', from: 'review', to: 'ready-to-merge', event: 'review' }), localNever, ['ready-to-merge', true, 'werk: W-12 needs you: the reviewers approved. Approve with: werk approve W-12']],
+    ['local: a held merge', entry({ kind: 'merge-hold', paths: ['CLAUDE.md', 'src/a.ts'] }), localNever, ['merge-held', true, 'werk: W-12 needs you: its branch changes CLAUDE.md, src/a.ts, so werk leaves the merge to you. Approve with: werk approve W-12']],
+    ['local: an approval that leaves the job in ready-to-merge', entry({ kind: 'transition', from: 'ready-to-merge', to: 'ready-to-merge', event: 'approve' }), localNever, undefined],
+    ['local: a rejection', entry({ kind: 'transition', from: 'ready-to-merge', to: 'needs-human', event: 'reject', reason: 'rejected by Ada: too risky' }), localNever, ['needs-human', true, 'werk: W-12 needs you (ready-to-merge): rejected by Ada: too risky. Then: werk resume W-12']],
     ['a released hold', entry({ kind: 'merge-hold', paths: [] }), files, undefined],
     ['a merge', entry({ kind: 'transition', from: 'ready-to-merge', to: 'done', event: 'merged' }), files, ['done', false, 'W-12 done']],
     ['a rejection', entry({ kind: 'transition', from: 'intake', to: 'rejected', event: 'intake', reason: 'out of scope' }), files, ['rejected', false, 'W-12 rejected: out of scope']],

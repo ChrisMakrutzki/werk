@@ -79,7 +79,8 @@ export function mergePolicy(job: Job, config: Pick<Config, 'merge'>): boolean {
   return config.merge.auto === 'always' || (config.merge.auto === 'low-risk' && job.intake?.risk === 'low');
 }
 
-/** Whether werk merges this job's PR itself: the policy allows it and the gate recorded no held paths. */
+/** Whether werk merges this job itself: the policy allows it and the gate recorded no held paths, or (local mode) a person approved the gated commit. */
 export function werkMerges(job: Job, config: Pick<Config, 'merge'>): boolean {
+  if (config.merge.via === 'local' && job.gated && job.approval?.head === job.gated.head) return true;
   return mergePolicy(job, config) && !job.mergeHolds?.length;
 }

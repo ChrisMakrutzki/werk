@@ -306,6 +306,10 @@ export class FixtureGit implements Git {
     const listed = p && existsSync(p) ? readFileSync(p, 'utf8').split('\n').filter(Boolean) : [];
     return branches.filter((b) => listed.includes(b));
   }
+  async userName(): Promise<string | undefined> {
+    const p = join(this.dir, 'user-name');
+    return existsSync(p) ? readFileSync(p, 'utf8').trim() || undefined : undefined;
+  }
   async containsBase(worktree: string): Promise<boolean> {
     const m = /#(\d+)$/.exec(worktree);
     return !(m && existsSync(join(this.dir, 'behind', m[1]!)));

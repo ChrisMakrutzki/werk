@@ -177,6 +177,20 @@ describe('werkMerges', () => {
     assert.equal(werkMerges({ ...j, mergeHolds: [] }, cfg), true);
     assert.equal(werkMerges(newJob(1), cfg), true);
   });
+
+  it('counts a local approval only for the gated head it names', () => {
+    const local = config({ merge: { via: 'local', auto: 'never' } });
+    const j = { ...newJob(1), gated: { head: 'h1', base: 'b' }, approval: { by: 'Ada', head: 'h1' } };
+    assert.equal(werkMerges(j, local), true);
+    assert.equal(werkMerges({ ...j, gated: { head: 'h2', base: 'b' } }, local), false);
+    assert.equal(werkMerges({ ...j, approval: undefined }, local), false);
+    assert.equal(werkMerges({ ...newJob(1), approval: { by: 'Ada', head: 'h1' } }, local), false, 'no gated commit');
+  });
+
+  it('never reads an approval in PR mode', () => {
+    const pr = config({ merge: { via: 'pr', auto: 'never' } });
+    assert.equal(werkMerges({ ...newJob(1), gated: { head: 'h1', base: 'b' }, approval: { by: 'Ada', head: 'h1' } }, pr), false);
+  });
 });
 
 describe('doctor', () => {

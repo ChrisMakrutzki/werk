@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, type WriteStream } from 'node:fs';
+import { userInfo } from 'node:os';
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { agentInJobContainer, buildSandbox, type Config, ConfigError, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
@@ -772,6 +773,46 @@ export interface NextOptions {
   claims?: boolean;
 }
 
+/** What `landLocal` did with a job: landed it, left it waiting in ready-to-merge, found it behind (to be rebased and gated), or sent it to needs-human. */
+type LandOutcome = 'landed' | 'waiting' | 'behind' | 'diverged';
+
+/**
+ * Local mode: land a job in ready-to-merge that werk merges (`werkMerges`). No PR, no CI checks: the gate is the check, so the gated
+ * commit lands when the base is still the one it passed on. `canLand` false reports a job that is ready to land as waiting (one landing per pass).
+ * The caller holds the job's lock.
+ */
+async function landLocal(ctx: Ctx, job: Job, canLand: boolean): Promise<LandOutcome> {
+  const { git, journal } = ctx;
+  const wt = job.worktree ?? '';
+  if (!(await git.containsBase(wt))) return 'behind';
+  const tip = await git.baseTip(wt);
+  const { head } = await git.revs(wt);
+  // A job gated before werk recorded holds is gated again, never landed unchecked.
+  if (!(job.gated && job.mergeHolds !== undefined && job.gated.head === head && job.gated.base === tip)) return 'behind';
+  if (!canLand) return 'waiting';
+  try {
+    await advance(ctx, job, { type: 'auto-merge' });
+  } catch (err) {
+    // `land` is the first effect of auto-merge: nothing ran and nothing was saved, so the job is still in ready-to-merge.
+    const refusal = err instanceof EffectError ? err.cause : undefined;
+    if (refusal instanceof LandWaitError) {
+      const last = journal.last({ issue: job.issue }, 'land-waiting');
+      if (last?.reason !== refusal.reason) journal.append({ issue: job.issue }, { kind: 'land-waiting', reason: refusal.reason });
+      return 'waiting';
+    }
+    if (refusal instanceof BaseDivergedError) {
+      await advance(ctx, job, { type: 'diverged', branch: refusal.branch });
+      return 'diverged';
+    }
+    if (!(refusal instanceof BaseMovedError)) throw err;
+    const entry = { kind: 'land-refused' as const, gated: job.gated!.base, detail: refusal.detail };
+    const last = journal.last({ issue: job.issue }, 'land-refused');
+    if (last?.gated !== entry.gated || last.detail !== entry.detail) journal.append({ issue: job.issue }, entry);
+    return 'behind';
+  }
+  return 'landed';
+}
+
 /** `at.issue` is the job being worked on, for journaling a refusal to run git. */
 async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }, running?: ReadonlySet<string>, opts: NextOptions = {}): Promise<Action[]> {
   const { store, source, git, proposals, config } = ctx;
@@ -807,44 +848,11 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
         });
       }
     } else if (job.stage === 'ready-to-merge' && !job.pr && config.merge.via === 'local' && werkMerges(job, config)) {
-      // No PR, no CI checks: the gate is the check. Land the gated commit when the base is still the one it passed on.
-      const wt = job.worktree ?? '';
-      if (!(await git.containsBase(wt))) {
-        behind.push(job);
-        continue;
-      }
-      const tip = await git.baseTip(wt);
-      const { head } = await git.revs(wt);
-      // A job gated before werk recorded holds is gated again, never landed unchecked.
-      if (!(job.gated && job.mergeHolds !== undefined && job.gated.head === head && job.gated.base === tip)) {
-        behind.push(job);
-        continue;
-      }
-      if (merged) continue;
       await store.withLock({ issue: job.issue }, async () => {
         const current = store.get(job.issue)!;
-        try {
-          await advance(ctx, current, { type: 'auto-merge' });
-        } catch (err) {
-          // `land` is the first effect of auto-merge: nothing ran and nothing was saved, so the job is still in ready-to-merge.
-          const refusal = err instanceof EffectError ? err.cause : undefined;
-          if (refusal instanceof LandWaitError) {
-            const last = ctx.journal.last({ issue: job.issue }, 'land-waiting');
-            if (last?.reason !== refusal.reason) ctx.journal.append({ issue: job.issue }, { kind: 'land-waiting', reason: refusal.reason });
-            return;
-          }
-          if (refusal instanceof BaseDivergedError) {
-            await advance(ctx, current, { type: 'diverged', branch: refusal.branch });
-            return;
-          }
-          if (!(refusal instanceof BaseMovedError)) throw err;
-          const entry = { kind: 'land-refused' as const, gated: current.gated!.base, detail: refusal.detail };
-          const last = ctx.journal.last({ issue: job.issue }, 'land-refused');
-          if (last?.gated !== entry.gated || last.detail !== entry.detail) ctx.journal.append({ issue: job.issue }, entry);
-          behind.push(current);
-          return;
-        }
-        merged = true;
+        const outcome = await landLocal(ctx, current, !merged);
+        if (outcome === 'landed') merged = true;
+        else if (outcome === 'behind') behind.push(current);
       });
     } else if (job.stage === 'ready-to-merge' && job.pr) {
       const pr = await proposals.prState(job.pr.number);
@@ -1813,7 +1821,7 @@ export function waitingFor(job: Job, config: Config, jobs: Job[], base = 'the ba
     case 'ready-to-merge':
       if (config.merge.via === 'local') {
         if (werkMerges(job, config)) return `the gate to have passed on the branch at the current base; werk lands it on ${base} then`;
-        return `a person to merge branch ${job.branch ?? ''} into ${base} by hand (merge.via = "local", no PR)${mergePolicy(job, config) && job.mergeHolds?.length ? ` (holds: ${job.mergeHolds.join(', ')})` : ''}`;
+        return `a person to approve it: werk approve ${issueRef(config.source, job.issue)} (merge.via = "local", no PR)${mergePolicy(job, config) && job.mergeHolds?.length ? ` (holds: ${job.mergeHolds.join(', ')})` : ''}`;
       }
       if (werkMerges(job, config)) return 'the gate to have passed on the branch at the current base, and the PR\'s CI checks; werk merges once they pass';
       return mergePolicy(job, config) && job.mergeHolds?.length ? `a person to merge the PR (holds: ${job.mergeHolds.join(', ')})` : 'a person to merge the PR';
@@ -1946,6 +1954,63 @@ async function resumeJob(ctx: Ctx, n: number, answer: string | undefined): Promi
     const after = await advance(ctx, job, answer === undefined ? { type: 'resume' } : { type: 'resume', answer });
     return { issue: n, stage: after.stage };
   });
+}
+
+/** The name a person approves or rejects under: `git config user.name` in the main checkout, else the login name. */
+async function approver(ctx: Ctx): Promise<string> {
+  return (await ctx.git.userName()) || userInfo().username;
+}
+
+/** The refusals `approve` and `reject` share, in order: PR mode, then a stage other than ready-to-merge. */
+function releasable(ctx: Ctx, job: Job, command: 'approve' | 'reject'): void {
+  if (ctx.config.merge.via !== 'local') {
+    throw new UsageError(`werk ${command} is for merge.via = "local"; ${job.pr ? `this job has PR #${job.pr.number} (${job.pr.url}): ` : ''}merge or close the PR on GitHub`);
+  }
+  if (job.stage !== 'ready-to-merge') throw new UsageError(`issue ${ref(ctx, job.issue)} is in stage "${job.stage}", not "ready-to-merge"`);
+}
+
+/**
+ * `werk approve`: local mode, a person approves the gated commit of a job in ready-to-merge, then werk lands it as auto-merge does.
+ * The approval names that commit only (`werkMerges` compares it with `gated.head`).
+ */
+export async function approve(ctx: Ctx, n: number): Promise<{ issue: number; stage: Stage; by: string; head: string; commit?: string; waiting_for?: string }> {
+  return refusing(ctx, () => n, () =>
+    ctx.store.withLock({ issue: n }, async () => {
+      const job = jobOrFail(ctx, n);
+      releasable(ctx, job, 'approve');
+      if (!job.gated) throw new UsageError(`issue ${ref(ctx, n)} has no gated commit to approve`);
+      const by = await approver(ctx);
+      const head = job.gated.head;
+      const approved = await advance(ctx, job, { type: 'approve', by });
+      ctx.journal.append({ issue: n }, { kind: 'approved', by, head });
+      // As auto-merge does: landing that is not possible now is left to the next `werk next` pass.
+      const outcome = await landLocal(ctx, approved, true);
+      const after = ctx.store.get(n)!;
+      const commit = outcome === 'landed' ? ctx.journal.read().findLast((e) => e.issue === n && e.kind === 'effect' && e.effect === 'land') : undefined;
+      return {
+        issue: n,
+        stage: after.stage,
+        by,
+        head,
+        ...(commit && commit.kind === 'effect' && commit.commit ? { commit: commit.commit } : {}),
+        ...(after.stage === 'ready-to-merge' ? { waiting_for: waitingFor(after, ctx.config, ctx.store.all(), await localBase(ctx)) ?? '' } : {}),
+      };
+    }),
+  );
+}
+
+/** `werk reject`: local mode, a person sends a job in ready-to-merge to needs-human; `werk resume` brings it back. */
+export async function reject(ctx: Ctx, n: number, reason?: string): Promise<{ issue: number; stage: Stage }> {
+  return refusing(ctx, () => n, () =>
+    ctx.store.withLock({ issue: n }, async () => {
+      const job = jobOrFail(ctx, n);
+      releasable(ctx, job, 'reject');
+      if (reason !== undefined && reason.trim() === '') throw new UsageError('--reason needs a non-empty reason');
+      const by = await approver(ctx);
+      const after = await advance(ctx, job, reason === undefined ? { type: 'reject', by } : { type: 'reject', by, reason });
+      return { issue: n, stage: after.stage };
+    }),
+  );
 }
 
 /** The path of the job's spec.md, the one `readSpec` and the `write-spec` effect use. */

@@ -133,6 +133,8 @@ export interface Job {
   counters: { gate_attempts: number; review_rounds: number };
   /** What the last passing gate checked: the worktree's HEAD, and the newest base commit that HEAD contains. Cleared by a failing gate. Auto-merge needs it to equal the current HEAD and the current base tip. */
   gated?: { head: string; base: string };
+  /** local mode: the person who approved the gated commit `head`; werk lands the job only while `head` equals `gated.head`. */
+  approval?: { by: string; head: string };
   /** The changed paths (sorted, unique) that match `merge.hold_paths`, as the last passing gate saw them; a person merges while any is listed. `[]` is computed and none, absent is never computed (werk gates such a job again before it merges). A failing gate leaves it. */
   mergeHolds?: string[];
   /** Material for the next build: the failing gate log or the review findings. */
