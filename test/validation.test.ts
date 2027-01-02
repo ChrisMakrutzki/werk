@@ -297,6 +297,26 @@ describe('doctor files source', () => {
     assert.equal(c.warn, true);
     assert.match(c.detail, /7\.log\.md/);
   }));
+  it('warns about a ready issue whose number has a finished job, and only then', withDir((root, issues) => {
+    const state = (n: number, job: object) => {
+      mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+      writeFileSync(join(root, '.werk', 'state', `${n}.json`), JSON.stringify({ issue: n, ...job }));
+    };
+    writeFileSync(join(issues, '3-a.md'), issue('ready'));
+    state(3, { stage: 'done', pr: { number: 13, url: 'u' } });
+    writeFileSync(join(root, '.werk', 'state', '9.json'), 'not json');
+    const c = issuesCheck(root);
+    assert.equal(c.ok, true);
+    assert.equal(c.warn, true);
+    assert.match(c.detail, /3-a\.md: ready, but .*finished job W-3 \(done, PR #13\)/);
+    state(3, { stage: 'rejected' });
+    assert.match(issuesCheck(root).detail, /W-3 \(rejected\);/);
+    state(3, { stage: 'build' });
+    assert.deepEqual(issuesCheck(root), { name: 'issues', ok: true, detail: '1 issues in .werk/issues/' });
+    state(3, { stage: 'done' });
+    writeFileSync(join(issues, '3-a.md'), issue('backlog'));
+    assert.deepEqual(issuesCheck(root), { name: 'issues', ok: true, detail: '1 issues in .werk/issues/' });
+  }));
   it('the gitignore check wants .werk/issues/ ignored for files only', withDir(async (root) => {
     execFileSync('git', ['init', '-q'], { cwd: root });
     writeFileSync(join(root, '.gitignore'), '.werk/state/\n.werk/config.local.toml\n');

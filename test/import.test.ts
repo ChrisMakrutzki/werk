@@ -132,6 +132,28 @@ describe('werk issue import', () => {
     assert.deepEqual(readdirSync(issuesDir()).filter((f) => /^5-/.test(f)), []);
   });
 
+  it('warns about a ready issue whose number has a finished job, with and without --dry-run', async () => {
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'state', '4.json'), JSON.stringify({ issue: 4, stage: 'done', pr: { number: 13, url: 'u' } }));
+    put(3, { status: 'ready' });
+    put(4, { status: 'ready' });
+    const dry = await run({ dryRun: true });
+    assert.equal(dry.warnings.length, 1);
+    const r = await run();
+    assert.deepEqual(r.warnings, dry.warnings);
+    assert.equal(r.warnings[0]!.from, 4);
+    assert.equal(r.warnings[0]!.number, 4);
+    assert.match(r.warnings[0]!.message, /finished job W-4 \(done, PR #13\)/);
+    const lines = describeImport(r).split('\n');
+    assert.match(lines[1]!, /^#4 → W-4 .*\(ready\)$/);
+    assert.equal(lines[2], `#4 → W-4: warning: ${r.warnings[0]!.message}`);
+  });
+
+  it('has no warnings without such a job', async () => {
+    put(1, { status: 'ready' });
+    assert.deepEqual((await run()).warnings, []);
+  });
+
   it('skips an issue whose job is running, not one whose job is done', async () => {
     mkdirSync(join(root, '.werk', 'state'), { recursive: true });
     writeFileSync(join(root, '.werk', 'state', '3.json'), JSON.stringify({ issue: 3, stage: 'build' }));

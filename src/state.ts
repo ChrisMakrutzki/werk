@@ -92,6 +92,21 @@ export class StateStore {
       .sort((a, b) => a.issue - b.issue);
   }
 
+  /** Like `all`, but skips a state file that does not parse. */
+  allReadable(): Job[] {
+    if (!existsSync(this.dir)) return [];
+    const jobs: Job[] = [];
+    for (const f of readdirSync(this.dir).filter((f) => /^\d+\.json$/.test(f))) {
+      try {
+        const job = JSON.parse(readFileSync(join(this.dir, f), 'utf8')) as Job;
+        if (job && typeof job.issue === 'number') jobs.push(job);
+      } catch {
+        // not this caller's concern
+      }
+    }
+    return jobs.sort((a, b) => a.issue - b.issue);
+  }
+
   save(job: Job): void {
     mkdirSync(this.dir, { recursive: true });
     const f = this.file(job.issue);

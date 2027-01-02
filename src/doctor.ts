@@ -5,7 +5,7 @@ import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { ExecError, firstWord, run, which } from './exec.js';
-import { ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX } from './files.js';
+import { finishedJob, ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX } from './files.js';
 import { gitEnv, LocalGit, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
@@ -227,7 +227,7 @@ export async function ignoredCheck(root: string, files = false): Promise<Check> 
 
 /**
  * The files source's directory: every file is `<n>-<slug>.md` with valid frontmatter, `<n>.log.md` or a `.tmp-` leftover of an
- * interrupted write, and no number is used twice. Problems fail the check; a log without its issue only warns.
+ * interrupted write, and no number is used twice. Problems fail the check; a log without its issue only warns, and so does a `ready` issue whose number has a finished job in `.werk/state/`.
  */
 export function issuesCheck(root: string): Check {
   const name = 'issues';
@@ -259,6 +259,19 @@ export function issuesCheck(root: string): Check {
     }
   }
   for (const [n, names] of files) if (names.length > 1) problems.push(`issue number ${n} is used by ${names.join(' and ')}`);
+  const finished = new Map(new StateStore(root).allReadable().filter((j) => j.stage === 'done' || j.stage === 'rejected').map((j) => [j.issue, j]));
+  for (const [n, names] of files) {
+    const job = finished.get(n);
+    if (!job) continue;
+    for (const file of names) {
+      try {
+        if (parseIssueFile(file, readFileSync(join(dir, file), 'utf8')).fm.status !== 'ready') continue;
+      } catch {
+        continue;
+      }
+      warnings.push(`${file}: ready, but .werk/state/ has finished job W-${n} (${finishedJob(job)}); werk treats it as that job again — if it is a new issue, rename it (and its log) to an unused number`);
+    }
+  }
   for (const l of logs) if (!files.has(l.n)) warnings.push(`${l.file}: no issue file ${l.n}-<slug>.md`);
   if (problems.length) return { name, ok: false, detail: [...problems, ...warnings].join('; ') };
   if (warnings.length) return { name, ok: true, warn: true, detail: warnings.join('; ') };

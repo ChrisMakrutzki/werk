@@ -58,6 +58,14 @@ const script = (name: string, body: string) => {
 const FILE_1 = '1-add-x.md';
 
 describe('werk issue', () => {
+  it('numbers a new issue above a finished job in state', () => {
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    writeFileSync(join(root, '.werk', 'state', '2.json'), JSON.stringify({ issue: 2, stage: 'done' }));
+    const a = werk(['issue', 'new', 'x', '--no-edit']);
+    assert.equal(a.code, 0, a.err);
+    assert.match(a.out, /^W-3 .*3-x\.md\n$/);
+  });
+
   it('walks new, list, move, close, show, edit and leaves the doctor check green', async () => {
     // 1. new --ready
     const a = werk(['issue', 'new', 'Add x', '--ready', '--no-edit', '--label', 'a', '--label', 'b']);

@@ -89,17 +89,19 @@ describe('files source, issue to done', () => {
     assert.deepEqual(readdirSync(issuesDir()).sort(), ['1-add-the-thing.md', '1.log.md']);
   });
 
-  it('review.should = "file" files the follow-up as the next W-number with status backlog', async () => {
+  it('review.should = "file" files the follow-up above the job and its PR with status backlog', async () => {
     writeFileSync(join(issuesDir(), '1-add-the-thing.md'), ISSUE);
     const ctx = filesCtx({ review: { should: 'file' } });
-    await toReadyToMerge(ctx, [{ file: 'src/a.ts', line: 4, severity: 'should', summary: 'name it better' }]);
-    const name = readdirSync(issuesDir()).find((f) => f.startsWith('2-'))!;
+    const { job } = await toReadyToMerge(ctx, [{ file: 'src/a.ts', line: 4, severity: 'should', summary: 'name it better' }]);
+    // Above the highest number in state: job 1 and its PR (the fixture's are numbered from 1000).
+    const n = job.pr!.number + 1;
+    const name = readdirSync(issuesDir()).find((f) => f.startsWith(`${n}-`))!;
     assert.ok(name);
     assert.equal(status(name), 'backlog');
     const text = file(name);
     assert.match(text, /^author: werk$/m);
     assert.match(text, /\n# name it better\n\nFollow-up to W-1 \(PR #\d+\): /);
-    assert.equal((await ctx.source.get(2)).status, null);
+    assert.equal((await ctx.source.get(n)).status, null);
   });
 
   it('a person setting status ready again restarts a finished job', async () => {

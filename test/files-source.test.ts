@@ -287,6 +287,22 @@ describe('create', () => {
     assert.equal((await src.get(1)).status, null);
   });
 
+  it('numbers above the jobs in .werk/state/ and their PRs', async () => {
+    const state = (n: number, job: object) => {
+      mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+      writeFileSync(join(root, '.werk', 'state', `${n}.json`), JSON.stringify({ issue: n, ...job }));
+    };
+    state(2, { stage: 'done' });
+    assert.equal((await src.create('A', { status: 'backlog', labels: [], author: 'u' })).number, 3);
+    state(5, { stage: 'done', pr: { number: 11, url: 'u' } });
+    assert.equal(await src.fileIssue('B', 'b'), 12);
+  });
+
+  it('starts at 1 with an empty state directory', async () => {
+    mkdirSync(join(root, '.werk', 'state'), { recursive: true });
+    assert.equal((await src.create('A', { status: 'backlog', labels: [], author: 'u' })).number, 1);
+  });
+
   it('numbers concurrent calls apart', async () => {
     const all = await Promise.all([1, 2, 3].map(() => new FilesSource(root).create('A', { status: 'backlog', labels: [], author: 'u' })));
     assert.deepEqual(all.map((r) => r.number).sort(), [1, 2, 3]);

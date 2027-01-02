@@ -2,7 +2,7 @@
 // (`Source.open()` and `Exporter.exportIssue()`); it never calls setStatus, comment, upsertSticky or fileIssue.
 
 import { join, relative } from 'node:path';
-import { FilesSource, ISSUES_DIR, oneLineTitle, slugOf } from './files.js';
+import { FilesSource, finishedJob, ISSUES_DIR, oneLineTitle, slugOf } from './files.js';
 import type { ExportedIssue, Exporter, Source } from './ports.js';
 import { STICKY_MARKER } from './ports.js';
 import type { StateStore } from './state.js';
@@ -37,6 +37,8 @@ export interface ImportResult {
   dry_run: boolean;
   imported: Imported[];
   skipped: { from: number; reason: string }[];
+  /** A `ready` issue whose final number has a finished job in state: werk would treat it as that job again. */
+  warnings: { from: number; number: number; message: string }[];
 }
 
 /** The `--status` values: werk's statuses and `backlog`. Throws a message listing them for any other. */
@@ -112,6 +114,7 @@ export async function importIssues(opts: ImportOptions): Promise<ImportResult> {
 
   const importedAt = now().toISOString();
   const imported: Imported[] = [];
+  const warnings: ImportResult['warnings'] = [];
   const allocate = (): void => {
     const already = files.importedFrom();
     const local = files.numbers();
@@ -140,6 +143,10 @@ export async function importIssues(opts: ImportOptions): Promise<ImportResult> {
       const text = issueText(r.issue, r.status);
       const title = oneLineTitle(r.issue.title);
       const path = dryRun ? join(root, ISSUES_DIR, `${number}-${slugOf(title)}.md`) : files.writeImported(number, title, text, logText(r.issue, importedAt));
+      const finished = jobs.find((j) => j.issue === number && (j.stage === 'done' || j.stage === 'rejected'));
+      if (r.status === 'ready' && finished) {
+        warnings.push({ from: r.issue.number, number, message: `ready, but .werk/state/ has finished job W-${number} (${finishedJob(finished)}); werk treats it as that job again — if it is a new issue, rename it (and its log) to an unused number` });
+      }
       imported.push({ from: r.issue.number, url: r.issue.url, number, file: relative(root, path), status: r.status, renumbered: number !== r.issue.number });
     }
   };
@@ -148,10 +155,11 @@ export async function importIssues(opts: ImportOptions): Promise<ImportResult> {
 
   skipped.sort((a, b) => a.from - b.from);
   imported.sort((a, b) => a.from - b.from);
-  return { dry_run: dryRun, imported, skipped };
+  warnings.sort((a, b) => a.from - b.from);
+  return { dry_run: dryRun, imported, skipped, warnings };
 }
 
-/** The lines `werk issue import` prints, ascending by the board's number, then the summary. */
+/** The lines `werk issue import` prints, ascending by the board's number, then the summary. A warning follows its issue's line. */
 export function describeImport(r: ImportResult): string {
   const rows: { from: number; line: string }[] = [
     ...r.imported.map((i) => ({
@@ -159,6 +167,7 @@ export function describeImport(r: ImportResult): string {
       line: `#${i.from} → W-${i.number} ${r.dry_run ? 'would write ' : ''}${i.file} (${i.status})${i.renumbered ? ` (W-${i.from} is taken)` : ''}`,
     })),
     ...r.skipped.map((s) => ({ from: s.from, line: `#${s.from} skipped: ${s.reason}` })),
+    ...r.warnings.map((w) => ({ from: w.from, line: `#${w.from} → W-${w.number}: warning: ${w.message}` })),
   ].sort((a, b) => a.from - b.from);
   return [...rows.map((x) => x.line), `${r.dry_run ? 'would import' : 'imported'} ${r.imported.length}, skipped ${r.skipped.length}`].join('\n');
 }

@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import type { IssueState, Source } from './ports.js';
 import { STICKY_MARKER } from './ports.js';
-import { withPidLock } from './state.js';
+import { StateStore, withPidLock } from './state.js';
 import { type Comment, type Issue, STATUSES, type Status } from './types.js';
 
 /** The directory of the issue files, relative to the project root. */
@@ -25,6 +25,11 @@ const LOG_FILE = /^(\d+)\.log\.md$/;
 const COMMENT_MARKER = /^<!-- werk:comment (\S+) (.+?) -->[ \t]*$/;
 export const CLOSED_AS = ['completed', 'not_planned', 'duplicate'] as const;
 const DEFAULT_CLOSED_AS = { done: 'completed', rejected: 'not_planned' } as const;
+
+/** `done, PR #13` or `rejected`: a finished job as doctor and import name it. */
+export function finishedJob(job: { stage: string; pr?: { number: number } }): string {
+  return job.pr ? `${job.stage}, PR #${job.pr.number}` : job.stage;
+}
 
 /** The number of an issue file's name, or null for any other file (a log file, a temp file, a stray). */
 export function issueFileNumber(name: string): number | null {
@@ -153,8 +158,10 @@ interface Entry {
 export class FilesSource implements Source {
   readonly dir: string;
   private readonly lock: string;
+  private readonly root: string;
 
   constructor(root: string) {
+    this.root = root;
     this.dir = join(root, ISSUES_DIR);
     this.lock = join(root, '.werk', 'state', 'issues.lock');
   }
@@ -404,13 +411,14 @@ export class FilesSource implements Source {
   }
 
   /**
-   * Writes a new issue file under the number allocation lock: the highest number of an issue file or a log plus 1. Without `body` the file ends
+   * Writes a new issue file under the number allocation lock: one above the highest number of an issue file, a log, a job in `.werk/state/` and the PR of such a job (a finished job's number is never reused). Without `body` the file ends
    * with the title line and a blank line. Labels must already fit a flow list (no `,`, `[`, `]`, quotes or newlines).
    */
   async create(title: string, opts: { status: Status | 'backlog'; labels: string[]; author: string; body?: string }): Promise<{ number: number; path: string }> {
     mkdirSync(join(this.lock, '..'), { recursive: true });
     return withPidLock(this.lock, 30_000, `issue numbers are being allocated by another werk process (${this.lock}); remove it if no werk process is running`, async () => {
-      const n = Math.max(0, ...this.numbers()) + 1;
+      const jobs = new StateStore(this.root).allReadable();
+      const n = Math.max(0, ...this.numbers(), ...jobs.map((j) => j.issue), ...jobs.flatMap((j) => (j.pr ? [j.pr.number] : []))) + 1;
       const one = oneLineTitle(title);
       const { body } = opts;
       const tail = body === undefined ? '' : `${body}${body.endsWith('\n') ? '' : '\n'}`;
