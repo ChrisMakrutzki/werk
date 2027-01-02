@@ -67,6 +67,19 @@ describe('werk run --watch', () => {
     await w.exited;
   });
 
+  it('watches the files source folder from the start when it does not exist yet, long before the poll', async () => {
+    setup(config('stub', '[run]\npoll = "1h"\n').replace('kind = "fixture"\ndir = "fixture"', 'kind = "files"'));
+    assert.equal(existsSync(join(root, '.werk', 'issues')), false);
+    const w = watcher();
+    await until('the lock', () => lock()?.mode === 'watch');
+    await new Promise((r) => setTimeout(r, 300));
+    assert.doesNotMatch(w.err(), /not watching/);
+    assert.equal(werk('issue', 'new', 'First issue', '--ready', '--no-edit').code, 0);
+    await until('#1 claimed', () => stage(1) !== undefined, 10_000);
+    w.child.kill('SIGTERM');
+    await w.exited;
+  });
+
   it('with --only exits 0 once that job is done', async () => {
     setup(config('stub', FAST).replace('auto = "never"', 'auto = "always"'));
     addIssue(7);

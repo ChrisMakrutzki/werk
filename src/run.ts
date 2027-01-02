@@ -822,6 +822,7 @@ async function runLoop(ctx: Ctx, opts: RunOptions): Promise<number> {
   const issueDir = watching ? ctx.source.watchDir?.() : undefined;
   if (issueDir !== undefined) {
     try {
+      mkdirSync(issueDir, { recursive: true });
       issueWatcher = fsWatch(issueDir, () => nudge());
     } catch (e) {
       warnWerk(`not watching ${issueDir} (${(e as Error).message}); new issues start within [run] poll`);
