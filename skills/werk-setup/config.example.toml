@@ -78,6 +78,8 @@ checks_timeout = "2h"                # when werk merges: pending CI checks this 
 # hold_paths = ["docs/**"]           # globs added to the built-in hold: CLAUDE.md, **/CLAUDE.md, AGENTS.md, **/AGENTS.md, .werk/**, .claude/**, .mcp.json, CODEOWNERS, .github/CODEOWNERS and every `conventions` path.
                                      # A PR changing one of them waits for a person whatever `auto` says; [] turns the hold off
 # after_update = "npm run build"   # run in the main checkout after werk fast-forwarded it; failure only warns
+# via = "pr"                         # "pr": a PR on GitHub, merged there. "local": no PR, no CI; werk lands a job that may merge as one commit on the local base branch
+# push = "none"                      # local only: "none" contacts no remote; "main" also pushes the landed commit to origin/<base> (needs a remote named origin)
 
 # Container sandboxes (Apple `container`). A table only matters when a profile names it with sandbox = "...".
 # For a job whose [stages.build] profile is sandboxed, the gate command, verify.repro/mutation and check reviewers run in the job container too, without the host environment.

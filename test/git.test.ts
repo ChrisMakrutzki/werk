@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { BaseDivergedError, BaseMovedError, LandWaitError } from '../src/ports.js';
 import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
 let dir: string;
@@ -636,7 +637,7 @@ describe('repo hooks and repo config', () => {
     git(root, 'config', 'extensions.worktreeConfig', 'true');
     git(path, 'config', '--worktree', 'core.fsmonitor', 'x');
     assert.deepEqual(await unsafeGitConfig(root), [], 'the main checkout does not show it');
-    const worktrees = new GitWorktrees(root, async () => 'origin/main');
+    const worktrees = new GitWorktrees(root, async () => 'origin/main', () => new LocalGit(root).fetchBase());
     await assert.rejects(worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: true }), (e) => e instanceof UnsafeGitConfigError && e.dir === path);
     assert.ok(existsSync(path), 'nothing removed');
   });
@@ -653,7 +654,7 @@ describe('repo hooks and repo config', () => {
     const savedPath = process.env.PATH;
     process.env.PATH = `${bin}:${savedPath}`;
     try {
-      const worktrees = new WtWorktrees(root, async () => 'origin/main');
+      const worktrees = new WtWorktrees(root, async () => 'origin/main', () => new LocalGit(root).fetchBase());
       assert.deepEqual(await worktrees.create('job-branch'), { path: created });
       assert.deepEqual(logged(), [['-C', root, 'switch', '--create', 'job-branch', '--base', 'origin/main', '--no-cd', '--yes', '--format', 'json']]);
 
@@ -712,5 +713,151 @@ describe('repo hooks and repo config', () => {
     assert.equal(existsSync(marker), false, 'the nested program never ran');
     assert.equal(execFileSync('git', ['-C', wt, 'config', 'user.name'], { env, encoding: 'utf8' }).trim(), 'kept');
     assert.equal(execFileSync('git', ['-C', wt, 'config', 'core.hooksPath'], { env, encoding: 'utf8' }).trim(), '/dev/null');
+  });
+});
+
+describe('LocalGit with merge.via = "local"', () => {
+  /** A clone `root` of a bare origin, on main, with a worktree on `feature` holding one commit that adds landed.txt. */
+  function landing(name: string, push: 'none' | 'main') {
+    const origin = join(dir, `${name}-origin.git`);
+    const seed = join(dir, `${name}-seed`);
+    const root = join(dir, `${name}-root`);
+    const wt = join(dir, `${name}-feature`);
+    mkdirSync(seed);
+    git(seed, 'init', '-q', '-b', 'main');
+    commit(seed, 'base.txt', 'base\n', 'init');
+    git(dir, 'init', '-q', '--bare', '-b', 'main', origin);
+    git(seed, 'push', '-q', origin, 'main');
+    git(dir, 'clone', '-q', origin, root);
+    git(root, 'config', 'user.name', 'werk test');
+    git(root, 'config', 'user.email', 'test@example.com');
+    git(root, 'worktree', 'add', '-q', '-b', 'feature', wt);
+    commit(wt, 'landed.txt', 'landed\n', 'feature work');
+    const gated = { head: git(wt, 'rev-parse', 'HEAD'), base: git(root, 'rev-parse', 'main') };
+    return { origin, root, wt, gated, local: new LocalGit(root, { via: 'local', push }) };
+  }
+
+  /** Another clone of the origin pushes a commit to its main. */
+  function pushFromElsewhere(name: string, origin: string): string {
+    const other = join(dir, `${name}-other`);
+    git(dir, 'clone', '-q', origin, other);
+    commit(other, 'other.txt', 'other\n', 'someone else');
+    git(other, 'push', '-q', 'origin', 'main');
+    return git(other, 'rev-parse', 'HEAD');
+  }
+
+  it('names refs/heads/<default> as the base', async () => {
+    const { local } = landing('base', 'none');
+    assert.equal(await local.diffBase(), 'refs/heads/main');
+  });
+
+  it('push none: lands one commit with the gated tree on top of the gated base, message title, blank line, body', async () => {
+    const { root, wt, gated, local } = landing('none', 'none');
+    const { commit: landed } = await local.land(gated, 'the title\n\nthe body\n\nCloses #5');
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), landed);
+    assert.equal(git(root, 'rev-parse', `${landed}^`), gated.base);
+    assert.equal(git(root, 'rev-parse', `${landed}^{tree}`), git(wt, 'rev-parse', `${gated.head}^{tree}`));
+    assert.equal(git(root, 'log', '-1', '--format=%B', landed).trim(), 'the title\n\nthe body\n\nCloses #5');
+    assert.equal(git(root, 'rev-list', '--count', `${gated.base}..${landed}`), '1');
+  });
+
+  it('refuses when the base moved after the gate, and leaves the base as it was', async () => {
+    const { root, wt, gated, local } = landing('moved', 'none');
+    commit(wt, 'unrelated.txt', 'x\n', 'not on main');
+    commit(root, 'moved.txt', 'moved\n', 'main moved');
+    const tip = git(root, 'rev-parse', 'refs/heads/main');
+    await assert.rejects(local.land(gated, 'title\n\nbody'), (e) => e instanceof BaseMovedError);
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), tip);
+  });
+
+  it('push main: the remote base and the local base both get the new commit', async () => {
+    const { origin, root, gated, local } = landing('push', 'main');
+    const { commit: landed } = await local.land(gated, 'title\n\nbody');
+    assert.equal(git(origin, 'rev-parse', 'refs/heads/main'), landed);
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), landed);
+  });
+
+  it('push main: a remote base that moved is refused, and the local base stays', async () => {
+    const { origin, root, gated, local } = landing('lease', 'main');
+    const theirs = pushFromElsewhere('lease', origin);
+    await assert.rejects(local.land(gated, 'title\n\nbody'), (e) => e instanceof BaseMovedError);
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), gated.base);
+    assert.equal(git(origin, 'rev-parse', 'refs/heads/main'), theirs);
+  });
+
+  it('push main: local commits that are not on the remote are a divergence', async () => {
+    const { origin, root, wt, local } = landing('diverged', 'main');
+    commit(root, 'local-only.txt', 'x\n', 'only here');
+    const tip = git(root, 'rev-parse', 'refs/heads/main');
+    const gated = { head: git(wt, 'rev-parse', 'HEAD'), base: tip };
+    const remote = git(origin, 'rev-parse', 'refs/heads/main');
+    await assert.rejects(local.land(gated, 'title\n\nbody'), (e) => e instanceof BaseDivergedError && e.branch === 'main');
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), tip);
+    assert.equal(git(origin, 'rev-parse', 'refs/heads/main'), remote);
+  });
+
+  it('push main: fetching the base moves a local base that is strictly behind, and leaves a diverged one', async () => {
+    const { origin, root, local } = landing('ff', 'main');
+    const theirs = pushFromElsewhere('ff', origin);
+    await local.fetchBase();
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), theirs);
+    assert.ok(existsSync(join(root, 'other.txt')), 'the clean main checkout followed');
+    assert.equal(git(root, 'status', '--porcelain'), '');
+
+    commit(root, 'local-only.txt', 'x\n', 'only here');
+    const mine = git(root, 'rev-parse', 'refs/heads/main');
+    const second = join(dir, 'ff-second');
+    git(dir, 'clone', '-q', origin, second);
+    commit(second, 'again.txt', 'x\n', 'again');
+    git(second, 'push', '-q', 'origin', 'main');
+    await local.fetchBase();
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), mine);
+  });
+
+  it('a clean main checkout on the base shows the landed file after updateCheckout, with nothing left to commit', async () => {
+    const { root, gated, local } = landing('co-clean', 'none');
+    await local.land(gated, 'title\n\nbody');
+    assert.deepEqual(await local.updateCheckout(gated.base), { branch: 'main', moved: true });
+    assert.equal(readFileSync(join(root, 'landed.txt'), 'utf8'), 'landed\n');
+    assert.equal(git(root, 'status', '--porcelain'), '');
+  });
+
+  it('a main checkout with changes to tracked files makes land wait, and the base stays', async () => {
+    const { root, gated, local } = landing('dirty', 'none');
+    writeFileSync(join(root, 'base.txt'), 'edited\n');
+    await assert.rejects(local.land(gated, 'title\n\nbody'), (e) => e instanceof LandWaitError && /tracked files/.test(e.reason));
+    assert.equal(git(root, 'rev-parse', 'refs/heads/main'), gated.base);
+  });
+
+  it('updateCheckout names why it leaves a checkout that is on another branch', async () => {
+    const { root, gated, local } = landing('elsewhere', 'none');
+    git(root, 'checkout', '-q', '-b', 'side');
+    await local.land(gated, 'title\n\nbody');
+    assert.deepEqual(await local.updateCheckout(gated.base), { branch: 'main', reason: 'on branch side, not main', moved: false });
+  });
+
+  it('push none contacts no remote: an unreachable origin changes nothing', async () => {
+    const { root, wt, local } = landing('offline', 'none');
+    git(root, 'remote', 'set-url', 'origin', join(dir, 'does-not-exist.git'));
+    assert.equal(await local.containsBase(wt), true);
+    assert.equal(await local.baseTip(wt), git(root, 'rev-parse', 'refs/heads/main'));
+    await local.fetchBase();
+    assert.equal((await local.updateCheckout()).moved, false);
+    assert.deepEqual(await local.reverts(), []);
+  });
+
+  it('without origin/HEAD the base is init.defaultBranch, else main, else master, and fetches set no head', async () => {
+    const repo = (name: string, branch: string, configured?: string) => {
+      const r = join(dir, name);
+      mkdirSync(r);
+      git(r, 'init', '-q', '-b', branch);
+      commit(r, 'a.txt', 'a\n', 'init');
+      if (configured) git(r, 'config', 'init.defaultBranch', configured);
+      return new LocalGit(r, { via: 'local', push: 'none' });
+    };
+    assert.equal(await repo('db-config', 'trunk', 'trunk').defaultBranch(), 'trunk');
+    assert.equal(await repo('db-main', 'main').defaultBranch(), 'main');
+    assert.equal(await repo('db-master', 'master').defaultBranch(), 'master');
+    await assert.rejects(repo('db-none', 'dev').defaultBranch(), /could not find the base branch: set refs\/remotes\/origin\/HEAD or init\.defaultBranch/);
   });
 });

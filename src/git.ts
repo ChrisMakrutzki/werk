@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { type ExecError, GH_RETRY_DELAYS_MS, type RetryOptions, type RunOptions, run, runRetried } from './exec.js';
-import { MergeRefusedError, type Git, type PrState, type Proposals, type RemoveOptions, type Worktrees } from './ports.js';
+import { BaseDivergedError, BaseMovedError, LandWaitError, MergeRefusedError, type Git, type PrState, type Proposals, type RemoveOptions, type Worktrees } from './ports.js';
 
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
 
@@ -113,11 +113,32 @@ const gh = (cwd: string, args: string[], input?: string, repeatable = true) =>
   guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}), retry: { delaysMs: GH_RETRY_DELAYS_MS, repeatable } });
 const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
 
+/** No branch to use as the base was found. */
+class BaseBranchError extends Error {}
+
+/** How a job reaches the base: `via = "pr"` goes through GitHub; `local` lands on the local base branch, and `push = "main"` also on `origin`. */
+export interface MergeMode {
+  via: 'pr' | 'local';
+  push: 'none' | 'main';
+}
+
 /** Plain git for the repo at `root`, the main checkout; never calls gh. */
 export class LocalGit implements Git {
   private defaultBranchName?: string;
 
-  constructor(private root: string) {}
+  constructor(
+    private root: string,
+    private mode: MergeMode = { via: 'pr', push: 'none' },
+  ) {}
+
+  private get local(): boolean {
+    return this.mode.via === 'local';
+  }
+
+  /** Whether the base lives on a remote: always with PRs, with a local merge only when it is pushed. */
+  private get remote(): boolean {
+    return !this.local || this.mode.push === 'main';
+  }
 
   async defaultBranch(): Promise<string> {
     if (this.defaultBranchName !== undefined) return this.defaultBranchName;
@@ -128,17 +149,33 @@ export class LocalGit implements Git {
         name = await read();
       } catch (e) {
         if ((e as ExecError).code !== 1) throw e;
-        // origin/HEAD is unset: ask the remote once.
+        // origin/HEAD is unset: a local merge has no need for a remote, so it names the branch itself; else ask the remote once.
+        if (this.local) return (this.defaultBranchName = await this.localDefaultBranch());
         await git(this.root, 'remote', 'set-head', 'origin', '--auto');
         name = await read();
       }
     } catch (e) {
-      if (e instanceof UnsafeGitConfigError) throw e;
+      if (e instanceof UnsafeGitConfigError || (this.local && e instanceof BaseBranchError)) throw e;
       const first = ((e as Error).message ?? String(e)).split('\n')[0];
       throw new Error(`could not read the default branch from refs/remotes/origin/HEAD: ${first}`);
     }
     this.defaultBranchName = name;
     return name;
+  }
+
+  /** `init.defaultBranch`, else `main`, else `master`: the first that exists as a local branch. */
+  private async localDefaultBranch(): Promise<string> {
+    const configured = await git(this.root, 'config', 'init.defaultBranch').then((o) => o.trim(), (e) => (e instanceof UnsafeGitConfigError ? Promise.reject(e) : ''));
+    for (const name of [configured, 'main', 'master']) {
+      if (!name) continue;
+      try {
+        await git(this.root, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`);
+        return name;
+      } catch (e) {
+        if (e instanceof UnsafeGitConfigError) throw e;
+      }
+    }
+    throw new BaseBranchError('could not find the base branch: set refs/remotes/origin/HEAD or init.defaultBranch');
   }
 
   async changedFiles(worktree: string): Promise<string[]> {
@@ -279,14 +316,94 @@ export class LocalGit implements Git {
   }
 
   async fetchBase(): Promise<void> {
-    await git(this.root, 'fetch', '--quiet', 'origin', await this.defaultBranch());
+    await this.fetchRemote(this.root);
   }
 
-  async updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }> {
+  /** Fetches `origin/<default>` from `cwd` unless the base is purely local; with `push = "main"` a local base that is strictly behind it is moved up. */
+  private async fetchRemote(cwd: string): Promise<void> {
+    if (!this.remote) return;
+    const branch = await this.defaultBranch();
+    await git(cwd, 'fetch', '--quiet', 'origin', branch);
+    if (!this.local) return;
+    const [mine, theirs] = await Promise.all([git(this.root, 'rev-parse', `refs/heads/${branch}`), git(this.root, 'rev-parse', `refs/remotes/origin/${branch}`)]);
+    if (mine.trim() === theirs.trim()) return;
+    try {
+      await git(this.root, 'merge-base', '--is-ancestor', mine.trim(), theirs.trim());
+    } catch (e) {
+      // Diverged: both stay as they are; landing refuses.
+      if ((e as ExecError).code === 1) return;
+      throw e;
+    }
+    // Under a dirty tree the checked-out branch stays where it is.
+    if ((await this.checkoutState(branch)) !== 'dirty') await this.moveBase(branch, mine.trim(), theirs.trim());
+  }
+
+  /** The main checkout relative to `branch`: not on it, or on it with (`dirty`) or without (`clean`) changes to tracked files. */
+  private async checkoutState(branch: string): Promise<'elsewhere' | 'clean' | 'dirty'> {
+    let current: string;
+    try {
+      current = (await git(this.root, 'symbolic-ref', '-q', '--short', 'HEAD')).trim();
+    } catch (e) {
+      if ((e as ExecError).code === 1) return 'elsewhere';
+      throw e;
+    }
+    if (current !== branch) return 'elsewhere';
+    return (await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim() ? 'dirty' : 'clean';
+  }
+
+  /** Moves `refs/heads/<branch>` from `from` to `to` (compare-and-swap; false when it is no longer `from`), then brings the main checkout along when it is on that branch and clean. */
+  private async moveBase(branch: string, from: string, to: string): Promise<boolean> {
+    // Judged before the ref moves: after it, the checkout's index differs from its HEAD.
+    const state = await this.checkoutState(branch);
+    try {
+      await git(this.root, 'update-ref', `refs/heads/${branch}`, to, from);
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
+      return false;
+    }
+    if (state === 'clean') await git(this.root, 'read-tree', '-u', '-m', from, to);
+    return true;
+  }
+
+  async land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }> {
+    const branch = await this.defaultBranch();
+    if ((await this.checkoutState(branch)) === 'dirty') throw new LandWaitError(`the main checkout has ${branch} checked out with changes to tracked files`);
+    const tree = (await git(this.root, 'rev-parse', `${gated.head}^{tree}`)).trim();
+    const commit = (await guarded(this.root, 'git', ['-C', this.root, 'commit-tree', tree, '-p', gated.base], { input: message.endsWith('\n') ? message : `${message}\n` })).trim();
+    if (this.mode.push === 'main') {
+      try {
+        await git(this.root, 'push', '--quiet', `--force-with-lease=${branch}:${gated.base}`, 'origin', `${commit}:refs/heads/${branch}`);
+      } catch (e) {
+        if (e instanceof UnsafeGitConfigError) throw e;
+        // Only a remote base that is not the gated one makes this a refusal; any other failure is the push's own.
+        await git(this.root, 'fetch', '--quiet', 'origin', branch);
+        const theirs = (await git(this.root, 'rev-parse', `refs/remotes/origin/${branch}`)).trim();
+        const mine = (await git(this.root, 'rev-parse', `refs/heads/${branch}`)).trim();
+        try {
+          await git(this.root, 'merge-base', '--is-ancestor', mine, theirs);
+        } catch (err) {
+          if ((err as ExecError).code === 1) throw new BaseDivergedError(branch);
+          throw err;
+        }
+        if (theirs === gated.base) throw e;
+        throw new BaseMovedError(`origin/${branch} is ${theirs}, the gate passed on ${gated.base}`);
+      }
+    }
+    const tip = (await git(this.root, 'rev-parse', '-q', '--verify', `refs/heads/${branch}`).catch(() => '')).trim();
+    try {
+      await git(this.root, 'update-ref', `refs/heads/${branch}`, commit, gated.base);
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
+      throw new BaseMovedError(`${branch} is ${tip || 'gone'}, the gate passed on ${gated.base}`);
+    }
+    return { commit };
+  }
+
+  async updateCheckout(from?: string): Promise<{ reason?: string; branch: string; moved: boolean }> {
     const branch = await this.defaultBranch();
     const remote = await this.diffBase();
     try {
-      await git(this.root, 'fetch', '--quiet', 'origin', branch);
+      if (!this.local) await git(this.root, 'fetch', '--quiet', 'origin', branch);
       let current: string;
       try {
         current = (await git(this.root, 'symbolic-ref', '-q', '--short', 'HEAD')).trim();
@@ -295,6 +412,20 @@ export class LocalGit implements Git {
         throw e;
       }
       if (current !== branch) return { branch, reason: `on branch ${current}, not ${branch}`, moved: false };
+      if (this.local) {
+        // The ref moved already: index and files are expected to equal the old tip, so that is what "no changes" is measured against.
+        if (from === undefined || from === (await git(this.root, 'rev-parse', 'HEAD')).trim()) return { branch, moved: false };
+        for (const args of [['diff', '--quiet', from], ['diff', '--cached', '--quiet', from]]) {
+          try {
+            await git(this.root, ...args);
+          } catch (e) {
+            if ((e as ExecError).code === 1) return { branch, reason: 'working tree has local changes', moved: false };
+            throw e;
+          }
+        }
+        await git(this.root, 'read-tree', '-u', '-m', from, 'HEAD');
+        return { branch, moved: true };
+      }
       if ((await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim()) return { branch, reason: 'working tree has local changes', moved: false };
       try {
         await git(this.root, 'merge-base', '--is-ancestor', 'HEAD', remote);
@@ -311,8 +442,7 @@ export class LocalGit implements Git {
   }
 
   async containsBase(worktree: string): Promise<boolean> {
-    const branch = await this.defaultBranch();
-    await git(worktree, 'fetch', '--quiet', 'origin', branch);
+    await this.fetchRemote(worktree);
     try {
       await git(worktree, 'merge-base', '--is-ancestor', await this.diffBase(), 'HEAD');
       return true;
@@ -343,8 +473,7 @@ export class LocalGit implements Git {
   }
 
   async baseTip(worktree: string): Promise<string> {
-    const branch = await this.defaultBranch();
-    await git(worktree, 'fetch', '--quiet', 'origin', branch);
+    await this.fetchRemote(worktree);
     return (await git(worktree, 'rev-parse', await this.diffBase())).trim();
   }
 
@@ -381,7 +510,7 @@ export class LocalGit implements Git {
   }
 
   async diffBase(): Promise<string> {
-    return `origin/${await this.defaultBranch()}`;
+    return `${this.local ? 'refs/heads' : 'origin'}/${await this.defaultBranch()}`;
   }
 }
 
@@ -465,11 +594,13 @@ export class WtWorktrees implements Worktrees {
   constructor(
     private root: string,
     private baseRef: () => Promise<string>,
+    /** Brings the base up to date before a branch starts from it: `Git.fetchBase`. */
+    private fetchBase: () => Promise<void>,
   ) {}
 
   async create(branch: string) {
     const base = await this.baseRef();
-    await git(this.root, 'fetch', '--quiet', 'origin', base.replace(/^origin\//, ''));
+    await this.fetchBase();
     // No --no-hooks: wt reads project hooks from the worktree it runs in, here the main checkout (the user's own, which no job writes), not the new worktree.
     // Users rely on pre-start/post-start there for setup such as `npm ci`.
     const r = JSON.parse(await guarded(this.root, 'wt', ['-C', this.root, 'switch', '--create', branch, '--base', base, '--no-cd', '--yes', '--format', 'json'])) as { path: string };
@@ -493,12 +624,14 @@ export class GitWorktrees implements Worktrees {
   constructor(
     private root: string,
     private baseRef: () => Promise<string>,
+    /** Brings the base up to date before a branch starts from it: `Git.fetchBase`. */
+    private fetchBase: () => Promise<void>,
   ) {}
 
   async create(branch: string) {
     const base = await this.baseRef();
     const path = join(dirname(this.root), `${basename(this.root)}-${branch.replaceAll('/', '-')}`);
-    await git(this.root, 'fetch', '--quiet', 'origin', base.replace(/^origin\//, ''));
+    await this.fetchBase();
     await git(this.root, 'worktree', 'add', '--no-track', path, '-b', branch, base);
     return { path };
   }

@@ -6,7 +6,7 @@ import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxes
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
 import { firstWord, run, which } from './exec.js';
 import { ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX } from './files.js';
-import { gitEnv, unsafeGitConfig } from './git.js';
+import { gitEnv, LocalGit, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
 import { findTemplate } from './prompts.js';
 import { collectRoutines } from './routines.js';
@@ -256,10 +256,23 @@ export function issuesCheck(root: string): Check {
   return { name, ok: true, detail: `${files.size} issues in .werk/issues/` };
 }
 
-/** Checks that need no config: git, gh and its auth, the repo. */
-async function environmentChecks(root: string, files = false): Promise<{ checks: Check[]; ghReady: boolean }> {
+/** `merge.via` and `merge.push`: how a job reaches the base, and what a local merge needs. */
+export async function mergeChecks(config: Config, root: string): Promise<Check[]> {
+  const { via, push } = config.merge;
+  if (via === 'pr') return [{ name: 'merge via', ok: true, detail: 'pull requests on GitHub' }];
+  const checks: Check[] = [await attempt('merge via', async () => `lands on ${await new LocalGit(root, { via, push }).defaultBranch()} locally, push = ${push}`)];
+  if (push === 'main') checks.push(await attempt('merge push', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() }).catch(() => Promise.reject(new Error('merge.push = "main" needs a remote named origin')))).trim()));
+  else if (config.source.kind === 'github-project') {
+    checks.push({ name: 'merge push', ok: true, warn: true, detail: 'merge.push = "none": issues are not closed on GitHub (the card moves to Done); close them yourself or use merge.push = "main"' });
+  }
+  return checks;
+}
+
+/** Checks that need no config: git, gh and its auth, the repo. `local`: a local merge that pushes nothing needs no remote and, with the files source, no gh. */
+async function environmentChecks(root: string, files = false, local = false): Promise<{ checks: Check[]; ghReady: boolean }> {
   const checks: Check[] = [await ignoredCheck(root, files)];
-  checks.push(await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim()));
+  const remote = await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim());
+  checks.push(local && !remote.ok ? { name: 'git remote', ok: true, detail: 'no remote origin; not needed with merge.via = "local", push = "none"' } : remote);
   checks.push(
     await attempt('git config', async () => {
       const keys = await unsafeGitConfig(root);
@@ -267,6 +280,7 @@ async function environmentChecks(root: string, files = false): Promise<{ checks:
       return 'repo git config names no program';
     }),
   );
+  if (local && files) return { checks, ghReady: false };
   if (!which('gh')) {
     checks.push({ name: 'gh', ok: false, detail: 'gh is not on PATH' });
     return { checks, ghReady: false };
@@ -437,7 +451,8 @@ export async function doctor(root: string): Promise<Check[]> {
 
   checks.push(await attempt('runner', async () => resolveRunner(config).why));
   checks.push(...modelSandboxChecks(config));
-  const env = await environmentChecks(root, files);
+  checks.push(...(await mergeChecks(config, root)));
+  const env = await environmentChecks(root, files, config.merge.via === 'local' && config.merge.push === 'none');
   checks.push(...env.checks);
   if (files) checks.push(issuesCheck(root));
   if (!env.ghReady || source.kind === 'files') return checks;

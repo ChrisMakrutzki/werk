@@ -246,8 +246,15 @@ export const Config = z
          * run there. A failure only warns. Output goes to `.werk/state/<n>/after-update.log`.
          */
         after_update: z.string().min(1).optional(),
+        /** `pr`: a pull request on GitHub, squash-merged there. `local`: no PR; werk lands the gated tree as one commit on the local base branch. */
+        via: z.enum(['pr', 'local']).default('pr'),
+        /** Local mode only: `main` also pushes the landed commit to `origin/<base>`; `none` never contacts a remote. */
+        push: z.enum(['none', 'main']).default('none'),
       })
       .strict()
+      .superRefine((m, ctx) => {
+        if (m.push === 'main' && m.via !== 'local') ctx.addIssue({ code: 'custom', path: ['push'], message: '"push" needs via = "local"' });
+      })
       .prefault({}),
     run: z
       .object({

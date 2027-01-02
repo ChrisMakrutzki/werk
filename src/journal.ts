@@ -14,7 +14,7 @@ import { formatTokens, type Usage } from './usage.js';
 export type JournalEvent =
   | { kind: 'claimed'; title: string }
   | { kind: 'transition'; from: Stage; to: Stage; event: string; reason?: string; reviewers?: string[] }
-  | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number; /** update-checkout: the outcome of `merge.after_update`, `ok` or why it failed; absent when it did not run. */ after_update?: string }
+  | { kind: 'effect'; effect: Effect['type']; pr?: { number: number; url: string }; path?: string; branch?: string; reviewer?: string; verdict?: 'approve' | 'changes'; findings?: number; /** update-checkout: why the main checkout was left alone. */ reason?: string; /** file-issue: the number of the issue werk opened. */ filed?: number; /** update-checkout: the outcome of `merge.after_update`, `ok` or why it failed; absent when it did not run. */ after_update?: string; /** land: the commit on the base. */ commit?: string }
   | { kind: 'started'; stage: ActionStage; reviewer?: string; session?: string; /** Read only: old journals. */ claude_dir?: string; profile?: string; model?: string; command?: string; /** A routine's attempt id (the one in its attempt record). */ attempt?: string }
   | { kind: 'report'; stage: ActionStage; reviewer?: string; session?: string; valid: boolean; failed?: true; counted?: true; error?: string; waiting_for?: string[]; usage?: Usage }
   | { kind: 'gate'; pass: boolean; duration_ms: number; log: string; timed_out?: boolean; carried?: number[] }
@@ -40,6 +40,10 @@ export type JournalEvent =
   | { kind: 'merge-hold'; paths: string[] }
   /** GitHub refused to merge the PR: its head is not the commit the gate passed on. */
   | { kind: 'merge-refused'; pr: number; head: string; gated: string }
+  /** Landing found the base moved since the gate: `gated` is the base the gate passed on. */
+  | { kind: 'land-refused'; gated: string; detail: string }
+  /** Landing waits: the main checkout has the base branch checked out with changes to tracked files. */
+  | { kind: 'land-waiting'; reason: string }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
   | { kind: 'git-config'; path: string; keys: string[] };
 
@@ -174,7 +178,7 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       what = `${e.from} → ${e.to} [${e.event}]${e.reviewers ? ` reviewers: ${e.reviewers.join(', ')}` : ''}${e.reason ? `: ${e.reason}` : ''}`;
       break;
     case 'effect':
-      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? ref(e.filed) : null, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '') + (e.after_update === undefined ? '' : e.after_update === 'ok' ? ' (after-update ok)' : ` (after-update failed: ${e.after_update})`);
+      what = [e.effect, e.pr ? `#${e.pr.number} ${e.pr.url}` : null, e.filed !== undefined ? ref(e.filed) : null, e.commit, e.branch, e.path, e.reviewer ? (e.verdict ? `(${e.reviewer}, ${e.verdict}, ${e.findings} findings)` : `(${e.reviewer})`) : null].filter(Boolean).join(' ') + (e.reason ? `: ${e.reason}` : '') + (e.after_update === undefined ? '' : e.after_update === 'ok' ? ' (after-update ok)' : ` (after-update failed: ${e.after_update})`);
       break;
     case 'started':
       what = `started ${who(e.stage, e.reviewer)}: ${[e.profile ? `profile ${e.profile}` : null, e.model ? `model ${e.model}` : `command ${e.command}`, e.session ? `session ${e.session}` : null].filter(Boolean).join(', ')}`;
@@ -241,6 +245,12 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       break;
     case 'merge-refused':
       what = `merge refused: the PR head is ${e.head}, the gate passed on ${e.gated}`;
+      break;
+    case 'land-refused':
+      what = `land refused: ${e.detail}`;
+      break;
+    case 'land-waiting':
+      what = `land waiting: ${e.reason}`;
       break;
     case 'git-config':
       what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;

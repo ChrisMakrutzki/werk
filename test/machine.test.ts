@@ -958,6 +958,80 @@ const rows: Row[] = [
   },
 ];
 
+// merge.via = "local": no PR, so nothing is pushed, opened, updated, readied or commented on.
+const localShould = { file: 'a.ts', line: 3, severity: 'should' as const, summary: 'rename' };
+const localCfg = config({ merge: { via: 'local' } });
+const localFileCfg = config({ merge: { via: 'local' }, review: { should: 'file' } });
+rows.push(
+  {
+    name: 'local: gate pass → review, no push or PR effects',
+    config: localCfg,
+    from: job('gate', { worktree: '/w' }),
+    event: { type: 'gate', pass: true, log: '', gated: { head: 'h', base: 'b' }, mergeHolds: [] },
+    to: 'review',
+    effects: [],
+    check: (j) => (assert.equal(j.pr, undefined), assert.deepEqual(j.gated, { head: 'h', base: 'b' })),
+  },
+  {
+    name: 'local: gate pass after an unchanged rebase → ready-to-merge, no push',
+    config: localCfg,
+    from: job('gate', { worktree: '/w', feedback: { kind: 'rebased', from: 'abc123' }, review: { verdicts: { code: 'approve' }, pending: null } }),
+    event: { type: 'gate', pass: true, log: '', unchanged: true },
+    to: 'ready-to-merge',
+    effects: [],
+  },
+  {
+    name: 'local: review all approve → ready-to-merge without pr-ready or pr-comment',
+    config: localCfg,
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code', 'ux'] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [localShould] }, ux: approve } },
+    to: 'ready-to-merge',
+    effects: [],
+    check: (j) => (assert.equal(j.pr, undefined), assert.deepEqual(j.review.posted?.code, [localShould]), assert.deepEqual(j.review.findings, [{ reviewer: 'code', ...localShould }])),
+  },
+  {
+    name: 'local: review approve with should = "file" → file-issue, no PR text',
+    config: localFileCfg,
+    from: job('review', { worktree: '/w', review: { verdicts: {}, pending: ['code'] } }),
+    event: { type: 'review', results: { code: { verdict: 'approve', findings: [localShould] } } },
+    to: 'ready-to-merge',
+    effects: ['file-issue'],
+    check: (_j, e) => assert.doesNotMatch((e[0] as Extract<Effect, { type: 'file-issue' }>).body, /PR #/),
+  },
+  {
+    name: 'local: auto-merge → land, remove worktree, update checkout, done',
+    config: localCfg,
+    from: job('ready-to-merge', { worktree: '/w' }),
+    event: { type: 'auto-merge' },
+    to: 'done',
+    effects: ['land', 'remove-worktree', 'update-checkout'],
+  },
+  {
+    name: 'pr: auto-merge keeps merge',
+    config: config({ merge: { via: 'pr' } }),
+    from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
+    event: { type: 'auto-merge' },
+    to: 'done',
+    effects: ['merge', 'remove-worktree', 'update-checkout'],
+  },
+  {
+    name: 'pr: gate pass keeps push and create-pr',
+    from: job('gate', { worktree: '/w' }),
+    event: { type: 'gate', pass: true, log: '' },
+    to: 'review',
+    effects: ['push', 'create-pr'],
+  },
+  {
+    name: 'local: diverged base → needs-human with the reason, resumable into ready-to-merge',
+    config: localCfg,
+    from: job('ready-to-merge', { worktree: '/w' }),
+    event: { type: 'diverged', branch: 'main' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.equal(j.reason, 'main has commits not on origin/main; push or reset it, then werk resume 7')),
+  },
+);
+
 const shouldFinding = { file: 'a.ts', line: 3, severity: 'should' as const, summary: 'rename' };
 const keptCode = { reviewer: 'code', ...shouldFinding };
 const inReview = (over: Partial<Job['review']> = {}) =>
