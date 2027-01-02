@@ -19,7 +19,9 @@ The setup it is built for: one Rex tab, two panes. The **watcher** (`werk run --
 
 ## Milestones
 
-### 0. `werk run` on werk itself
+### 0. `werk run` on werk itself (done 2027-01-02)
+
+As done: `[run] model_command` and `model_resume` from `config.example.toml` (`claude -p`, `bypassPermissions`, on the host). `werk run --only W-295` took the issue from claim through intake, spec, build, gate, code review and merge (PR #302) alone in 7 minutes, then exited 0; `werk logs` showed the agent live. The repo has no CI checks, so the merge did not wait.
 
 - `.werk/config.local.toml`: `[run] model_command` and `model_resume` as in `config.example.toml`.
 - One live `werk run --only W-<n>` on a small issue, end to end; `werk logs -f` works while it runs.
