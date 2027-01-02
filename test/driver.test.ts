@@ -2,11 +2,12 @@
 
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import type { DriverLock } from '../src/driver.js';
-import { addIssue, CLI, env, fixture, procs, registerHooks, root, stage, stubCalls, werk } from './run-harness.js';
+import { type DriverLock, startDetached } from '../src/driver.js';
+import { addIssue, CLI, env, fixture, procs, registerHooks, root, sleepUntil, stage, stubCalls, werk } from './run-harness.js';
 
 registerHooks();
 
@@ -164,5 +165,33 @@ describe('driver lock', () => {
     assert.equal(werk('next').code, 0);
     assert.equal(stage(7), 'intake');
     assert.equal(lock()?.paused, undefined);
+  });
+});
+
+describe('startDetached', () => {
+  const dir = () => mkdtempSync(join(tmpdir(), 'werk-detached-'));
+
+  it('rejects with the spawn error, and leaves no unhandled error behind', async () => {
+    const d = dir();
+    await assert.rejects(startDetached([process.execPath, '-e', ''], { cwd: join(d, 'missing'), log: join(d, 'watch.log') }), /ENOENT/);
+  });
+
+  it('resolves for a child that exits at once, and says how it ended', async () => {
+    const d = dir();
+    const log = join(d, 'watch.log');
+    const h = await startDetached([process.execPath, '-e', 'console.log("hello"); process.exit(3)'], { cwd: d, log });
+    await sleepUntil(() => h.exited() !== undefined);
+    assert.equal(h.exited(), '3');
+    assert.match(readFileSync(log, 'utf8'), /hello/);
+  });
+
+  it('reports a running child as not exited', async () => {
+    const d = dir();
+    const h = await startDetached(['sleep', '30'], { cwd: d, log: join(d, 'watch.log') });
+    try {
+      assert.equal(h.exited(), undefined);
+    } finally {
+      process.kill(h.pid, 'SIGTERM');
+    }
   });
 });

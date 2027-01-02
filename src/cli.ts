@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { ConfigError, SINCE_HELP, loadConfig, sinceMs } from './config.js';
 import { doctor } from './doctor.js';
 import { EventReader, eventLine, type WerkEvent } from './events.js';
-import { claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, touchDriver, updateDriver } from './driver.js';
+import { type Detached, claimDriver, describeDriver, driverLive, otherDriver, readDriver, releaseDriver, startDetached, touchDriver, updateDriver } from './driver.js';
 import { planSandboxBuild, runSandboxBuild, SHIPPED_SANDBOX } from './sandbox.js';
 import { gitEnv } from './git.js';
 import * as engine from './engine.js';
@@ -624,14 +624,13 @@ async function driverStart(ctx: engine.Ctx, only: number | undefined, json: bool
   const command = argv.map(engine.shellQuote).join(' ');
   const { launch } = ctx.config.run;
   const log = join(ctx.store.dir, 'watch.log');
+  let watcher: Detached | undefined;
   if (launch === undefined) {
     mkdirSync(ctx.store.dir, { recursive: true });
-    const fd = openSync(log, 'a');
     try {
-      const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: ['ignore', fd, fd], cwd: ctx.root });
-      child.unref();
-    } finally {
-      closeSync(fd);
+      watcher = await startDetached(argv, { cwd: ctx.root, log });
+    } catch (err) {
+      throw new Error(`could not start the watcher: ${err instanceof Error ? err.message : String(err)}`);
     }
   } else {
     const child = spawn('/bin/sh', ['-c', launch.replaceAll('{command}', () => command)], { cwd: ctx.root, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, WERK_COMMAND: command } });
@@ -652,6 +651,8 @@ async function driverStart(ctx: engine.Ctx, only: number | undefined, json: bool
       else console.log(describeDriver(lock, ref));
       return 0;
     }
+    const gone = watcher?.exited();
+    if (gone !== undefined) throw new Error(`the watcher exited ${gone} before it took the driver lock; its output is in ${log}`);
     if (Date.now() >= deadline) break;
     await new Promise((r) => setTimeout(r, 250));
   }

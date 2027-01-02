@@ -2,7 +2,8 @@
 // lifetime under its pid; a session driver (`/werk loop`) has no process of its own, so it claims it with
 // `werk driver claim --session`, keeps it fresh through the werk commands it runs, and releases it at the end.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pidAlive, type StateStore, withPidLock } from './state.js';
 
@@ -154,4 +155,41 @@ function clock(iso: string): string {
   const day = new Date().toDateString() === d.toDateString();
   const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   return day ? hm : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`;
+}
+
+/** A detached child: `exited()` says how it ended (its exit code or signal), or is undefined while it runs. */
+export interface Detached {
+  pid: number;
+  exited(): string | undefined;
+}
+
+/**
+ * Starts `argv` detached in `cwd`, its stdout and stderr appended to `log`. Resolves once the child has spawned, rejects with the
+ * error it emitted instead. An `'error'` listener stays on for its whole life, so a late one is never unhandled; the child is
+ * `unref()`ed, so the listeners do not keep the caller's event loop alive.
+ */
+export function startDetached(argv: string[], opts: { cwd: string; log: string }): Promise<Detached> {
+  const fd = openSync(opts.log, 'a');
+  return new Promise((resolve, reject) => {
+    let ended: string | undefined;
+    let spawned = false;
+    try {
+      const child = spawn(argv[0]!, argv.slice(1), { detached: true, stdio: ['ignore', fd, fd], cwd: opts.cwd });
+      child.on('error', (err) => {
+        if (!spawned) reject(err);
+      });
+      child.on('spawn', () => {
+        spawned = true;
+        resolve({ pid: child.pid!, exited: () => ended });
+      });
+      child.on('exit', (code, signal) => {
+        ended = String(code ?? signal);
+      });
+      child.unref();
+    } catch (err) {
+      reject(err);
+    } finally {
+      closeSync(fd);
+    }
+  });
 }
