@@ -48,6 +48,7 @@ describe('werk run', () => {
     for (const re of steps) assert.ok(at(re) >= 0, `${re} in\n${r.err}`);
     assert.deepEqual(steps.map(at), steps.map(at).sort((x, y) => x - y), 'in order');
     assert.ok(!r.err.includes('\u001b'), 'no colour without a terminal');
+    assert.doesNotMatch(r.err, /watching:|idle:/, 'a plain run prints no watcher lines');
     // Nothing from before the run is printed again.
     const again = werk('run');
     assert.equal(again.code, 0, again.err);
