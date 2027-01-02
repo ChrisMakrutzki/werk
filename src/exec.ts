@@ -17,6 +17,8 @@ export interface RunOptions {
   cwd?: string;
   input?: string;
   env?: NodeJS.ProcessEnv;
+  /** Kills the program after this many ms. */
+  timeout?: number;
 }
 
 /** Waits before the first and the second retry of a `gh` call. */
@@ -63,7 +65,7 @@ export async function runRetried(file: string, args: string[], opts: RunOptions 
 /** Runs a program with an argument array (no shell); resolves stdout, rejects with ExecError. */
 export function run(file: string, args: string[], opts: RunOptions = {}): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = execFile(file, args, { cwd: opts.cwd, env: opts.env, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const child = execFile(file, args, { cwd: opts.cwd, env: opts.env, timeout: opts.timeout, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) reject(new ExecError(`${file} ${args.join(' ')}`, (err as NodeJS.ErrnoException).code ?? null, stdout, stderr));
       else resolve(stdout);
     });

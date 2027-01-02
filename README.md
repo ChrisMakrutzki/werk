@@ -88,7 +88,7 @@ git clone https://github.com/ChrisMakrutzki/werk ~/projects/werk
 cd ~/projects/werk && npm install && npm install -g .
 ```
 
-It needs Node 26 or later, `git`, and `gh` logged in with the `project` scope (`gh auth refresh -s project`). Worktrees are made through [worktrunk](https://github.com/max-sixty/worktrunk) (`wt`) when it is on `PATH`, and with `git worktree add` otherwise.
+It needs Node 26 or later, `git`, and an agent CLI. `gh` is needed only for a GitHub Project board (logged in with the `project` scope: `gh auth refresh -s project`) or for `[merge] via = "pr"` (logged in); the files source with `via = "local"` needs neither. Worktrees are made through [worktrunk](https://github.com/max-sixty/worktrunk) (`wt`) when it is on `PATH`, and with `git worktree add` otherwise.
 
 The skills are plain Agent Skills in `skills/`. Link them into your agent's skills folder, for Claude Code:
 
@@ -109,7 +109,7 @@ Run `/werk-setup` in the project. It checks the install, interviews you (agents,
 
 | Command | What it does |
 |---|---|
-| `werk doctor` | checks the config, profiles, check command, `gh` auth, repo and board, and names every failure |
+| `werk doctor` | checks the config, profiles, check command, and `gh` auth, repo and board where the board or PR mode needs them, and names every failure |
 | `werk run [--only <issue>] [--once \| --watch]` | runs the driver loop without an agent session; `--watch` stays up and starts new issues as they turn ready |
 | `werk events [--follow\|--wait] [--needs-you]` | what needs you and what happened, one self-contained line each; `[run] notify` gets the ones that need you |
 | `werk driver status\|pause\|resume\|stop` | who drives the project (the driver lock); pause claiming, or stop a `werk run`; `claim`/`release` for a session driver |

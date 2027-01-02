@@ -7,6 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { ExecError } from '../src/exec.js';
 import { BaseDivergedError, BaseMovedError, LandWaitError } from '../src/ports.js';
 import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
@@ -759,6 +760,25 @@ describe('LocalGit with merge.via = "local"', () => {
     assert.equal(git(root, 'rev-parse', `${landed}^{tree}`), git(wt, 'rev-parse', `${gated.head}^{tree}`));
     assert.equal(git(root, 'log', '-1', '--format=%B', landed).trim(), 'the title\n\nthe body\n\nCloses #5');
     assert.equal(git(root, 'rev-list', '--count', `${gated.base}..${landed}`), '1');
+  });
+
+  it('signs the landed commit when commit.gpgsign is true, and only then', async () => {
+    const saved = { ...process.env };
+    try {
+      const unsigned = landing('nosign', 'none');
+      const { commit: plain } = await unsigned.local.land(unsigned.gated, 'title\n\nbody');
+      assert.doesNotMatch(git(unsigned.root, 'cat-file', 'commit', plain), /gpgsig/);
+      const signing = landing('sign', 'none');
+      // A signing program that always fails: a land that passes -S fails with it, one that does not ignores it.
+      Object.assign(process.env, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'true', GIT_CONFIG_KEY_1: 'gpg.program', GIT_CONFIG_VALUE_1: 'false' });
+      await assert.rejects(signing.local.land(signing.gated, 'title\n\nbody'), (e) => e instanceof ExecError && /commit-tree/.test(e.cmd));
+      assert.equal(git(signing.root, 'rev-parse', 'refs/heads/main'), signing.gated.base, 'no ref moved');
+    } finally {
+      for (const k of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1']) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+    }
   });
 
   it('refuses when the base moved after the gate, and leaves the base as it was', async () => {

@@ -7,6 +7,7 @@ import { after, describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, ignoredCheck, issuesCheck, mergeChecks, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
+import { which } from '../src/exec.js';
 import { FixtureGit } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
@@ -1318,18 +1319,158 @@ describe('doctor: merge via', () => {
     }
   });
 
-  it('fails push = "main" without a remote named origin, and passes with one', async () => {
+  /** A bare repo holding `main` of `dir`, made origin of it. */
+  const bareOrigin = (dir: string): string => {
+    const bare = mkdtempSync(join(tmpdir(), 'werk-merge-origin-'));
+    execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+    execFileSync('git', ['-C', dir, 'remote', 'add', 'origin', bare]);
+    execFileSync('git', ['-C', dir, 'push', '-q', 'origin', 'main']);
+    return bare;
+  };
+  const localMain = config({ merge: { via: 'local', push: 'main' }, source: { kind: 'files' } });
+
+  it('fails push = "main" without a remote named origin, and passes with a bare one taking a dry-run push', async () => {
     const without = repo(false);
-    const withRemote = repo(true);
+    const withRemote = repo(false);
+    const bare = bareOrigin(withRemote);
     try {
-      const failing = await mergeChecks(config({ merge: { via: 'local', push: 'main' }, source: { kind: 'files' } }), without);
+      const failing = await mergeChecks(localMain, without);
       assert.deepEqual(failing.find((c) => c.name === 'merge push'), { name: 'merge push', ok: false, detail: 'merge.push = "main" needs a remote named origin' });
-      const passing = await mergeChecks(config({ merge: { via: 'local', push: 'main' }, source: { kind: 'files' } }), withRemote);
-      assert.ok(passing.every((c) => c.ok));
+      const passing = await mergeChecks(localMain, withRemote);
+      assert.deepEqual(passing.find((c) => c.name === 'merge push'), { name: 'merge push', ok: true, detail: `${bare}; dry-run push accepted` });
     } finally {
-      rmSync(without, { recursive: true, force: true });
-      rmSync(withRemote, { recursive: true, force: true });
+      for (const d of [without, withRemote, bare]) rmSync(d, { recursive: true, force: true });
     }
+  });
+
+  it('fails push = "main" when origin is unreachable', async () => {
+    const dir = repo(true);
+    try {
+      const push = (await mergeChecks(localMain, dir)).find((c) => c.name === 'merge push')!;
+      assert.equal(push.ok, false);
+      assert.ok(push.detail.length > 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('warns, and passes, when origin is ahead of the local base', async () => {
+    const dir = repo(false);
+    const bare = bareOrigin(dir);
+    const other = mkdtempSync(join(tmpdir(), 'werk-merge-other-'));
+    try {
+      execFileSync('git', ['clone', '-q', bare, other]);
+      execFileSync('git', ['-C', other, '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'ahead']);
+      execFileSync('git', ['-C', other, 'push', '-q', 'origin', 'main']);
+      const push = (await mergeChecks(localMain, dir)).find((c) => c.name === 'merge push')!;
+      assert.equal(push.ok, true);
+      assert.equal(push.warn, true);
+      assert.match(push.detail, /behind origin/);
+    } finally {
+      for (const d of [dir, bare, other]) rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('warns when commit.gpgsign is set and signing fails without a terminal, and prints no row without it', async () => {
+    const dir = repo(false);
+    const saved = { ...process.env };
+    try {
+      const local = config({ merge: { via: 'local' }, source: { kind: 'files' } });
+      assert.equal((await mergeChecks(local, dir)).some((c) => c.name === 'merge sign'), false);
+      Object.assign(process.env, { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'commit.gpgsign', GIT_CONFIG_VALUE_0: 'true', GIT_CONFIG_KEY_1: 'gpg.program', GIT_CONFIG_VALUE_1: 'false' });
+      const sign = (await mergeChecks(local, dir)).find((c) => c.name === 'merge sign')!;
+      assert.equal(sign.ok, true);
+      assert.equal(sign.warn, true);
+      assert.match(sign.detail, /signing failed/);
+    } finally {
+      for (const k of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1']) {
+        if (saved[k] === undefined) delete process.env[k];
+        else process.env[k] = saved[k];
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  describe('gh only when the board or PR mode needs it', () => {
+    const base = 'concurrency = 1\n[agents.m]\nmodel = "m"\n[gate]\ncommand = "true"\n[stages.intake]\nagent = "m"\n[stages.spec]\nagent = "m"\n[stages.build]\nagent = "m"\n[[reviewers]]\nname = "code"\nagent = "m"\n';
+    const board = '[source]\nkind = "github-project"\nowner = "o"\nnumber = 1\n';
+    const files = '[source]\nkind = "files"\n';
+
+    /** A bin dir with git (and a stub gh when given), and PATH set to it plus /usr/bin:/bin for the body. */
+    async function withPath(stub: string | null, body: () => Promise<void>): Promise<void> {
+      const bin = mkdtempSync(join(tmpdir(), 'werk-bin-'));
+      const saved = process.env.PATH;
+      try {
+        symlinkSync(which('git')!, join(bin, 'git'));
+        if (stub !== null) {
+          writeFileSync(join(bin, 'gh'), stub);
+          chmodSync(join(bin, 'gh'), 0o755);
+        }
+        process.env.PATH = `${bin}:/usr/bin:/bin`;
+        await body();
+      } finally {
+        process.env.PATH = saved;
+        rmSync(bin, { recursive: true, force: true });
+      }
+    }
+    const configure = (dir: string, toml: string) => {
+      mkdirSync(join(dir, '.werk'), { recursive: true });
+      writeFileSync(join(dir, '.werk', 'config.toml'), `${base}${toml}`);
+    };
+    const GH_STUB = '#!/bin/sh\ncase "$1 $2" in\n  "api -i") printf "HTTP/2.0 200 OK\\nx-oauth-scopes: repo\\n\\n{}" ;;\n  "repo view") echo o/r ;;\nesac\n';
+    const ghFree = existsSync('/usr/bin/gh') || existsSync('/bin/gh') ? { skip: 'gh is in /usr/bin or /bin' } : {};
+
+    it('prints no gh, gh auth or repo row for files + via = "local", push = "none" or "main"', ghFree, async () => {
+      await withPath(null, async () => {
+        assert.equal(which('gh'), null);
+        for (const push of ['none', 'main']) {
+          const dir = repo(false);
+          const bare = push === 'main' ? bareOrigin(dir) : null;
+          try {
+            configure(dir, `${files}[merge]\nvia = "local"\npush = "${push}"\n`);
+            const checks = await doctor(dir);
+            assert.deepEqual(checks.filter((c) => ['gh', 'gh auth', 'repo'].includes(c.name)), [], push);
+            assert.deepEqual(checks.filter((c) => ['git remote', 'merge via', 'merge push'].includes(c.name) && !c.ok), [], push);
+          } finally {
+            rmSync(dir, { recursive: true, force: true });
+            if (bare) rmSync(bare, { recursive: true, force: true });
+          }
+        }
+      });
+    });
+
+    it('still needs gh for files + via = "pr"', ghFree, async () => {
+      await withPath(null, async () => {
+        const dir = repo(true);
+        try {
+          configure(dir, `${files}[merge]\nvia = "pr"\n`);
+          assert.deepEqual((await doctor(dir)).find((c) => c.name === 'gh'), { name: 'gh', ok: false, detail: 'gh is not on PATH' });
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    });
+
+    it('needs the project scope only for the board', async () => {
+      await withPath(GH_STUB, async () => {
+        const dir = repo(true);
+        try {
+          configure(dir, `${files}[merge]\nvia = "pr"\n`);
+          const filesAuth = (await doctor(dir)).find((c) => c.name === 'gh auth')!;
+          assert.equal(filesAuth.ok, true);
+          assert.match(filesAuth.detail, /scopes: repo/);
+          for (const via of ['pr', 'local']) {
+            configure(dir, `${board}[merge]\nvia = "${via}"\n`);
+            const boardAuth = (await doctor(dir)).find((c) => c.name === 'gh auth')!;
+            assert.equal(boardAuth.ok, false, via);
+            assert.match(boardAuth.detail, /project scope/);
+            assert.match(boardAuth.detail, /gh auth refresh -s project/);
+          }
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      });
+    });
   });
 
   it('warns that a github-project issue stays open with push = "none", and not with push = "main"', async () => {
