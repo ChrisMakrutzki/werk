@@ -7,7 +7,7 @@ import { after, describe, it } from 'node:test';
 import { agentInJobContainer, buildSandbox, builderInContainer, ConfigError, deepMerge, parseConfig, repoSlug, sandboxImage, sinceMs } from '../src/config.js';
 import { conventionsCheck, doctor, fileCountCheck, flagCheck, ignoredCheck, issuesCheck, modelSandboxChecks, mutationCheck, nodeCheck, sandboxChecks } from '../src/doctor.js';
 import { agentSpec, dependsOn, modelCommand, resolveRunner } from '../src/engine.js';
-import { FixtureForge } from '../src/fixture.js';
+import { FixtureGit } from '../src/fixture.js';
 import { type IntakeResult, parseResult, resultJsonSchema } from '../src/results.js';
 import { intakeFlagsLine, reviewerProfile, routeReviewers } from '../src/routing.js';
 import { parseListeners } from '../src/sandbox.js';
@@ -764,9 +764,9 @@ describe('fixture changed lines', () => {
     try {
       mkdirSync(join(dir, 'changed'));
       writeFileSync(join(dir, 'changed', '4.lines'), '120\n');
-      const forge = new FixtureForge(dir);
-      assert.equal(await forge.changedLines('/w/feat-#4'), 120);
-      assert.equal(await forge.changedLines('/w/feat-#5'), 0);
+      const local = new FixtureGit(dir);
+      assert.equal(await local.changedLines('/w/feat-#4'), 120);
+      assert.equal(await local.changedLines('/w/feat-#5'), 0);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

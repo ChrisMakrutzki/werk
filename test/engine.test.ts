@@ -22,7 +22,7 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 const reviewers = (...extra: Record<string, unknown>[]) => ({ reviewers: [{ name: 'code', agent: 'fast' }, ...extra] });
 
-/** A context on the fixture root whose `source.get` and `forge.changedLines` count their calls. */
+/** A context on the fixture root whose `source.get` and `git.changedLines` count their calls. */
 function setup(over: Record<string, unknown>, labels: string[], lines: number) {
   writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels, comments: [], status: 'ready' }));
   writeFileSync(join(root, 'fixture', 'changed', '7.lines'), String(lines));
@@ -30,8 +30,8 @@ function setup(over: Record<string, unknown>, labels: string[], lines: number) {
   const calls = { get: 0, changedLines: 0 };
   const get = ctx.source.get.bind(ctx.source);
   ctx.source.get = (n) => (calls.get++, get(n));
-  const changedLines = ctx.forge.changedLines.bind(ctx.forge);
-  ctx.forge.changedLines = (w) => (calls.changedLines++, changedLines(w));
+  const changedLines = ctx.git.changedLines.bind(ctx.git);
+  ctx.git.changedLines = (w) => (calls.changedLines++, changedLines(w));
   return { ctx, calls };
 }
 
@@ -222,8 +222,8 @@ describe('one auto-merge per next pass', () => {
     writeFileSync(join(root, 'fixture', 'base'), 'tip\n');
     mkdirSync(join(root, 'fixture', 'prs'), { recursive: true });
     const ctx: Ctx = makeCtx(root, config({ merge: { auto: 'always' } }));
-    // A forge whose merge does not move the base, so both jobs keep matching their gate.
-    ctx.forge.merge = async (pr) => {
+    // Proposals whose merge does not move the base, so both jobs keep matching their gate.
+    ctx.proposals.merge = async (pr) => {
       const p = join(root, 'fixture', 'prs', `${pr}.json`);
       writeFileSync(p, JSON.stringify({ ...JSON.parse(readFileSync(p, 'utf8')), state: 'merged' }));
     };
@@ -313,7 +313,7 @@ describe('a refusal to run git', () => {
     mkdirSync(wt, { recursive: true });
     writeFileSync(join(root, 'fixture', 'issues', '7.json'), JSON.stringify({ title: 'T', body: 'b', author: 'a', labels: [], comments: [], status: 'ready_to_merge' }));
     ctx.store.save({ ...newJob(7), stage: 'ready-to-merge', branch: 'fix/x-#7', worktree: wt, pr: { number: 700, url: 'u' }, intake: { verdict: 'accept', type: 'fix', slug: 'x', risk: 'low', flags: [] } });
-    ctx.forge.prState = async () => {
+    ctx.proposals.prState = async () => {
       throw new UnsafeGitConfigError(wt, ['core.fsmonitor (/repo/.git/config)']);
     };
     await assert.rejects(next(ctx), UnsafeGitConfigError);
@@ -399,8 +399,8 @@ describe('advance failures say whether the job was saved', () => {
 
   it('an effect that fails leaves the job in its stage, and a second run goes through', async () => {
     const { ctx, job } = await inReview();
-    const markReady = ctx.forge.markReady.bind(ctx.forge);
-    ctx.forge.markReady = boom;
+    const markReady = ctx.proposals.markReady.bind(ctx.proposals);
+    ctx.proposals.markReady = boom;
     await assert.rejects(advance(ctx, job, approve), (e: unknown) => {
       assert.ok(e instanceof EffectError);
       assert.equal(e.stateChanged, false);
@@ -408,7 +408,7 @@ describe('advance failures say whether the job was saved', () => {
       return true;
     });
     assert.equal(ctx.store.get(7)!.stage, 'review');
-    ctx.forge.markReady = markReady;
+    ctx.proposals.markReady = markReady;
     assert.equal((await advance(ctx, job, approve)).stage, 'ready-to-merge');
   });
 
@@ -432,13 +432,13 @@ describe('advance failures say whether the job was saved', () => {
 
   it('keeps the original message first, so refusing to run git still leads', async () => {
     const { ctx, job } = await inReview();
-    ctx.forge.markReady = () => Promise.reject(new UnsafeGitConfigError('/x', ['core.pager (/x/.git/config)']));
+    ctx.proposals.markReady = () => Promise.reject(new UnsafeGitConfigError('/x', ['core.pager (/x/.git/config)']));
     await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof EffectError && e.message.startsWith('refusing to run git in /x'));
   });
 
   it('does not wrap a usage error', async () => {
     const { ctx, job } = await inReview();
-    ctx.forge.markReady = () => Promise.reject(new UsageError('nope'));
+    ctx.proposals.markReady = () => Promise.reject(new UsageError('nope'));
     await assert.rejects(advance(ctx, job, approve), (e: unknown) => e instanceof UsageError && e.message === 'nope');
   });
 });

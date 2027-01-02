@@ -92,7 +92,7 @@ export function startLive(root: string, redraw: () => void, ctx = makeCtx(root, 
     for (const j of project.snap.jobs) {
       if (!j.pr || j.stage === 'done' || j.stage === 'rejected') continue;
       try {
-        project.live.checks.set(j.pr.number, await ctx.forge.checks(j.pr.number));
+        project.live.checks.set(j.pr.number, await ctx.proposals.checks(j.pr.number));
       } catch {
         // offline or gh missing: keep the last known
       }

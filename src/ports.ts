@@ -81,20 +81,15 @@ export class MergeRefusedError extends Error {
   }
 }
 
-/** Git and pull requests. */
-export interface Forge {
+/** The repo and its base: what a branch is compared against and kept up to date with. Plain git. */
+export interface Git {
   defaultBranch(): Promise<string>;
-  push(worktree: string, branch: string): Promise<void>;
-  createDraftPr(worktree: string, branch: string, title: string, body: string): Promise<{ number: number; url: string }>;
-  updatePr(pr: number, title: string, body: string): Promise<void>;
-  markReady(pr: number): Promise<void>;
-  /** One plain comment on the PR. */
-  commentPr(pr: number, body: string): Promise<void>;
-  /** The PR's CI checks: all passed (or none configured), some still running, or one failed (named in detail). */
-  checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }>;
-  /** Squash-merges the PR only when its head is `expectedHead`, then deletes its remote branch; throws `MergeRefusedError` when the head differs. */
-  merge(pr: number, expectedHead: string): Promise<void>;
-  prState(pr: number): Promise<PrState>;
+  /** What branches are compared against, e.g. `origin/main`. */
+  diffBase(): Promise<string>;
+  /** Fetches `origin/<default>` into the main checkout; touches no local branch or working tree. Git failing throws. */
+  fetchBase(): Promise<void>;
+  /** Fetches `origin/<default>` into the main checkout and fast-forwards it when it is on the default branch, has no changes to tracked files and is behind or equal; otherwise leaves it and returns why. Never throws. */
+  updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }>;
   /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
   changedFiles(worktree: string): Promise<string[]>;
   /** Lines changed on the branch, added plus deleted, as `git diff <default>...HEAD --numstat` counts them; binary files count 0. */
@@ -121,20 +116,29 @@ export interface Forge {
   rebaseOntoBase(worktree: string): Promise<{ from: string } | null>;
   /** True when the zero-context diffs `<merge-base of from and the base>..<from>` and `<base>..HEAD` (the branch's own added and removed lines before and after the rebase) are equal and not empty, ignoring `@@` and `index` lines; a git error is false. */
   patchUnchanged(worktree: string, from: string): Promise<boolean>;
-  /** Fetches `origin/<default>` into the main checkout; touches no local branch or working tree. Git failing throws. */
-  fetchBase(): Promise<void>;
-  /** Fetches `origin/<default>` into the main checkout and fast-forwards it when it is on the default branch, has no changes to tracked files and is behind or equal; otherwise leaves it and returns why. Never throws. */
-  updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }>;
   /** Files the branch changed against `base`, with their status (`git diff --name-status --no-renames <base>...HEAD`). Git failing throws. */
   changedStatus(worktree: string, base: string): Promise<{ status: 'A' | 'M' | 'D'; file: string }[]>;
   /** A detached checkout of `base` in a fresh directory under `parent` (default: the system temp directory) outside the job's worktree, with the branch's `HEAD` content of the `write` files written over it and the `remove` files deleted. Returns its path; on failure it removes what it made and throws. */
   baseCheckout(worktree: string, base: string, overlay: { write: string[]; remove: string[] }, parent?: string): Promise<string>;
   /** Removes a checkout `baseCheckout` made. Git failing throws. */
   removeBaseCheckout(worktree: string, path: string): Promise<void>;
-  /** What branches are compared against, e.g. `origin/main`. */
-  diffBase(): Promise<string>;
   /** Commits on `origin/<default>` whose subject starts with `Revert`, with their full messages, as of a fetch it does first. Git failing throws. */
   reverts(): Promise<{ sha: string; message: string }[]>;
+}
+
+/** How a branch is offered for merge: a GitHub pull request today. */
+export interface Proposals {
+  push(worktree: string, branch: string): Promise<void>;
+  createDraftPr(worktree: string, branch: string, title: string, body: string): Promise<{ number: number; url: string }>;
+  updatePr(pr: number, title: string, body: string): Promise<void>;
+  markReady(pr: number): Promise<void>;
+  /** One plain comment on the PR. */
+  commentPr(pr: number, body: string): Promise<void>;
+  /** The PR's CI checks: all passed (or none configured), some still running, or one failed (named in detail). */
+  checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }>;
+  /** Squash-merges the PR only when its head is `expectedHead`, then deletes its remote branch; throws `MergeRefusedError` when the head differs. */
+  merge(pr: number, expectedHead: string): Promise<void>;
+  prState(pr: number): Promise<PrState>;
 }
 
 export const STICKY_MARKER = '<!-- werk:sticky -->';

@@ -1,4 +1,4 @@
-// GitHubForge's rebase and patch comparison against a temp repo with a local bare origin; gh is never called.
+// LocalGit's rebase and patch comparison against a temp repo with a local bare origin; gh is never called.
 // Also: werk's git never runs repo hooks, and refuses repo config that names a program.
 
 import assert from 'node:assert/strict';
@@ -7,11 +7,11 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
+import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, unsafeGitConfig, WtWorktrees } from '../src/git.js';
 
 let dir: string;
 let work: string;
-let forge: GitHubForge;
+let local: LocalGit;
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8' }).trim();
@@ -44,25 +44,25 @@ function scenario(name: string, baseMove: (other: string) => void): string {
 
 before(() => {
   dir = mkdtempSync(join(tmpdir(), 'werk-git-'));
-  forge = new GitHubForge(dir);
-  (forge as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
+  local = new LocalGit(dir);
+  (local as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
 });
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-describe('GitHubForge rebase', () => {
+describe('LocalGit rebase', () => {
   it('a clean rebase returns the old head, and the branch contains the base', async () => {
     const wt = scenario('clean', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
     const head = git(wt, 'rev-parse', 'HEAD');
-    assert.equal(await forge.containsBase(wt), false);
-    assert.deepEqual(await forge.rebaseOntoBase(wt), { from: head });
-    assert.equal(await forge.containsBase(wt), true);
+    assert.equal(await local.containsBase(wt), false);
+    assert.deepEqual(await local.rebaseOntoBase(wt), { from: head });
+    assert.equal(await local.containsBase(wt), true);
     assert.notEqual(git(wt, 'rev-parse', 'HEAD'), head);
   });
 
   it('a conflicting rebase returns null and leaves the worktree as it was', async () => {
     const wt = scenario('conflict', (o) => commit(o, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\n8\n9\nTEN\n', 'conflicting'));
     const head = git(wt, 'rev-parse', 'HEAD');
-    assert.equal(await forge.rebaseOntoBase(wt), null);
+    assert.equal(await local.rebaseOntoBase(wt), null);
     assert.equal(git(wt, 'rev-parse', 'HEAD'), head);
     assert.ok(!existsSync(join(wt, '.git', 'rebase-merge')) && !existsSync(join(wt, '.git', 'rebase-apply')));
     assert.equal(git(wt, 'status', '--porcelain'), '');
@@ -70,12 +70,12 @@ describe('GitHubForge rebase', () => {
   });
 });
 
-describe('GitHubForge revs and baseTip', () => {
+describe('LocalGit revs and baseTip', () => {
   it('revs returns HEAD and the merge-base; with origin moved, base is the old fork point', async () => {
     const wt = scenario('revs', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
     const fork = git(wt, 'rev-parse', 'HEAD~1');
     const tip = git(wt, 'rev-parse', 'origin/main');
-    const revs = await forge.revs(wt);
+    const revs = await local.revs(wt);
     assert.equal(revs.head, git(wt, 'rev-parse', 'HEAD'));
     assert.equal(revs.base, fork);
     assert.notEqual(revs.base, tip);
@@ -89,81 +89,81 @@ describe('GitHubForge revs and baseTip', () => {
     git(seed, 'push', '-q', origin, 'main');
     const moved = git(seed, 'rev-parse', 'HEAD');
     assert.notEqual(git(wt, 'rev-parse', 'origin/main'), moved, 'not fetched yet');
-    assert.equal(await forge.baseTip(wt), moved);
+    assert.equal(await local.baseTip(wt), moved);
     assert.equal(git(wt, 'rev-parse', 'origin/main'), moved);
   });
 });
 
-describe('GitHubForge patchUnchanged', () => {
+describe('LocalGit patchUnchanged', () => {
   it('is true after a rebase over unrelated base commits', async () => {
     const wt = scenario('same', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
-    const r = await forge.rebaseOntoBase(wt);
-    assert.equal(await forge.patchUnchanged(wt, r!.from), true);
+    const r = await local.rebaseOntoBase(wt);
+    assert.equal(await local.patchUnchanged(wt, r!.from), true);
   });
 
   it('is true after a rebase where the base changed a context line next to the branch hunk', async () => {
     const wt = scenario('context', (o) => commit(o, 'feature.txt', '1\n2\n3\n4\n5\n6\n7\neight\n9\n10\n', 'changes the context'));
-    const r = await forge.rebaseOntoBase(wt);
+    const r = await local.rebaseOntoBase(wt);
     assert.ok(r);
-    assert.equal(await forge.patchUnchanged(wt, r.from), true);
+    assert.equal(await local.patchUnchanged(wt, r.from), true);
   });
 
   it('is true after a rebase where the base adds lines above the hunk', async () => {
     const wt = scenario('shift', (o) => commit(o, 'feature.txt', '0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n', 'prepends a line'));
-    const r = await forge.rebaseOntoBase(wt);
+    const r = await local.rebaseOntoBase(wt);
     assert.ok(r);
-    assert.equal(await forge.patchUnchanged(wt, r.from), true);
+    assert.equal(await local.patchUnchanged(wt, r.from), true);
   });
 
   it('is false when the added lines differ after the rebase', async () => {
     const wt = scenario('differs', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
-    const r = await forge.rebaseOntoBase(wt);
+    const r = await local.rebaseOntoBase(wt);
     assert.ok(r);
     writeFileSync(join(wt, 'feature.txt'), '1\n2\n3\n4\n5\n6\n7\n8\n9\nTEN!\n');
     git(wt, 'commit', '-q', '--amend', '-a', '--no-edit');
-    assert.equal(await forge.patchUnchanged(wt, r.from), false);
+    assert.equal(await local.patchUnchanged(wt, r.from), false);
   });
 
   it('is false when there are no commits to compare (empty output)', async () => {
     const wt = scenario('empty', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
-    assert.equal(await forge.patchUnchanged(wt, git(wt, 'rev-parse', 'origin/main')), false);
+    assert.equal(await local.patchUnchanged(wt, git(wt, 'rev-parse', 'origin/main')), false);
   });
 
   it('is false when git fails', async () => {
     const wt = scenario('bad', (o) => commit(o, 'other.txt', 'x\n', 'unrelated'));
-    assert.equal(await forge.patchUnchanged(wt, 'deadbeefdeadbeef'), false);
+    assert.equal(await local.patchUnchanged(wt, 'deadbeefdeadbeef'), false);
   });
 });
 
-describe('GitHubForge fetchBase', () => {
+describe('LocalGit fetchBase', () => {
   it('updates origin/main only; the local branch and working tree stay', async () => {
     const wt = scenario('fetch', () => {});
     git(wt, 'checkout', '-q', 'main');
-    const local = git(wt, 'rev-parse', 'main');
+    const localTip = git(wt, 'rev-parse', 'main');
     const peer = join(dir, 'fetch-peer');
     git(dir, 'clone', '-q', join(dir, 'fetch-origin.git'), peer);
     commit(peer, 'new.txt', 'n\n', 'new on origin');
     git(peer, 'push', '-q', 'origin', 'main');
     const tip = git(peer, 'rev-parse', 'HEAD');
-    const f = new GitHubForge(wt);
+    const f = new LocalGit(wt);
     (f as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
     await f.fetchBase();
     assert.equal(git(wt, 'rev-parse', 'origin/main'), tip);
-    assert.equal(git(wt, 'rev-parse', 'main'), local);
-    assert.equal(git(wt, 'rev-parse', 'HEAD'), local);
+    assert.equal(git(wt, 'rev-parse', 'main'), localTip);
+    assert.equal(git(wt, 'rev-parse', 'HEAD'), localTip);
     assert.equal(existsSync(join(wt, 'new.txt')), false);
     assert.equal(git(wt, 'status', '--porcelain'), '');
   });
 });
 
-describe('GitHubForge updateCheckout', () => {
+describe('LocalGit updateCheckout', () => {
   /** A clone of a bare origin on main, with origin/main moved on by `other.txt`. */
-  function checkout(name: string, move = true): { clone: string; f: GitHubForge } {
+  function checkout(name: string, move = true): { clone: string; f: LocalGit } {
     const clone = scenario(name, (o) => {
       if (move) commit(o, 'other.txt', 'x\n', 'moved');
     });
     git(clone, 'checkout', '-q', 'main');
-    const f = new GitHubForge(clone);
+    const f = new LocalGit(clone);
     (f as unknown as { defaultBranchName: string }).defaultBranchName = 'main';
     return { clone, f };
   }
@@ -238,7 +238,7 @@ describe('GitHubForge updateCheckout', () => {
   });
 });
 
-describe('GitHubForge changedRanges and head', () => {
+describe('LocalGit changedRanges and head', () => {
   it('returns the old-side hunk ranges, an insertion as [a, a], a deleted file whole, skipping added files', async () => {
     const wt = scenario('ranges', () => {});
     const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
@@ -246,14 +246,14 @@ describe('GitHubForge changedRanges and head', () => {
     commit(wt, 'gone.txt', nums(5), 'gone');
     commit(wt, 'old.txt', nums(4), 'old');
     const before = git(wt, 'rev-parse', 'HEAD');
-    assert.equal(await forge.head(wt), before);
+    assert.equal(await local.head(wt), before);
     writeFileSync(join(wt, 'a.txt'), nums(30).replace('\n5\n', '\nfive\n').replace('\n6\n', '\n6\nnew\n').replace('\n20\n21\n', '\n'));
     git(wt, 'rm', '-q', 'gone.txt');
     git(wt, 'mv', 'old.txt', 'moved.txt');
     commit(wt, 'added.txt', 'x\n', 'added');
     git(wt, 'add', '-A');
     git(wt, 'commit', '-q', '-m', 'change');
-    const ranges = await forge.changedRanges(wt, before);
+    const ranges = await local.changedRanges(wt, before);
     assert.deepEqual(ranges.filter((r) => r.file === 'a.txt'), [
       { file: 'a.txt', start: 5, end: 5 },
       { file: 'a.txt', start: 6, end: 6 },
@@ -272,7 +272,7 @@ describe('GitHubForge changedRanges and head', () => {
     const next = lines.slice(1).map((l) => (l === 'l5' ? 'five' : l)).filter((l) => l !== '-- /dev/null');
     next[next.length - 2] = 'late';
     commit(wt, 'q.sql', next.join('\n') + '\n', 'change');
-    const ranges = await forge.changedRanges(wt, before);
+    const ranges = await local.changedRanges(wt, before);
     assert.deepEqual(ranges, [
       { file: 'q.sql', start: 1, end: 1 },
       { file: 'q.sql', start: 5, end: 5 },
@@ -283,11 +283,11 @@ describe('GitHubForge changedRanges and head', () => {
 
   it('throws when git fails', async () => {
     const wt = scenario('ranges-bad', () => {});
-    await assert.rejects(forge.changedRanges(wt, 'deadbeefdeadbeef'));
+    await assert.rejects(local.changedRanges(wt, 'deadbeefdeadbeef'));
   });
 });
 
-describe('GitHubForge addedRanges', () => {
+describe('LocalGit addedRanges', () => {
   it('returns the new-side ranges of added lines: a change, an insertion, a new file; none for deletions and deleted files', async () => {
     const wt = scenario('added-ranges', () => {});
     const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
@@ -299,7 +299,7 @@ describe('GitHubForge addedRanges', () => {
     commit(wt, 'added.txt', 'x\ny\nz\n', 'added');
     git(wt, 'add', '-A');
     git(wt, 'commit', '-q', '-m', 'change');
-    const ranges = await forge.addedRanges(wt, before);
+    const ranges = await local.addedRanges(wt, before);
     assert.deepEqual(ranges, [
       { file: 'a.txt', start: 5, end: 5 },
       { file: 'a.txt', start: 7, end: 8 },
@@ -312,16 +312,16 @@ describe('GitHubForge addedRanges', () => {
     commit(wt, 'q.txt', 'a\nb\nc\n', 'q');
     const before = git(wt, 'rev-parse', 'HEAD');
     commit(wt, 'q.txt', 'a\n++ b/evil\nc\n', 'change');
-    assert.deepEqual(await forge.addedRanges(wt, before), [{ file: 'q.txt', start: 2, end: 2 }]);
+    assert.deepEqual(await local.addedRanges(wt, before), [{ file: 'q.txt', start: 2, end: 2 }]);
   });
 
   it('throws when git fails', async () => {
     const wt = scenario('added-ranges-bad', () => {});
-    await assert.rejects(forge.addedRanges(wt, 'deadbeefdeadbeef'));
+    await assert.rejects(local.addedRanges(wt, 'deadbeefdeadbeef'));
   });
 });
 
-describe('GitHubForge diffRanges', () => {
+describe('LocalGit diffRanges', () => {
   const nums = (n: number) => Array.from({ length: n }, (_, i) => String(i + 1)).join('\n') + '\n';
 
   it('returns the new-side hunk ranges against the merge-base: a modified hunk, a pure deletion as [c, c], an added file whole, a deleted file as [0, 0]', async () => {
@@ -333,7 +333,7 @@ describe('GitHubForge diffRanges', () => {
     commit(wt, 'added.txt', nums(3), 'added');
     git(wt, 'add', '-A');
     git(wt, 'commit', '-q', '-m', 'change');
-    const ranges = await forge.diffRanges(wt);
+    const ranges = await local.diffRanges(wt);
     assert.deepEqual(ranges.filter((r) => r.file === 'a.txt'), [
       { file: 'a.txt', start: 1, end: 29 },
     ], 'a.txt is new on the branch, so whole');
@@ -351,7 +351,7 @@ describe('GitHubForge diffRanges', () => {
     git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     writeFileSync(join(wt, 'm.txt'), nums(30).replace('\n5\n', '\nfive\nfive b\n').replace('\n20\n21\n', '\n'));
     git(wt, 'commit', '-q', '-am', 'edit');
-    assert.deepEqual(await forge.diffRanges(wt), [
+    assert.deepEqual(await local.diffRanges(wt), [
       { file: 'm.txt', start: 5, end: 6 },
       { file: 'm.txt', start: 20, end: 20 },
     ]);
@@ -365,22 +365,22 @@ describe('GitHubForge diffRanges', () => {
     git(wt, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
     lines[3] = '++ b/other.txt';
     commit(wt, 'q.txt', lines.join('\n') + '\n', 'change');
-    assert.deepEqual(await forge.diffRanges(wt), [{ file: 'q.txt', start: 4, end: 4 }]);
+    assert.deepEqual(await local.diffRanges(wt), [{ file: 'q.txt', start: 4, end: 4 }]);
   });
 
   it('throws when git fails', async () => {
-    await assert.rejects(forge.diffRanges(join(dir, 'no-such-worktree')));
+    await assert.rejects(local.diffRanges(join(dir, 'no-such-worktree')));
   });
 });
 
-describe('GitHubForge base checkout', () => {
+describe('LocalGit base checkout', () => {
   it('lists the changes with status, without renames', async () => {
     const wt = scenario('status', () => {});
     mkdirSync(join(wt, 'test'));
     commit(wt, 'test/new.test.ts', 'n\n', 'add');
     git(wt, 'rm', '-q', 'feature.txt');
     git(wt, 'commit', '-q', '-m', 'rm');
-    const got = await forge.changedStatus(wt, 'origin/main');
+    const got = await local.changedStatus(wt, 'origin/main');
     assert.deepEqual(
       got.sort((a, b) => a.file.localeCompare(b.file)),
       [
@@ -409,7 +409,7 @@ describe('GitHubForge base checkout', () => {
     commit(wt, 'test/deep/c.test.ts', 'c\n', 'c');
     commit(wt, 'src.ts', 'code\n', 'code');
 
-    const path = await forge.baseCheckout(wt, tip, { write: ['test/a.test.ts', 'test/deep/c.test.ts'], remove: ['test/b.test.ts'] });
+    const path = await local.baseCheckout(wt, tip, { write: ['test/a.test.ts', 'test/deep/c.test.ts'], remove: ['test/b.test.ts'] });
     try {
       assert.ok(!path.startsWith(wt), 'outside the job worktree');
       assert.equal(git(path, 'rev-parse', 'HEAD'), tip);
@@ -418,7 +418,7 @@ describe('GitHubForge base checkout', () => {
       assert.equal(existsSync(join(path, 'test/b.test.ts')), false);
       assert.equal(existsSync(join(path, 'src.ts')), false, 'nothing else from the branch');
     } finally {
-      await forge.removeBaseCheckout(wt, path);
+      await local.removeBaseCheckout(wt, path);
     }
     assert.equal(existsSync(path), false);
     assert.equal(git(wt, 'worktree', 'list').includes(path), false);
@@ -440,14 +440,14 @@ describe('GitHubForge base checkout', () => {
     commit(wt, 'test/[ab].test.ts', 'class\n', 'class');
     commit(wt, 'test/*.test.ts', 'star\n', 'star');
 
-    const path = await forge.baseCheckout(wt, tip, { write: ['test/[ab].test.ts', 'test/*.test.ts'], remove: [] });
+    const path = await local.baseCheckout(wt, tip, { write: ['test/[ab].test.ts', 'test/*.test.ts'], remove: [] });
     try {
       assert.equal(readFileSync(join(path, 'test/[ab].test.ts'), 'utf8'), 'class\n');
       assert.equal(readFileSync(join(path, 'test/*.test.ts'), 'utf8'), 'star\n');
       assert.equal(readFileSync(join(path, 'test/a.test.ts'), 'utf8'), 'v1\n', 'a sibling the pattern would match stays at the base');
       assert.equal(readFileSync(join(path, 'test/b.test.ts'), 'utf8'), 'b\n');
     } finally {
-      await forge.removeBaseCheckout(wt, path);
+      await local.removeBaseCheckout(wt, path);
     }
     // And a removal of a pattern-named file leaves its siblings.
     git(wt, 'checkout', '-q', 'main');
@@ -455,13 +455,13 @@ describe('GitHubForge base checkout', () => {
     git(wt, 'push', '-q', 'origin', 'main');
     git(wt, 'fetch', '-q', 'origin', 'main');
     const tip2 = git(wt, 'rev-parse', 'origin/main');
-    const path2 = await forge.baseCheckout(wt, tip2, { write: [], remove: ['test/*.test.ts'] });
+    const path2 = await local.baseCheckout(wt, tip2, { write: [], remove: ['test/*.test.ts'] });
     try {
       assert.equal(existsSync(join(path2, 'test/*.test.ts')), false);
       assert.equal(readFileSync(join(path2, 'test/a.test.ts'), 'utf8'), 'v1\n');
       assert.equal(readFileSync(join(path2, 'test/b.test.ts'), 'utf8'), 'b\n');
     } finally {
-      await forge.removeBaseCheckout(wt, path2);
+      await local.removeBaseCheckout(wt, path2);
     }
   });
 
@@ -469,10 +469,10 @@ describe('GitHubForge base checkout', () => {
     const wt = scenario('checkout-parent', () => {});
     const parent = join(dir, 'verify');
     mkdirSync(parent);
-    const path = await forge.baseCheckout(wt, 'origin/main', { write: [], remove: [] }, parent);
+    const path = await local.baseCheckout(wt, 'origin/main', { write: [], remove: [] }, parent);
     assert.equal(join(path, '..'), parent);
     assert.ok(existsSync(join(path, '.git')));
-    await forge.removeBaseCheckout(wt, path);
+    await local.removeBaseCheckout(wt, path);
     assert.equal(existsSync(path), false);
     assert.equal(git(wt, 'worktree', 'list').includes(path), false);
   });
@@ -495,20 +495,68 @@ describe('GitHubForge base checkout', () => {
     mkdirSync(join(wt, 'linked'));
     commit(wt, 'linked/new.test.ts', 'new\n', 'dir');
 
-    const path = await forge.baseCheckout(wt, tip, { write: ['linked/new.test.ts'], remove: ['linked/gone.test.ts'] }, dir);
+    const path = await local.baseCheckout(wt, tip, { write: ['linked/new.test.ts'], remove: ['linked/gone.test.ts'] }, dir);
     try {
       assert.deepEqual(readdirSync(outside), ['gone.test.ts'], 'nothing written through the link');
       assert.equal(readFileSync(join(outside, 'gone.test.ts'), 'utf8'), 'keep\n');
     } finally {
-      await forge.removeBaseCheckout(wt, path);
+      await local.removeBaseCheckout(wt, path);
     }
   });
 
   it('removes what it made and throws when the base is unknown', async () => {
     const wt = scenario('checkout-bad', () => {});
     const before = git(wt, 'worktree', 'list');
-    await assert.rejects(forge.baseCheckout(wt, 'deadbeefdeadbeef', { write: [], remove: [] }));
+    await assert.rejects(local.baseCheckout(wt, 'deadbeefdeadbeef', { write: [], remove: [] }));
     assert.equal(git(wt, 'worktree', 'list'), before);
+  });
+});
+
+describe('LocalGit defaultBranch', () => {
+  /** A clone of a bare origin whose only branch is `trunk`. */
+  function trunkClone(name: string): string {
+    const origin = join(dir, `${name}-origin.git`);
+    const seed = join(dir, `${name}-seed`);
+    const clone = join(dir, `${name}-clone`);
+    mkdirSync(seed);
+    git(seed, 'init', '-q', '-b', 'trunk');
+    commit(seed, 'a.txt', 'a\n', 'init');
+    git(dir, 'init', '-q', '--bare', '-b', 'trunk', origin);
+    git(seed, 'push', '-q', origin, 'trunk');
+    git(dir, 'clone', '-q', origin, clone);
+    return clone;
+  }
+
+  it('reads origin/HEAD set by the clone, without gh', async () => {
+    const clone = trunkClone('dbclone');
+    const bin = join(dir, 'dbclone-bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\nexit 1\n');
+    chmodSync(join(bin, 'gh'), 0o755);
+    const savedPath = process.env.PATH;
+    process.env.PATH = `${bin}:${savedPath}`;
+    try {
+      const g = new LocalGit(clone);
+      assert.equal(await g.defaultBranch(), 'trunk');
+      assert.equal(await g.diffBase(), 'origin/trunk');
+    } finally {
+      process.env.PATH = savedPath;
+    }
+  });
+
+  it('sets origin/HEAD with set-head --auto when it is unset', async () => {
+    const clone = trunkClone('dbunset');
+    git(clone, 'remote', 'set-head', 'origin', '-d');
+    assert.throws(() => git(clone, 'symbolic-ref', 'refs/remotes/origin/HEAD'));
+    assert.equal(await new LocalGit(clone).defaultBranch(), 'trunk');
+    assert.equal(git(clone, 'symbolic-ref', 'refs/remotes/origin/HEAD'), 'refs/remotes/origin/trunk');
+  });
+
+  it('rejects, naming origin/HEAD, when there is no origin remote', async () => {
+    const repo = join(dir, 'db-noorigin');
+    mkdirSync(repo);
+    git(repo, 'init', '-q', '-b', 'trunk');
+    await assert.rejects(new LocalGit(repo).defaultBranch(), /default branch.*refs\/remotes\/origin\/HEAD/);
   });
 });
 
@@ -529,10 +577,10 @@ describe('repo hooks and repo config', () => {
     git(wt, 'checkout', '-q', 'feature');
     rmSync(marker);
 
-    const path = await forge.baseCheckout(wt, 'origin/main', { write: ['feature.txt'], remove: [] });
-    await forge.removeBaseCheckout(wt, path);
-    assert.equal(await forge.containsBase(wt), false);
-    assert.ok(await forge.rebaseOntoBase(wt));
+    const path = await local.baseCheckout(wt, 'origin/main', { write: ['feature.txt'], remove: [] });
+    await local.removeBaseCheckout(wt, path);
+    assert.equal(await local.containsBase(wt), false);
+    assert.ok(await local.rebaseOntoBase(wt));
     assert.equal(existsSync(marker), false, 'no hook ran');
   });
 
@@ -545,9 +593,9 @@ describe('repo hooks and repo config', () => {
     rmSync(marker);
 
     const refused = (e: unknown) => e instanceof UnsafeGitConfigError && e.dir === wt && /^core\.fsmonitor \(.*\/\.git\/config\)$/.test(e.keys[0]!);
-    await assert.rejects(forge.head(wt), refused);
-    await assert.rejects(forge.rebaseOntoBase(wt), refused);
-    await assert.rejects(forge.containsBase(wt), refused);
+    await assert.rejects(local.head(wt), refused);
+    await assert.rejects(local.rebaseOntoBase(wt), refused);
+    await assert.rejects(local.containsBase(wt), refused);
     assert.equal(existsSync(marker), false, 'the program never ran');
   });
 
@@ -588,7 +636,7 @@ describe('repo hooks and repo config', () => {
     git(root, 'config', 'extensions.worktreeConfig', 'true');
     git(path, 'config', '--worktree', 'core.fsmonitor', 'x');
     assert.deepEqual(await unsafeGitConfig(root), [], 'the main checkout does not show it');
-    const worktrees = new GitWorktrees(root, async () => 'main');
+    const worktrees = new GitWorktrees(root, async () => 'origin/main');
     await assert.rejects(worktrees.remove(path, 'linked', { dryRun: false, deleteBranch: true }), (e) => e instanceof UnsafeGitConfigError && e.dir === path);
     assert.ok(existsSync(path), 'nothing removed');
   });
@@ -605,7 +653,7 @@ describe('repo hooks and repo config', () => {
     const savedPath = process.env.PATH;
     process.env.PATH = `${bin}:${savedPath}`;
     try {
-      const worktrees = new WtWorktrees(root, async () => 'main');
+      const worktrees = new WtWorktrees(root, async () => 'origin/main');
       assert.deepEqual(await worktrees.create('job-branch'), { path: created });
       assert.deepEqual(logged(), [['-C', root, 'switch', '--create', 'job-branch', '--base', 'origin/main', '--no-cd', '--yes', '--format', 'json']]);
 
@@ -638,7 +686,7 @@ describe('repo hooks and repo config', () => {
     const savedPath = process.env.PATH;
     process.env.PATH = `${bin}:${savedPath}`;
     try {
-      await forge.markReady(5);
+      await new GitHubProposals(dir, local).markReady(5);
       assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['pr view 5 --json isDraft', 'pr ready 5', 'pr ready 5']);
     } finally {
       process.env.PATH = savedPath;

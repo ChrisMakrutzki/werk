@@ -60,7 +60,7 @@ describe('the gate records held paths', () => {
     assert.deepEqual(job(ctx).mergeHolds, ['CLAUDE.md']);
     await next(ctx);
     assert.equal(job(ctx).stage, 'ready-to-merge');
-    assert.equal((await ctx.forge.prState(700)).state, 'open');
+    assert.equal((await ctx.proposals.prState(700)).state, 'open');
     assert.equal(waitingOn(job(ctx), ctx.config), 'person');
     assert.match(waitingFor(job(ctx), ctx.config, [])!, /holds: CLAUDE\.md/);
     assert.deepEqual(awaitingReview(ctx), [7]);
@@ -163,7 +163,7 @@ describe('a job gated before werk recorded holds', () => {
     ctx.store.save({ ...job(ctx), stage: 'ready-to-merge', feedback: undefined, gated: { head: 'fixture-head-7', base: 'tip' } });
     assert.equal(job(ctx).mergeHolds, undefined);
     await next(ctx);
-    assert.equal((await ctx.forge.prState(700)).state, 'open');
+    assert.equal((await ctx.proposals.prState(700)).state, 'open');
     assert.notEqual(job(ctx).stage, 'done');
   });
 });

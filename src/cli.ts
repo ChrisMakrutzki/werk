@@ -499,7 +499,7 @@ async function main(argv: string[]): Promise<number> {
           const done = entries.filter((e) => e.kind === 'transition' && e.to === 'done').map((e) => e.at).sort();
           let fixes: LaterFixes;
           try {
-            fixes = { reverts: await ctx.forge.reverts(), mentions: done[0] === undefined ? [] : await ctx.source.mentions(done[0]) };
+            fixes = { reverts: await ctx.git.reverts(), mentions: done[0] === undefined ? [] : await ctx.source.mentions(done[0]) };
           } catch (e) {
             fixes = { error: (e as Error).message };
           }

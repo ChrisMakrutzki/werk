@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { type ExecError, GH_RETRY_DELAYS_MS, type RetryOptions, type RunOptions, run, runRetried } from './exec.js';
-import { MergeRefusedError, type Forge, type PrState, type RemoveOptions, type Worktrees } from './ports.js';
+import { MergeRefusedError, type Git, type PrState, type Proposals, type RemoveOptions, type Worktrees } from './ports.js';
 
 // An agent can write the repo's shared .git: its hooks and config must not make werk's own git run a program.
 
@@ -113,95 +113,41 @@ const gh = (cwd: string, args: string[], input?: string, repeatable = true) =>
   guarded(cwd, 'gh', args, { cwd, ...(input !== undefined ? { input } : {}), retry: { delaysMs: GH_RETRY_DELAYS_MS, repeatable } });
 const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
 
-/** Pull requests via gh, branches via git. `root` is the main checkout. */
-export class GitHubForge implements Forge {
+/** Plain git for the repo at `root`, the main checkout; never calls gh. */
+export class LocalGit implements Git {
   private defaultBranchName?: string;
 
   constructor(private root: string) {}
 
   async defaultBranch(): Promise<string> {
-    this.defaultBranchName ??= (await gh(this.root, ['repo', 'view', '--json', 'defaultBranchRef', '--jq', '.defaultBranchRef.name'])).trim();
-    return this.defaultBranchName;
-  }
-
-  private async base(): Promise<string> {
-    return `origin/${await this.defaultBranch()}`;
-  }
-
-  async push(worktree: string, branch: string): Promise<void> {
-    // The branch belongs to the job; a builder may have rewritten its own commits.
-    await git(worktree, 'push', '--force-with-lease', '-u', 'origin', `HEAD:refs/heads/${branch}`);
-  }
-
-  async createDraftPr(worktree: string, branch: string, title: string, body: string) {
-    const out = await gh(worktree, ['pr', 'create', '--draft', '--head', branch, '--base', await this.defaultBranch(), '--title', title, '--body-file', '-'], body, false);
-    const url = out.trim().split('\n').at(-1)!;
-    const m = /\/pull\/(\d+)$/.exec(url);
-    if (!m) throw new Error(`could not read the PR number from gh output: ${out}`);
-    return { number: Number(m[1]), url };
-  }
-
-  async updatePr(pr: number, title: string, body: string): Promise<void> {
-    await gh(this.root, ['pr', 'edit', String(pr), '--title', title, '--body-file', '-'], body);
-  }
-
-  async markReady(pr: number): Promise<void> {
-    // A PR back from a conflict fix is ready already.
-    const { isDraft } = await ghJson<{ isDraft: boolean }>(this.root, ['pr', 'view', String(pr), '--json', 'isDraft']);
-    if (isDraft) await gh(this.root, ['pr', 'ready', String(pr)]);
-  }
-
-  async commentPr(pr: number, body: string): Promise<void> {
-    await gh(this.root, ['pr', 'comment', String(pr), '--body-file', '-'], body, false);
-  }
-
-  async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
-    // gh pr checks exits non-zero while checks run or fail, and when the PR has none; the JSON says which.
-    let out: string;
+    if (this.defaultBranchName !== undefined) return this.defaultBranchName;
+    const read = async () => (await git(this.root, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD')).trim().replace(/^origin\//, '');
+    let name: string;
     try {
-      out = await gh(this.root, ['pr', 'checks', String(pr), '--json', 'name,bucket']);
+      try {
+        name = await read();
+      } catch (e) {
+        if ((e as ExecError).code !== 1) throw e;
+        // origin/HEAD is unset: ask the remote once.
+        await git(this.root, 'remote', 'set-head', 'origin', '--auto');
+        name = await read();
+      }
     } catch (e) {
       if (e instanceof UnsafeGitConfigError) throw e;
-      const err = e as ExecError;
-      if (/no checks reported/i.test(err.stderr)) return { state: 'passing', detail: 'no checks configured' };
-      out = err.stdout;
-      if (!out.trim()) throw e;
+      const first = ((e as Error).message ?? String(e)).split('\n')[0];
+      throw new Error(`could not read the default branch from refs/remotes/origin/HEAD: ${first}`);
     }
-    const checks = JSON.parse(out) as { name: string; bucket: string }[];
-    const failed = checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').map((c) => c.name);
-    if (failed.length) return { state: 'failing', detail: `checks failed: ${failed.join(', ')}` };
-    const pending = checks.filter((c) => c.bucket === 'pending').map((c) => c.name);
-    if (pending.length) return { state: 'pending', detail: `checks still pending: ${pending.join(', ')}` };
-    return { state: 'passing', detail: `${checks.length} checks passed` };
-  }
-
-  async merge(pr: number, expectedHead: string): Promise<void> {
-    try {
-      await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false', '--match-head-commit', expectedHead]);
-    } catch (e) {
-      // Compare heads rather than gh's message: a refusal is the PR head not being the gated one.
-      const head = await ghJson<{ headRefOid: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefOid']).then((r) => r.headRefOid, () => expectedHead);
-      if (head !== expectedHead) throw new MergeRefusedError(head, expectedHead);
-      throw e;
-    }
-    // The local branch belongs to the worktree, which cleanup removes; the remote branch goes here.
-    const { headRefName } = await ghJson<{ headRefName: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefName']);
-    await git(this.root, 'push', 'origin', '--delete', headRefName).catch(() => undefined);
-  }
-
-  async prState(pr: number): Promise<PrState> {
-    const r = await ghJson<{ state: string; mergeable: string }>(this.root, ['pr', 'view', String(pr), '--json', 'state,mergeable']);
-    const state = r.state === 'MERGED' ? 'merged' : r.state === 'CLOSED' ? 'closed' : 'open';
-    return { state, conflicting: state === 'open' && r.mergeable === 'CONFLICTING' };
+    this.defaultBranchName = name;
+    return name;
   }
 
   async changedFiles(worktree: string): Promise<string[]> {
-    const out = await git(worktree, 'diff', '--name-only', `${await this.base()}...HEAD`);
+    const out = await git(worktree, 'diff', '--name-only', `${await this.diffBase()}...HEAD`);
     return out.split('\n').filter(Boolean);
   }
 
   async changedLines(worktree: string): Promise<number> {
-    const out = await git(worktree, 'diff', '--numstat', `${await this.base()}...HEAD`);
+    const out = await git(worktree, 'diff', '--numstat', `${await this.diffBase()}...HEAD`);
     let total = 0;
     for (const line of out.split('\n').filter(Boolean)) {
       const [added, deleted] = line.split('\t');
@@ -223,7 +169,7 @@ export class GitHubForge implements Forge {
   }
 
   async diffRanges(worktree: string): Promise<{ file: string; start: number; end: number }[]> {
-    return this.hunkRanges(await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', `${await this.base()}...HEAD`), 'hunks');
+    return this.hunkRanges(await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--no-renames', `${await this.diffBase()}...HEAD`), 'hunks');
   }
 
   /** The hunk ranges of a `git diff -U0 --no-renames` output: `old` side, `new` side without empty hunks, or `hunks`: the new side with a pure deletion as [c, c] and a deleted file as [0, 0]. */
@@ -272,12 +218,12 @@ export class GitHubForge implements Forge {
   }
 
   async log(worktree: string): Promise<string> {
-    return (await git(worktree, 'log', '--oneline', `${await this.base()}..HEAD`)).trim();
+    return (await git(worktree, 'log', '--oneline', `${await this.diffBase()}..HEAD`)).trim();
   }
 
   async carriedBranches(worktree: string, branches: string[]): Promise<string[]> {
     if (!branches.length) return [];
-    const base = await this.base();
+    const base = await this.diffBase();
     const mine = new Set((await git(worktree, 'rev-list', `${base}..HEAD`)).split('\n').filter(Boolean));
     const carried: string[] = [];
     for (const branch of branches) {
@@ -338,7 +284,7 @@ export class GitHubForge implements Forge {
 
   async updateCheckout(): Promise<{ reason?: string; branch: string; moved: boolean }> {
     const branch = await this.defaultBranch();
-    const remote = `origin/${branch}`;
+    const remote = await this.diffBase();
     try {
       await git(this.root, 'fetch', '--quiet', 'origin', branch);
       let current: string;
@@ -368,7 +314,7 @@ export class GitHubForge implements Forge {
     const branch = await this.defaultBranch();
     await git(worktree, 'fetch', '--quiet', 'origin', branch);
     try {
-      await git(worktree, 'merge-base', '--is-ancestor', `origin/${branch}`, 'HEAD');
+      await git(worktree, 'merge-base', '--is-ancestor', await this.diffBase(), 'HEAD');
       return true;
     } catch (e) {
       if ((e as ExecError).code === 1) return false;
@@ -378,7 +324,7 @@ export class GitHubForge implements Forge {
 
   async reverts(): Promise<{ sha: string; message: string }[]> {
     await this.fetchBase();
-    const out = await git(this.root, 'log', await this.base(), '--grep=^Revert', '--format=%H%x00%B%x1e');
+    const out = await git(this.root, 'log', await this.diffBase(), '--grep=^Revert', '--format=%H%x00%B%x1e');
     return out
       .split('\x1e')
       .map((r) => r.replace(/^\n/, ''))
@@ -391,22 +337,21 @@ export class GitHubForge implements Forge {
   }
 
   async revs(worktree: string): Promise<{ head: string; base: string }> {
-    const branch = await this.defaultBranch();
     const head = (await git(worktree, 'rev-parse', 'HEAD')).trim();
-    const base = (await git(worktree, 'merge-base', 'HEAD', `origin/${branch}`)).trim();
+    const base = (await git(worktree, 'merge-base', 'HEAD', await this.diffBase())).trim();
     return { head, base };
   }
 
   async baseTip(worktree: string): Promise<string> {
     const branch = await this.defaultBranch();
     await git(worktree, 'fetch', '--quiet', 'origin', branch);
-    return (await git(worktree, 'rev-parse', `origin/${branch}`)).trim();
+    return (await git(worktree, 'rev-parse', await this.diffBase())).trim();
   }
 
   async rebaseOntoBase(worktree: string): Promise<{ from: string } | null> {
     const from = (await git(worktree, 'rev-parse', 'HEAD')).trim();
     try {
-      await git(worktree, 'rebase', await this.base());
+      await git(worktree, 'rebase', await this.diffBase());
       return { from };
     } catch (e) {
       // A refusal ran nothing: it is not a conflict for the builder to resolve.
@@ -419,7 +364,7 @@ export class GitHubForge implements Forge {
   async patchUnchanged(worktree: string, from: string): Promise<boolean> {
     try {
       // Compare the branch's own added and removed lines: zero-context patches, so context the base changed does not count.
-      const base = await this.base();
+      const base = await this.diffBase();
       const oldBase = (await git(worktree, 'merge-base', from, base)).trim();
       const patch = async (...range: string[]) =>
         (await git(worktree, 'diff', '-U0', '--no-color', '--no-ext-diff', '--binary', ...range))
@@ -436,7 +381,82 @@ export class GitHubForge implements Forge {
   }
 
   async diffBase(): Promise<string> {
-    return this.base();
+    return `origin/${await this.defaultBranch()}`;
+  }
+}
+
+/** Pull requests via gh; the branch goes up with git. `root` is the main checkout, `git` supplies the default branch. */
+export class GitHubProposals implements Proposals {
+  constructor(
+    private root: string,
+    private repo: Git,
+  ) {}
+
+  async push(worktree: string, branch: string): Promise<void> {
+    // The branch belongs to the job; a builder may have rewritten its own commits.
+    await git(worktree, 'push', '--force-with-lease', '-u', 'origin', `HEAD:refs/heads/${branch}`);
+  }
+
+  async createDraftPr(worktree: string, branch: string, title: string, body: string) {
+    const out = await gh(worktree, ['pr', 'create', '--draft', '--head', branch, '--base', await this.repo.defaultBranch(), '--title', title, '--body-file', '-'], body, false);
+    const url = out.trim().split('\n').at(-1)!;
+    const m = /\/pull\/(\d+)$/.exec(url);
+    if (!m) throw new Error(`could not read the PR number from gh output: ${out}`);
+    return { number: Number(m[1]), url };
+  }
+
+  async updatePr(pr: number, title: string, body: string): Promise<void> {
+    await gh(this.root, ['pr', 'edit', String(pr), '--title', title, '--body-file', '-'], body);
+  }
+
+  async markReady(pr: number): Promise<void> {
+    // A PR back from a conflict fix is ready already.
+    const { isDraft } = await ghJson<{ isDraft: boolean }>(this.root, ['pr', 'view', String(pr), '--json', 'isDraft']);
+    if (isDraft) await gh(this.root, ['pr', 'ready', String(pr)]);
+  }
+
+  async commentPr(pr: number, body: string): Promise<void> {
+    await gh(this.root, ['pr', 'comment', String(pr), '--body-file', '-'], body, false);
+  }
+
+  async checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }> {
+    // gh pr checks exits non-zero while checks run or fail, and when the PR has none; the JSON says which.
+    let out: string;
+    try {
+      out = await gh(this.root, ['pr', 'checks', String(pr), '--json', 'name,bucket']);
+    } catch (e) {
+      if (e instanceof UnsafeGitConfigError) throw e;
+      const err = e as ExecError;
+      if (/no checks reported/i.test(err.stderr)) return { state: 'passing', detail: 'no checks configured' };
+      out = err.stdout;
+      if (!out.trim()) throw e;
+    }
+    const checks = JSON.parse(out) as { name: string; bucket: string }[];
+    const failed = checks.filter((c) => c.bucket === 'fail' || c.bucket === 'cancel').map((c) => c.name);
+    if (failed.length) return { state: 'failing', detail: `checks failed: ${failed.join(', ')}` };
+    const pending = checks.filter((c) => c.bucket === 'pending').map((c) => c.name);
+    if (pending.length) return { state: 'pending', detail: `checks still pending: ${pending.join(', ')}` };
+    return { state: 'passing', detail: `${checks.length} checks passed` };
+  }
+
+  async merge(pr: number, expectedHead: string): Promise<void> {
+    try {
+      await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false', '--match-head-commit', expectedHead]);
+    } catch (e) {
+      // Compare heads rather than gh's message: a refusal is the PR head not being the gated one.
+      const head = await ghJson<{ headRefOid: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefOid']).then((r) => r.headRefOid, () => expectedHead);
+      if (head !== expectedHead) throw new MergeRefusedError(head, expectedHead);
+      throw e;
+    }
+    // The local branch belongs to the worktree, which cleanup removes; the remote branch goes here.
+    const { headRefName } = await ghJson<{ headRefName: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefName']);
+    await git(this.root, 'push', 'origin', '--delete', headRefName).catch(() => undefined);
+  }
+
+  async prState(pr: number): Promise<PrState> {
+    const r = await ghJson<{ state: string; mergeable: string }>(this.root, ['pr', 'view', String(pr), '--json', 'state,mergeable']);
+    const state = r.state === 'MERGED' ? 'merged' : r.state === 'CLOSED' ? 'closed' : 'open';
+    return { state, conflicting: state === 'open' && r.mergeable === 'CONFLICTING' };
   }
 }
 
@@ -444,15 +464,15 @@ export class GitHubForge implements Forge {
 export class WtWorktrees implements Worktrees {
   constructor(
     private root: string,
-    private defaultBranch: () => Promise<string>,
+    private baseRef: () => Promise<string>,
   ) {}
 
   async create(branch: string) {
-    const base = await this.defaultBranch();
-    await git(this.root, 'fetch', '--quiet', 'origin', base);
+    const base = await this.baseRef();
+    await git(this.root, 'fetch', '--quiet', 'origin', base.replace(/^origin\//, ''));
     // No --no-hooks: wt reads project hooks from the worktree it runs in, here the main checkout (the user's own, which no job writes), not the new worktree.
     // Users rely on pre-start/post-start there for setup such as `npm ci`.
-    const r = JSON.parse(await guarded(this.root, 'wt', ['-C', this.root, 'switch', '--create', branch, '--base', `origin/${base}`, '--no-cd', '--yes', '--format', 'json'])) as { path: string };
+    const r = JSON.parse(await guarded(this.root, 'wt', ['-C', this.root, 'switch', '--create', branch, '--base', base, '--no-cd', '--yes', '--format', 'json'])) as { path: string };
     return { path: r.path };
   }
 
@@ -472,14 +492,14 @@ export class WtWorktrees implements Worktrees {
 export class GitWorktrees implements Worktrees {
   constructor(
     private root: string,
-    private defaultBranch: () => Promise<string>,
+    private baseRef: () => Promise<string>,
   ) {}
 
   async create(branch: string) {
-    const base = await this.defaultBranch();
+    const base = await this.baseRef();
     const path = join(dirname(this.root), `${basename(this.root)}-${branch.replaceAll('/', '-')}`);
-    await git(this.root, 'fetch', '--quiet', 'origin', base);
-    await git(this.root, 'worktree', 'add', '--no-track', path, '-b', branch, `origin/${base}`);
+    await git(this.root, 'fetch', '--quiet', 'origin', base.replace(/^origin\//, ''));
+    await git(this.root, 'worktree', 'add', '--no-track', path, '-b', branch, base);
     return { path };
   }
 
