@@ -130,11 +130,14 @@ describe('merge.via = "local"', () => {
     ok('next', '--only', '7');
     assert.equal(stage(), 'gate');
     assert.deepEqual(lands(), []);
+    assert.equal(log().filter((e) => e.kind === 'land-refused').length, 0);
+    assert.ok(log().some((e) => e.kind === 'transition' && e.event === 'behind'));
     assert.equal(ok('gate', '7').stage, 'ready-to-merge');
     ok('next', '--only', '7');
     assert.equal(stage(), 'done');
     assert.equal(lands().length, 1);
     assert.match(lands()[0]!, /^fixture-head-7-rebased-fixture-base-moved fixture-base-moved /);
+    assert.equal(log().filter((e) => e.kind === 'land-refused').length, 0);
   });
 });
 
