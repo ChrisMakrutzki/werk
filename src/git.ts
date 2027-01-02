@@ -356,18 +356,17 @@ export class LocalGit implements Git {
     return (await git(this.root, 'status', '--porcelain', '--untracked-files=no')).trim() ? 'dirty' : 'clean';
   }
 
-  /** Moves `refs/heads/<branch>` from `from` to `to` (compare-and-swap; false when it is no longer `from`), then brings the main checkout along when it is on that branch and clean. */
-  private async moveBase(branch: string, from: string, to: string): Promise<boolean> {
+  /** Moves `refs/heads/<branch>` from `from` to `to`, then brings the main checkout along when it is on that branch and clean. The move is a compare-and-swap: when the ref is no longer `from` (something else moved it), the ref and the checkout are both left as they are, and the next fetch tries again. */
+  private async moveBase(branch: string, from: string, to: string): Promise<void> {
     // Judged before the ref moves: after it, the checkout's index differs from its HEAD.
     const state = await this.checkoutState(branch);
     try {
       await git(this.root, 'update-ref', `refs/heads/${branch}`, to, from);
     } catch (e) {
       if (e instanceof UnsafeGitConfigError) throw e;
-      return false;
+      return;
     }
     if (state === 'clean') await git(this.root, 'read-tree', '-u', '-m', from, to);
-    return true;
   }
 
   async land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }> {
