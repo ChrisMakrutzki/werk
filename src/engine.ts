@@ -9,7 +9,7 @@ import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { agentInJobContainer, buildSandbox, type Config, ConfigError, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
 import { FixtureGit, FixtureProposals, FixtureSource, FixtureWorktrees } from './fixture.js';
-import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, WtWorktrees } from './git.js';
+import { BaseBranchError, GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
@@ -201,9 +201,15 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
   }
 }
 
-/** The base branch's name for the texts that name it: only a local merge shows it (`waitingFor`); a PR names no branch. */
+/** The base branch's name for the texts that name it: only a local merge shows it (`waitingFor`); a PR names no branch. `undefined` also when no base branch is found, so the texts say `the base branch`; any other error propagates. */
 export async function localBase(ctx: Pick<Ctx, 'config' | 'git'>): Promise<string | undefined> {
-  return ctx.config.merge.via === 'local' ? ctx.git.defaultBranch() : undefined;
+  if (ctx.config.merge.via !== 'local') return undefined;
+  try {
+    return await ctx.git.defaultBranch();
+  } catch (e) {
+    if (e instanceof BaseBranchError) return undefined;
+    throw e;
+  }
 }
 
 export function stickyBody(config: Config, job: Job, jobs: Job[] = [], base?: string): string {

@@ -114,7 +114,7 @@ const gh = (cwd: string, args: string[], input?: string, repeatable = true) =>
 const ghJson = async <T>(cwd: string, args: string[]) => JSON.parse(await gh(cwd, args)) as T;
 
 /** No branch to use as the base was found. */
-class BaseBranchError extends Error {}
+export class BaseBranchError extends Error {}
 
 /** How a job reaches the base: `via = "pr"` goes through GitHub; `local` lands on the local base branch, and `push = "main"` also on `origin`. */
 export interface MergeMode {

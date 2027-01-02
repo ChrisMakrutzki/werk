@@ -5,8 +5,9 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
-import { type Action, advance, EffectError, landTrailers, findingAddressed, findingEntry, makeCtx, next, resume, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError } from '../src/engine.js';
-import { UnsafeGitConfigError } from '../src/git.js';
+import { type Action, advance, EffectError, landTrailers, findingAddressed, findingEntry, localBase, makeCtx, next, resume, routinesTable, routineStats, sandboxedAsExec, type Ctx, UsageError, waitingFor } from '../src/engine.js';
+import { execFileSync } from 'node:child_process';
+import { LocalGit, UnsafeGitConfigError } from '../src/git.js';
 import type { Event } from '../src/machine.js';
 import type { Routine } from '../src/routines.js';
 import { type Job, newJob } from '../src/types.js';
@@ -482,5 +483,49 @@ describe('landTrailers', () => {
     const multi = lines(config(), job({ approval: { by: ' Ada\r\n Reviewed-by: Eve\t', head: 'h1' } }));
     assert.equal(multi.at(-1), 'Approved-by: Ada Reviewed-by: Eve');
     assert.equal(multi.length, 4);
+  });
+});
+
+describe('localBase', () => {
+  let repos: string;
+  beforeEach(() => {
+    repos = mkdtempSync(join(tmpdir(), 'werk-localbase-'));
+  });
+  afterEach(() => rmSync(repos, { recursive: true, force: true }));
+
+  const repo = (branch: string) => {
+    const r = join(repos, branch);
+    mkdirSync(r);
+    const git = (...args: string[]) => execFileSync('git', ['-C', r, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args]);
+    git('init', '-q', '-b', branch);
+    writeFileSync(join(r, 'a.txt'), 'a\n');
+    git('add', 'a.txt');
+    git('commit', '-q', '-m', 'init');
+    return new LocalGit(r, { via: 'local', push: 'none' });
+  };
+  const local = config({ merge: { via: 'local', auto: 'always' } });
+
+  it('no base branch found: undefined, and the text says "the base branch"', async () => {
+    const ctx = { config: local, git: repo('dev') };
+    const base = await localBase(ctx);
+    assert.equal(base, undefined);
+    const j: Job = { ...newJob(1), stage: 'ready-to-merge' };
+    assert.match(waitingFor(j, local, [], base)!, /werk lands it on the base branch then/);
+  });
+
+  it('a base branch found: its name', async () => {
+    assert.equal(await localBase({ config: local, git: repo('main') }), 'main');
+  });
+
+  it('any other error propagates unchanged', async () => {
+    for (const err of [new Error('boom'), new UnsafeGitConfigError('/r', ['core.fsmonitor (.git/config)'])]) {
+      const git = { defaultBranch: async () => { throw err; } } as unknown as Ctx['git'];
+      await assert.rejects(localBase({ config: local, git }), (e) => e === err);
+    }
+  });
+
+  it('merge.via = "pr": undefined without calling git', async () => {
+    const git = { defaultBranch: async () => { throw new Error('called'); } } as unknown as Ctx['git'];
+    assert.equal(await localBase({ config: config({ merge: { via: 'pr' } }), git }), undefined);
   });
 });
