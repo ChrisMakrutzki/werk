@@ -22,6 +22,8 @@
 //   base-checkouts/<issue>/  the base checkout of the reproduction check, made with the overlaid files created in it (content is irrelevant) and deleted on removal
 //   reverts.json  commits on the base whose subject starts with Revert: [{sha, message}]; none when missing
 //   issues and prs may carry `created` (ISO time): `mentions(since)` returns those created at or after `since`; one without is never returned
+//   pr-heads/<issue>  marker: the PR branch's head on the forge, as if someone else pushed; `merge` refuses when its trimmed content is not the expected head; a push of the branch removes it
+//   merges.log  one `<pr> <expectedHead>` line per `merge` call, refused or not
 //   worktrees/<branch>/  created worktrees
 //   pushes.log
 //   fetches.log  one line per fetchBase call: the default branch
@@ -31,7 +33,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import type { ExportedIssue, Exporter, Forge, IssueState, PrState, RemoveOptions, Source, Worktrees } from './ports.js';
+import { MergeRefusedError, type ExportedIssue, type Exporter, type Forge, type IssueState, type PrState, type RemoveOptions, type Source, type Worktrees } from './ports.js';
 import type { Issue, Status } from './types.js';
 
 interface IssueFile extends Omit<Issue, 'number' | 'open' | 'closedAs' | 'comments'> {
@@ -207,6 +209,9 @@ export class FixtureForge implements Forge {
   }
   async push(_worktree: string, branch: string): Promise<void> {
     appendFileSync(join(this.dir, 'pushes.log'), `${branch}\n`);
+    // Werk's push replaces whatever head the forge's branch had.
+    const issue = /#(\d+)$/.exec(branch)?.[1];
+    if (issue) rmSync(join(this.dir, 'pr-heads', issue), { force: true });
   }
   async createDraftPr(_worktree: string, branch: string, title: string, body: string) {
     const dir = join(this.dir, 'prs');
@@ -232,10 +237,16 @@ export class FixtureForge implements Forge {
     const state = readJson<PrFile>(this.prPath(pr)).checks ?? 'passing';
     return { state, detail: state === 'failing' ? 'checks failed: ci' : state === 'pending' ? 'checks still pending: ci' : state };
   }
-  async merge(pr: number): Promise<void> {
+  async merge(pr: number, expectedHead: string): Promise<void> {
+    appendFileSync(join(this.dir, 'merges.log'), `${pr} ${expectedHead}\n`);
+    const merged = /#(\d+)$/.exec(readJson<PrFile>(this.prPath(pr)).branch)?.[1];
+    const marker = merged ? join(this.dir, 'pr-heads', merged) : '';
+    if (marker && existsSync(marker)) {
+      const head = readFileSync(marker, 'utf8').trim();
+      if (head !== expectedHead) throw new MergeRefusedError(head, expectedHead);
+    }
     writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), state: 'merged' });
     // The base moves: every other open branch is now behind it.
-    const merged = /#(\d+)$/.exec(readJson<PrFile>(this.prPath(pr)).branch)?.[1];
     writeFileSync(join(this.dir, 'base'), `fixture-base-after-${pr}\n`);
     const wt = join(this.dir, 'worktrees');
     if (existsSync(wt)) {

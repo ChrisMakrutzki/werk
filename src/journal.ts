@@ -38,6 +38,8 @@ export type JournalEvent =
   | { kind: 'spec-edited'; path: string }
   /** The gate's changed paths that match the hold globs changed while the merge policy would let werk merge: a person merges while any is listed. */
   | { kind: 'merge-hold'; paths: string[] }
+  /** GitHub refused to merge the PR: its head is not the commit the gate passed on. */
+  | { kind: 'merge-refused'; pr: number; head: string; gated: string }
   /** werk refused to run git in `path`: repo git config names a program (`key (file)` each). */
   | { kind: 'git-config'; path: string; keys: string[] };
 
@@ -236,6 +238,9 @@ export function describe(e: JournalEntry, source: { kind: string } = { kind: 'gi
       break;
     case 'merge-hold':
       what = e.paths.length ? `merge held for a person: changes ${e.paths.join(', ')}` : 'merge hold released';
+      break;
+    case 'merge-refused':
+      what = `merge refused: the PR head is ${e.head}, the gate passed on ${e.gated}`;
       break;
     case 'git-config':
       what = `refused to run git in ${e.path}: repo git config names a program: ${e.keys.join(', ')}`;

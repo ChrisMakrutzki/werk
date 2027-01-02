@@ -71,6 +71,16 @@ export interface PrState {
   conflicting: boolean;
 }
 
+/** The forge refused to merge: the PR's head is not the commit the gate passed on. */
+export class MergeRefusedError extends Error {
+  constructor(
+    readonly head: string,
+    readonly expected: string,
+  ) {
+    super(`merge refused: the PR head is ${head}, the gate passed on ${expected}`);
+  }
+}
+
 /** Git and pull requests. */
 export interface Forge {
   defaultBranch(): Promise<string>;
@@ -82,8 +92,8 @@ export interface Forge {
   commentPr(pr: number, body: string): Promise<void>;
   /** The PR's CI checks: all passed (or none configured), some still running, or one failed (named in detail). */
   checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }>;
-  /** Squash-merges the PR and deletes its remote branch. */
-  merge(pr: number): Promise<void>;
+  /** Squash-merges the PR only when its head is `expectedHead`, then deletes its remote branch; throws `MergeRefusedError` when the head differs. */
+  merge(pr: number, expectedHead: string): Promise<void>;
   prState(pr: number): Promise<PrState>;
   /** Files changed on the branch: `git diff <default>...HEAD --name-only`. */
   changedFiles(worktree: string): Promise<string[]>;
