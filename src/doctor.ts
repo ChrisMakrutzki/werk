@@ -4,7 +4,7 @@ import { accessSync, constants, existsSync, readdirSync, readFileSync } from 'no
 import { isAbsolute, join, resolve } from 'node:path';
 import { type Config, ConfigError, loadConfig, repoSlug, sandboxImage, sandboxesInUse } from './config.js';
 import { CHECK_PLACEHOLDERS, resolveRunner } from './engine.js';
-import { firstWord, run, which } from './exec.js';
+import { ExecError, firstWord, run, which } from './exec.js';
 import { ISSUES_DIR, issueFileNumber, logFileNumber, parseIssueFile, TEMP_PREFIX } from './files.js';
 import { gitEnv, LocalGit, unsafeGitConfig } from './git.js';
 import { resolveBoard, writeBoardCache } from './github.js';
@@ -261,18 +261,75 @@ export async function mergeChecks(config: Config, root: string): Promise<Check[]
   const { via, push } = config.merge;
   if (via === 'pr') return [{ name: 'merge via', ok: true, detail: 'pull requests on GitHub' }];
   const checks: Check[] = [await attempt('merge via', async () => `lands on ${await new LocalGit(root, { via, push }).defaultBranch()} locally, push = ${push}`)];
-  if (push === 'main') checks.push(await attempt('merge push', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() }).catch(() => Promise.reject(new Error('merge.push = "main" needs a remote named origin')))).trim()));
+  if (push === 'main') checks.push(await pushCheck(root));
   else if (config.source.kind === 'github-project') {
     checks.push({ name: 'merge push', ok: true, warn: true, detail: 'merge.push = "none": issues are not closed on GitHub (the card moves to Done); close them yourself or use merge.push = "main"' });
   }
+  const sign = await signCheck(root);
+  if (sign) checks.push(sign);
   return checks;
 }
 
-/** Checks that need no config: git, gh and its auth, the repo. `local`: a local merge that pushes nothing needs no remote and, with the files source, no gh. */
-async function environmentChecks(root: string, files = false, local = false): Promise<{ checks: Check[]; ghReady: boolean }> {
+const firstLine = (s: string): string => s.trim().split('\n')[0] ?? '';
+
+/** `merge.push = "main"`: origin exists and takes a push of the base (a dry run). Behind origin only warns: a land fetches first. */
+async function pushCheck(root: string): Promise<Check> {
+  const name = 'merge push';
+  let url: string;
+  try {
+    url = (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim();
+  } catch {
+    return { name, ok: false, detail: 'merge.push = "main" needs a remote named origin' };
+  }
+  try {
+    const base = await new LocalGit(root, { via: 'local', push: 'main' }).defaultBranch();
+    await run('git', ['-C', root, 'push', '--dry-run', '--porcelain', 'origin', `refs/heads/${base}:refs/heads/${base}`], { env: gitEnv() });
+    return { name, ok: true, detail: `${url}; dry-run push accepted` };
+  } catch (e) {
+    const err = e as ExecError;
+    const out = err.stdout ?? '';
+    if (/^!\t.*\[rejected\].*(non-fast-forward|fetch first)/m.test(out)) {
+      return { name, ok: true, warn: true, detail: `${url}; the local base is behind origin: a land fetches first` };
+    }
+    return { name, ok: false, detail: firstLine(err.stderr ?? '') || firstLine(err.message) };
+  }
+}
+
+/** With `commit.gpgsign` on, `LocalGit.land` signs with -S: probe a signature without a terminal. No row when it is off or there is no HEAD. */
+async function signCheck(root: string): Promise<Check | null> {
+  const name = 'merge sign';
+  let on: string;
+  try {
+    on = (await run('git', ['-C', root, 'config', '--bool', 'commit.gpgsign'], { env: gitEnv() })).trim();
+  } catch {
+    return null;
+  }
+  if (on !== 'true') return null;
+  let tree: string;
+  try {
+    tree = (await run('git', ['-C', root, 'rev-parse', 'HEAD^{tree}'], { env: gitEnv() })).trim();
+  } catch {
+    return null;
+  }
+  try {
+    await run('git', ['-C', root, 'commit-tree', tree, '-p', 'HEAD', '-S'], { env: gitEnv(), input: 'werk doctor signing probe\n', timeout: 10_000 });
+    return { name, ok: true, detail: 'commits are signed' };
+  } catch (e) {
+    const err = e as ExecError;
+    const why = firstLine(err.stderr ?? '') || firstLine(err.message);
+    return { name, ok: true, warn: true, detail: `commit.gpgsign is set but signing failed without a terminal: ${why}; werk's local land would fail; use an agent that signs without a prompt (e.g. ssh signing or a cached gpg-agent) or unset commit.gpgsign` };
+  }
+}
+
+/**
+ * Checks that need no config: git, and gh with its auth and the repo when `needsGh`. `noRemoteOk`: a local merge that pushes
+ * nothing needs no remote. `projectScope`: the token needs the `project` scope (a GitHub Project board).
+ */
+async function environmentChecks(root: string, opts: { files?: boolean; noRemoteOk?: boolean; needsGh?: boolean; projectScope?: boolean } = {}): Promise<{ checks: Check[]; ghReady: boolean }> {
+  const { files = false, noRemoteOk = false, needsGh = true, projectScope = true } = opts;
   const checks: Check[] = [await ignoredCheck(root, files)];
   const remote = await attempt('git remote', async () => (await run('git', ['-C', root, 'remote', 'get-url', 'origin'], { env: gitEnv() })).trim());
-  checks.push(local && !remote.ok ? { name: 'git remote', ok: true, detail: 'no remote origin; not needed with merge.via = "local", push = "none"' } : remote);
+  checks.push(noRemoteOk && !remote.ok ? { name: 'git remote', ok: true, detail: 'no remote origin; not needed with merge.via = "local", push = "none"' } : remote);
   checks.push(
     await attempt('git config', async () => {
       const keys = await unsafeGitConfig(root);
@@ -280,7 +337,7 @@ async function environmentChecks(root: string, files = false, local = false): Pr
       return 'repo git config names no program';
     }),
   );
-  if (local && files) return { checks, ghReady: false };
+  if (!needsGh) return { checks, ghReady: false };
   if (!which('gh')) {
     checks.push({ name: 'gh', ok: false, detail: 'gh is not on PATH' });
     return { checks, ghReady: false };
@@ -288,7 +345,7 @@ async function environmentChecks(root: string, files = false, local = false): Pr
   const auth = await attempt('gh auth', async () => {
     const head = await run('gh', ['api', '-i', 'user'], { env: gitEnv() });
     const scopes = /^x-oauth-scopes:\s*(.*)$/im.exec(head)?.[1]?.split(',').map((s) => s.trim()) ?? [];
-    if (!scopes.includes('project')) throw new Error(`token lacks the project scope (has: ${scopes.join(', ') || 'none'}); run: gh auth refresh -s project`);
+    if (projectScope && !scopes.includes('project')) throw new Error(`token lacks the project scope (has: ${scopes.join(', ') || 'none'}); run: gh auth refresh -s project`);
     return `scopes: ${scopes.join(', ')}`;
   });
   checks.push(auth);
@@ -452,7 +509,8 @@ export async function doctor(root: string): Promise<Check[]> {
   checks.push(await attempt('runner', async () => resolveRunner(config).why));
   checks.push(...modelSandboxChecks(config));
   checks.push(...(await mergeChecks(config, root)));
-  const env = await environmentChecks(root, files, config.merge.via === 'local' && config.merge.push === 'none');
+  const needsGh = source.kind === 'github-project' || config.merge.via === 'pr';
+  const env = await environmentChecks(root, { files, noRemoteOk: config.merge.via === 'local' && config.merge.push === 'none', needsGh, projectScope: source.kind === 'github-project' });
   checks.push(...env.checks);
   if (files) checks.push(issuesCheck(root));
   if (!env.ghReady || source.kind === 'files') return checks;

@@ -369,7 +369,9 @@ export class LocalGit implements Git {
     const branch = await this.defaultBranch();
     if ((await this.checkoutState(branch)) === 'dirty') throw new LandWaitError(`the main checkout has ${branch} checked out with changes to tracked files`);
     const tree = (await git(this.root, 'rev-parse', `${gated.head}^{tree}`)).trim();
-    const commit = (await guarded(this.root, 'git', ['-C', this.root, 'commit-tree', tree, '-p', gated.base], { input: message.endsWith('\n') ? message : `${message}\n` })).trim();
+    // `git commit-tree` ignores commit.gpgsign (it signs only with -S), so werk honours the setting itself.
+    const sign = (await git(this.root, 'config', '--bool', 'commit.gpgsign').catch(() => '')).trim() === 'true';
+    const commit = (await guarded(this.root, 'git', ['-C', this.root, 'commit-tree', tree, '-p', gated.base, ...(sign ? ['-S'] : [])], { input: message.endsWith('\n') ? message : `${message}\n` })).trim();
     if (this.mode.push === 'main') {
       try {
         await git(this.root, 'push', '--quiet', `--force-with-lease=${branch}:${gated.base}`, 'origin', `${commit}:refs/heads/${branch}`);
