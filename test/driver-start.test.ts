@@ -73,6 +73,22 @@ describe('werk driver start', () => {
     assert.ok(!existsSync(join(root, '.werk', 'state', 'driver.json')));
   });
 
+  it('reports the whole stderr of a launch that writes more than a pipe buffer', () => {
+    setup(config('stub', `[run]\nlaunch = "head -c 200000 /dev/zero | tr '\\\\0' x >&2; exit 3"`));
+    const r = werk('driver', 'start');
+    assert.equal(r.code, 1);
+    assert.equal(r.err.trim(), `werk: [run] launch exited 3: ${'x'.repeat(200000)}`);
+  });
+
+  it('fails at once when a background child holds the stderr of a failed launch', () => {
+    setup(config('stub', `[run]\nlaunch = "echo boom >&2; sleep 5 & exit 3"`));
+    const began = Date.now();
+    const r = werk('driver', 'start');
+    assert.equal(r.code, 1);
+    assert.equal(r.err.trim(), 'werk: [run] launch exited 3: boom');
+    assert.ok(Date.now() - began < 3_000);
+  });
+
   it('exits 1 after the wait when launch starts nothing', () => {
     setup(config('stub', `[run]\nlaunch = "true"`));
     extraEnv.WERK_TEST_START_WAIT_MS = '500';

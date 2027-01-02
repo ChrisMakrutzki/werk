@@ -640,6 +640,17 @@ async function driverStart(ctx: engine.Ctx, only: number | undefined, json: bool
       child.on('error', reject);
       child.on('exit', (code, signal) => resolve(code === 0 ? '' : String(code ?? signal)));
     });
+    if (status !== '') {
+      // A launch that backgrounds a process holding stderr keeps the pipe open, so the wait for its end is bounded.
+      await new Promise<void>((resolve) => {
+        const { stderr: pipe } = child;
+        if (pipe.readableEnded || pipe.destroyed) return resolve();
+        const timer = setTimeout(resolve, 200);
+        const done = () => { clearTimeout(timer); resolve(); };
+        pipe.once('end', done);
+        pipe.once('close', done);
+      });
+    }
     child.stderr.destroy();
     if (status !== '') throw new Error(`[run] launch exited ${status}${stderr.trim() ? `: ${stderr.trim()}` : ''}`);
   }
