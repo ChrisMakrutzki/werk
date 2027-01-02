@@ -26,8 +26,32 @@ describe('werk run', () => {
       assert.ok(j.some((e) => e.kind === 'report' && e.valid && e.stage === s), `valid report ${s}`);
     }
     assert.ok(j.some((e) => e.kind === 'gate' && e.pass));
-    assert.match(r.err, /#7 build: started \(command stub-agent\)/);
-    assert.match(r.err, /#7 gate: started/);
+    assert.match(r.err, /#7 +build +started \(command stub-agent\)/);
+    assert.match(r.err, /#7 +gate +started/);
+  });
+
+  it('logs each step with a time, a duration and what werk next did, ending in done', () => {
+    rmSync(root, { recursive: true, force: true });
+    setup(config('stub', '[run]\npoll = "200ms"\n').replace('auto = "never"', 'auto = "always"'));
+    addIssue(7);
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(stage(7), 'done');
+    const at = (re: RegExp) => r.err.search(re);
+    const steps = [
+      /^\d\d:\d\d:\d\d {2}#7 +build +reported, now gate · \d+s$/m,
+      /^\d\d:\d\d:\d\d {2}#7 +gate +passed in \d+s$/m,
+      /^\d\d:\d\d:\d\d {2}#7 +pr +opened PR #\d+ \S+$/m,
+      /^\d\d:\d\d:\d\d {2}#7 +merge +merged PR #\d+$/m,
+      /^\d\d:\d\d:\d\d {2}#7 +done +ready-to-merge → done$/m,
+    ];
+    for (const re of steps) assert.ok(at(re) >= 0, `${re} in\n${r.err}`);
+    assert.deepEqual(steps.map(at), steps.map(at).sort((x, y) => x - y), 'in order');
+    assert.ok(!r.err.includes('\u001b'), 'no colour without a terminal');
+    // Nothing from before the run is printed again.
+    const again = werk('run');
+    assert.equal(again.code, 0, again.err);
+    assert.doesNotMatch(again.err, /merged PR/);
   });
 
   it('runs a check reviewer from the CLI beside the agent reviewer, and the round completes', () => {
@@ -46,7 +70,7 @@ describe('werk run', () => {
     assert.ok(j.some((e) => e.kind === 'report' && e.valid && e.reviewer === 'code'));
     assert.equal(stubCalls('review.size'), 0, 'no agent ran for the check');
     assert.equal(stubCalls('review.code'), 1);
-    assert.match(r.err, /#7 review: done/);
+    assert.match(r.err, /#7 +review +done/);
   });
 
   it('with --json prints the touched jobs as an array', () => {
@@ -112,11 +136,11 @@ describe('werk run', () => {
     assert.equal(r.code, 1, r.err);
     assert.doesNotMatch(r.err, /at .*\.js:\d+|Uncaught|TypeError/);
     assert.equal(readFileSync(join(fixture, 'victim'), 'utf8'), 'precious\n');
-    assert.match(r.err, /#7 build: .*build\.prompt\.md is not a regular file/);
-    assert.doesNotMatch(r.err, /#7 build: result rejected, starting again/);
+    assert.match(r.err, /#7 +build +.*build\.prompt\.md is not a regular file/);
+    assert.doesNotMatch(r.err, /#7 +build +result rejected, starting again/);
     // Not relaunched: the stub ran once for #7, and #8 ran and was reported.
     assert.equal(stubCalls('build'), 2);
-    assert.match(r.err, /#8 build: reported, now /);
+    assert.match(r.err, /#8 +build +reported, now /);
     // After #7's invalid report the journal counts it as running with a link as its prompt, so the next pass gives it up.
     assert.equal(stage(7), 'needs-human');
     assert.notEqual(stage(8), 'build');
@@ -136,7 +160,7 @@ describe('werk run', () => {
     assert.equal(stage(7), 'build');
     assert.equal(stubCalls('build'), 2);
     assert.ok(journal().some((e) => e.kind === 'abandoned' && e.stage === 'build'));
-    assert.match(r.err, /#7 build: result rejected twice, left for a person/);
+    assert.match(r.err, /#7 +build +result rejected twice, left for a person/);
     assert.match(r.out, /^#7 build/m);
     assert.match(describeEntry(journal().find((e) => e.kind === 'abandoned')!), /build left for a person: invalid build result/);
   });
@@ -152,7 +176,7 @@ describe('werk run', () => {
     assert.ok(j.some((e) => e.kind === 'report' && e.reviewer === 'docs' && e.valid && e.failed === true));
     assert.ok(!j.some((e) => e.kind === 'abandoned'));
     assert.ok(!j.some((e) => e.kind === 'effect' && JSON.stringify(e).includes('pr-comment') && JSON.stringify(e).includes('docs')));
-    assert.match(r.err, /#7 review \(docs\): no valid result twice, reported failed/);
+    assert.match(r.err, /#7 +review \(docs\) +no valid result twice, reported failed/);
   });
 
   it('reports a result file that already exists instead of starting the agent', () => {
@@ -201,7 +225,7 @@ describe('werk run', () => {
     assert.match(argsLog(), /^intake m-x *$/m);
     const started = journal().find((e) => e.kind === 'started' && e.stage === 'intake');
     assert.ok(started && started.kind === 'started' && started.profile === 'modeled' && started.model === 'm-x');
-    assert.match(r.err, /#7 intake: started \(model m-x\)/);
+    assert.match(r.err, /#7 +intake +started \(model m-x\)/);
   });
 
   it('reruns a rejected model action once', () => {
@@ -344,6 +368,15 @@ describe('werk run, model agents with a stream', () => {
     }
   };
 
+  it('puts the cost of a model action on its report line, and none where the action reports no usage', () => {
+    fresh(claudeConfig());
+    const r = werk('run');
+    assert.equal(r.code, 0, r.err);
+    assert.match(r.err, /^\d\d:\d\d:\d\d {2}#7 +build +reported, now gate · \d+s · \$0\.01$/m);
+    assert.match(r.err, /^\d\d:\d\d:\d\d {2}#7 +intake +reported, now spec · \d+s$/m);
+    assert.doesNotMatch(r.err, /\$0\.00/);
+  });
+
   it('writes a readable log, records the session id and the stream usage', () => {
     fresh(claudeConfig());
     const r = werk('run');
@@ -368,7 +401,7 @@ describe('werk run, model agents with a stream', () => {
     const report = journal().find((e) => e.kind === 'report' && e.stage === 'build' && e.valid)!;
     assert.ok(report.kind === 'report' && report.session === sid && report.usage?.source === 'stream' && report.usage.tokens === 120 && report.usage.cost_usd === 0.01);
     assert.equal(sessions(7), sid);
-    assert.match(r.err, /#7 build: started \(model m-x\)/);
+    assert.match(r.err, /#7 +build +started \(model m-x\)/);
   });
 
   it('strips terminal escape sequences from what an agent says before it writes the readable log', () => {
@@ -406,7 +439,7 @@ describe('werk run, model agents with a stream', () => {
     assert.equal(builds[1]!.sid, builds[0]!.sid);
     assert.match(builds[1]!.brief, /werk rejected your result: invalid build result for #7: [\s\S]*Fix the result file, then stop\.$/);
     assert.deepEqual(startedOf('build').map((e) => e.session), [builds[0]!.sid, builds[0]!.sid]);
-    assert.match(r.err, /#7 build: result rejected, starting again/);
+    assert.match(r.err, /#7 +build +result rejected, starting again/);
   });
 
   it('a blocked build waits for a person; resume --answer and a second run continue the same session', () => {
@@ -461,7 +494,7 @@ describe('werk run, model agents with a stream', () => {
     assert.equal(sessions(7), stop.session);
     assert.equal(stopped().length, 1);
     assert.ok(gone(Number(readFileSync(join(fixture, 'claude.pid'), 'utf8'))), 'the agent is gone');
-    assert.match(r.err, /#7 build: stopped \(stall\): build stalled: no event from the agent for 0\.01 minutes; werk stopped it; now needs-human/);
+    assert.match(r.err, /#7 +build +stopped \(stall\): build stalled: no event from the agent for 0\.01 minutes; werk stopped it; now needs-human/);
     assert.match(liveLog(7, 'build'), /\d\d:\d\d:\d\d {2}werk {2}stopped: build stalled: no event from the agent for 0\.01 minutes; werk stopped it\n$/);
     assert.ok(journal().some((e) => e.kind === 'transition' && e.to === 'needs-human' && e.event === 'stopped' && e.reason?.includes('stalled')));
     assert.match(werk('log', '7').out, /build stopped \(stall\): build stalled/);

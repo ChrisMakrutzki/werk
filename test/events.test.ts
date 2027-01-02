@@ -192,7 +192,7 @@ describe('[run] notify', () => {
     assert.equal(existsSync(join(fixture, 'notified')), false, 'the 1h batch holds the event');
     const later = new Date(Date.now() + 5000);
     utimesSync(self, later, later);
-    await until(() => /^werk changed on disk, restarting$/m.test(err));
+    await until(() => /^\d\d:\d\d:\d\d {2}werk {2,}werk changed on disk, restarting$/m.test(err));
     // Checked while the watcher still runs: exiting would flush too.
     await until(() => existsSync(join(fixture, 'notified')));
     assert.match(readFileSync(join(fixture, 'notified'), 'utf8'), /^werk: #7 needs you: the reviewers approved/m);
@@ -208,7 +208,7 @@ describe('[run] notify', () => {
     addIssue(7);
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, /werk: warning: \[run\] notify exited 3/);
+    assert.match(r.err, /werk +warning: \[run\] notify exited 3/);
   });
 
   it('sends nothing when no event needs a person', () => {

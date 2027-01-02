@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { beforeEach, describe, it } from 'node:test';
-import { addIssue, cache, calls, deleted, execs, extraEnv, fixture, jobEnvFiles, journal, name, networks, refusedWith, registerHooks, root, runD, sandboxed, sandboxedBeforeEach, setup, stage, state, stubCalls, verb, werk } from './run-harness.js';
+import { addIssue, cache, calls, deleted, execs, extraEnv, fixture, jobEnvFiles, journal, logLines, name, networks, refusedWith, registerHooks, root, runD, sandboxed, sandboxedBeforeEach, setup, stage, state, stubCalls, verb, werk } from './run-harness.js';
 
 registerHooks();
 
@@ -61,7 +61,7 @@ describe('werk run, sandboxed profiles', () => {
       writeFileSync(join(fixture, `link-${dir}`), outside);
       const r = werk('run');
       assert.equal(r.code, 1, r.err);
-      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, dir)} is not a directory owned by you`), r.err);
+      assert.ok(logLines(r.err, '#7', 'build', `sandbox box: ${state(7, dir)} is not a directory owned by you`, true).length > 0, r.err);
       assert.equal(runD().length, 0);
       assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
@@ -80,7 +80,7 @@ describe('werk run, sandboxed profiles', () => {
       extraEnv.FAKE_RUN_OUTSIDE = outside;
       const r = werk('run');
       assert.equal(r.code, 1, r.err);
-      assert.ok(r.err.includes(`#7 build: sandbox box: ${state(7, dir)} changed while the container started`), r.err);
+      assert.ok(logLines(r.err, '#7', 'build', `sandbox box: ${state(7, dir)} changed while the container started`, true).length > 0, r.err);
       assert.equal(runD().length, 1);
       assert.ok(calls().some((c) => c[0] === 'delete' && c.includes('--force') && c.includes(name(7))));
       assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
@@ -97,7 +97,7 @@ describe('werk run, sandboxed profiles', () => {
   });
 
   it('aborts when the probe prints garbage, with network probe failed', () => {
-    refusedWith('garbage', /#7 intake: sandbox box: network probe failed: unexpected output "not json at all"/);
+    refusedWith('garbage', /#7 +intake +sandbox box: network probe failed: unexpected output "not json at all"/);
   });
 
   it('aborts a job container whose probe fails: container, volume, network and env file are gone, the build never starts', () => {
@@ -109,7 +109,7 @@ describe('werk run, sandboxed profiles', () => {
     addIssue(7);
     const r = werk('run');
     assert.equal(r.code, 1, r.err);
-    assert.match(r.err, /#7 build: sandbox box: network probe connected to 1\.1\.1\.1:443 directly/);
+    assert.match(r.err, /#7 +build +sandbox box: network probe connected to 1\.1\.1\.1:443 directly/);
     assert.equal(stubCalls('build'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));
     assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
@@ -126,7 +126,7 @@ describe('werk run, sandboxed profiles', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stage(7), 'ready-to-merge');
     const line = 'werk: warning: #7: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"';
-    assert.equal(r.err.split('\n').filter((l) => l === line).length, 1);
+    assert.equal(logLines(r.err, '#7', '', 'warning: host ports are reachable from the sandbox (services listening on 0.0.0.0); see docs/reference.md "Network"').length, 1);
     assert.ok(readFileSync(state(7, 'intake.run.log'), 'utf8').includes(`${line}\n`));
   });
 
@@ -137,7 +137,7 @@ describe('werk run, sandboxed profiles', () => {
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
     const line = 'werk: warning: #7: host ports are reachable from the sandbox; listening on all interfaces: node:5173, postgres:5432; bind them to 127.0.0.1, see docs/reference.md "Network"';
-    assert.equal(r.err.split('\n').filter((l) => l === line).length, 1);
+    assert.equal(logLines(r.err, '#7', '', 'warning: host ports are reachable from the sandbox; listening on all interfaces: node:5173, postgres:5432; bind them to 127.0.0.1, see docs/reference.md "Network"').length, 1);
     assert.ok(readFileSync(state(7, 'intake.run.log'), 'utf8').includes(`${line}\n`));
   });
 
@@ -183,7 +183,7 @@ describe('werk run, sandboxed profiles', () => {
     addIssue(7);
     const r = werk('run');
     assert.equal(r.code, 1);
-    assert.ok(r.err.includes(`#7 intake: sandbox box: could not create network ${name(7)}: boom: cannot create network`), r.err);
+    assert.ok(logLines(r.err, '#7', 'intake', `sandbox box: could not create network ${name(7)}: boom: cannot create network`, true).length > 0, r.err);
     assert.ok(!journal().some((e) => e.kind === 'started'));
     assert.equal(calls().filter((c) => c[0] === 'run' || c[0] === 'volume').length, 0);
   });
@@ -193,7 +193,7 @@ describe('werk run, sandboxed profiles', () => {
     extraEnv.CLAUDE_CODE_OAUTH_TOKEN = '';
     const r = werk('run');
     assert.equal(r.code, 1);
-    assert.match(r.err, /#7 intake: sandbox box: no Claude token/);
+    assert.match(r.err, /#7 +intake +sandbox box: no Claude token/);
     assert.equal(stubCalls('intake'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started'));
     assert.equal(calls().length, 0);
@@ -205,7 +205,7 @@ describe('werk run, sandboxed profiles', () => {
     writeFileSync(join(root, 'gitconfig'), '[user]\n\tname = Ada\n');
     const r = werk('run');
     assert.equal(r.code, 1);
-    assert.match(r.err, /#7 intake: sandbox box: git user\.email is not set/);
+    assert.match(r.err, /#7 +intake +sandbox box: git user\.email is not set/);
     assert.ok(!journal().some((e) => e.kind === 'started'));
   });
 
@@ -216,7 +216,7 @@ describe('werk run, sandboxed profiles', () => {
     rmSync(join(root, 'bin', 'container'));
     const r = werk('run');
     assert.equal(r.code, 1);
-    assert.match(r.err, /#7 intake: sandbox box: container is not on PATH/);
+    assert.match(r.err, /#7 +intake +sandbox box: container is not on PATH/);
   });
 
   it('removes the container, volume and env file when setup fails, and refuses the action naming the log', () => {
@@ -228,7 +228,7 @@ describe('werk run, sandboxed profiles', () => {
     const r = werk('run');
     assert.equal(r.code, 1);
     const log = state(7, 'build.run.log');
-    assert.ok(r.err.includes(`#7 build: sandbox box: setup failed (exit 3), see ${log}`), r.err);
+    assert.ok(logLines(r.err, '#7', 'build', `sandbox box: setup failed (exit 3), see ${log}`, true).length > 0, r.err);
     assert.match(readFileSync(log, 'utf8'), /broke/);
     assert.equal(stubCalls('build'), 0);
     assert.ok(!journal().some((e) => e.kind === 'started' && e.stage === 'build'));

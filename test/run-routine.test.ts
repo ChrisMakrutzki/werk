@@ -23,12 +23,12 @@ describe('werk run with routines', () => {
     agentRoutine();
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, /routine looker: filed #1, #2/);
+    assert.match(r.err, /routine looker +filed #1, #2/);
     assert.equal(stubCalls('routine'), 1);
     assert.deepEqual(kinds('looker'), ['started', 'filed', 'filed', 'report valid']);
     assert.deepEqual(issues(), ['1.json', '2.json']);
     assert.deepEqual(checkouts(), []);
-    assert.match(r.err, /routine looker: started \(command stub-agent\)/);
+    assert.match(r.err, /routine looker +started \(command stub-agent\)/);
     const again = werk('run');
     assert.equal(again.code, 0, again.err);
     assert.equal(stubCalls('routine'), 1, 'not due again');
@@ -40,7 +40,7 @@ describe('werk run with routines', () => {
     mark('routine-noop');
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, /routine looker: noop/);
+    assert.match(r.err, /routine looker +noop/);
     assert.deepEqual(issues(), []);
     assert.deepEqual(kinds('looker'), ['started', 'report valid']);
   });
@@ -70,7 +70,7 @@ describe('werk run with routines', () => {
     routine('cmd', 'command: echo \'{"title":"From a command","body":"b"}\'\n', '');
     const r = werk('run');
     assert.equal(r.code, 0, r.err);
-    assert.match(r.err, /routine cmd: done/);
+    assert.match(r.err, /routine cmd +done/);
     assert.deepEqual(issues(), ['1.json']);
     assert.equal(stubCalls('routine'), 0);
     assert.deepEqual(kinds('cmd'), ['started', 'filed', 'report valid']);
@@ -83,7 +83,7 @@ describe('werk run with routines', () => {
     assert.equal(r.code, 0, r.err);
     assert.equal(stubCalls('routine'), 2);
     assert.deepEqual(kinds('looker'), ['started', 'report invalid', 'filed', 'filed', 'report valid']);
-    assert.match(r.err, /routine looker: result rejected, starting again/);
+    assert.match(r.err, /routine looker +result rejected, starting again/);
   });
 
   it('abandons the attempt after a second rejection: no issue, no retry until due, run still exits cleanly', () => {
@@ -107,7 +107,7 @@ describe('werk run with routines', () => {
     assert.deepEqual(kinds('looker'), ['started', 'abandoned']);
     assert.deepEqual(checkouts(), []);
     assert.equal(r.code, 0, 'a routine failure is journaled and said, and does not fail the run');
-    assert.match(r.err, /routine looker: .*does not exist/);
+    assert.match(r.err, /routine looker +.*does not exist/);
   });
 
   it('holds per_run: two due routines, one per run', () => {

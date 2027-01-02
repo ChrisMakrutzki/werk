@@ -368,13 +368,20 @@ export const probes = (container?: string) => calls().filter((c) => isProbe(c) &
 export const execs = () => calls().filter((c) => c[0] === 'exec' && !isProbe(c));
 export const networks = () => readdirSync(join(fixture, 'container', 'networks'));
 export const deleted = () => verb('delete', '--force').map((c) => c[2]);
+/** The lines of `werk run`'s stderr with this subject, stage and text (`prefix`: text starts with it), columns as `runLine` pads them. */
+export const logLines = (err: string, subject: string, stage: string, text: string, prefix = false): string[] =>
+  err.split('\n').filter((l) => {
+    if (!/^\d\d:\d\d:\d\d {2}/.test(l)) return false;
+    const want = `${subject.padEnd(6)}  ${stage.padEnd(14)}  ${text}`;
+    return prefix ? l.slice(10).startsWith(want) : l.slice(10) === want;
+  });
 export const refusedWith = (probe: string, reason: RegExp) => {
   extraEnv.FAKE_PROBE = probe;
   addIssue(7);
   const r = werk('run');
   assert.equal(r.code, 1, r.err);
   assert.match(r.err, reason);
-  assert.ok(r.err.includes('#7 intake: sandbox box: '), r.err);
+  assert.ok(logLines(r.err, '#7', 'intake', 'sandbox box: ', true).length > 0, r.err);
   assert.equal(stubCalls('intake'), 0);
   assert.ok(!journal().some((e) => e.kind === 'started'));
   assert.deepEqual(readdirSync(join(fixture, 'container', 'containers')), []);
