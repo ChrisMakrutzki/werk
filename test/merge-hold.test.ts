@@ -31,7 +31,7 @@ function seed(over: Record<string, unknown>, status: string[], risk: 'low' | 'hi
   writeFileSync(join(root, 'fixture', 'prs', '700.json'), JSON.stringify({ number: 700, branch: 'fix/x-#7', title: 't', body: 'b', draft: false, state: 'open', checks: 'passing' }));
   setStatus(status);
   ctx.store.save({
-    ...newJob(7), stage: 'gate', branch: 'fix/x-#7', worktree: wt, pr: { number: 700, url: 'u' }, feedback: { kind: 'rebased', from: 'abc' },
+    ...newJob(7), stage: 'gate', branch: 'fix/x-#7', worktree: wt, prText: { pr_title: 'T', pr_body: 'B.' }, pr: { number: 700, url: 'u' }, feedback: { kind: 'rebased', from: 'abc' },
     intake: { verdict: 'accept', type: 'fix', slug: 'x', risk, flags: [] },
   });
   return ctx;

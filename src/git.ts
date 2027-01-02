@@ -575,9 +575,9 @@ export class GitHubProposals implements Proposals {
     return { state: 'passing', detail: `${checks.length} checks passed` };
   }
 
-  async merge(pr: number, expectedHead: string): Promise<void> {
+  async merge(pr: number, expectedHead: string, body: string): Promise<void> {
     try {
-      await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false', '--match-head-commit', expectedHead]);
+      await gh(this.root, ['pr', 'merge', String(pr), '--squash', '--delete-branch=false', '--match-head-commit', expectedHead, '--body', body]);
     } catch (e) {
       // Compare heads rather than gh's message: a refusal is the PR head not being the gated one.
       const head = await ghJson<{ headRefOid: string }>(this.root, ['pr', 'view', String(pr), '--json', 'headRefOid']).then((r) => r.headRefOid, () => expectedHead);

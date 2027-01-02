@@ -4,7 +4,7 @@
 //                     closed_as (completed | not_planned | duplicate) is why it was closed, only read when open is false
 //                     `created` (ISO time) is read by `exportIssue` and `mentions`; a comment may carry `created` too
 //                     fileIssue writes issues with status null, `backlog: true`, author werk, the labels it got and `created` now: on the board, but never ready
-//   prs/<n>.json      {number, branch, title, body, draft, state}
+//   prs/<n>.json      {number, branch, title, body, draft, state}; `merge` adds `merge_body`, the squash commit body it received, when it merges (not when it refuses)
 //   changed/<issue>.txt  files the branch changed, one per line
 //   changed/<issue>.status  the branch's changes with status, one `A|M|D <path>` per line (none when missing)
 //   changed/<issue>.lines  number of lines the branch changed (added + deleted); 0 when missing
@@ -24,6 +24,7 @@
 //   issues and prs may carry `created` (ISO time): `mentions(since)` returns those created at or after `since`; one without is never returned
 //   pr-heads/<issue>  marker: the PR branch's head on the remote, as if someone else pushed; `merge` refuses when its trimmed content is not the expected head; a push of the branch removes it
 //   merges.log  one `<pr> <expectedHead>` line per `merge` call, refused or not
+//   lands/<issue>.msg  the full message of the last `land` call for the issue (`x` when none), refused or not
 //   lands.log  one `<head> <base> <first line of the message>` line per `land` call, refused or not
 //   push-reject  marker: `land` refuses as a rejected lease would (the remote base moved), whatever the base is
 //   worktrees/<branch>/  created worktrees
@@ -185,6 +186,7 @@ interface PrFile {
   checks?: 'passing' | 'pending' | 'failing';
   comments?: string[];
   created?: string;
+  merge_body?: string;
 }
 
 export class FixtureGit implements Git {
@@ -208,6 +210,9 @@ export class FixtureGit implements Git {
   }
   async land(gated: { head: string; base: string }, message: string): Promise<{ commit: string }> {
     appendFileSync(join(this.dir, 'lands.log'), `${gated.head} ${gated.base} ${message.split('\n', 1)[0]}\n`);
+    const issue = /^fixture-head-(\d+)/.exec(gated.head)?.[1] ?? 'x';
+    mkdirSync(join(this.dir, 'lands'), { recursive: true });
+    writeFileSync(join(this.dir, 'lands', `${issue}.msg`), message);
     if (existsSync(join(this.dir, 'push-reject'))) throw new BaseMovedError('the remote base moved on');
     if (this.tip() !== gated.base) throw new BaseMovedError(`the base is ${this.tip()}, the gate passed on ${gated.base}`);
     const landed = /^fixture-head-(\d+)/.exec(gated.head)?.[1];
@@ -396,7 +401,7 @@ export class FixtureProposals implements Proposals {
     const state = readJson<PrFile>(this.prPath(pr)).checks ?? 'passing';
     return { state, detail: state === 'failing' ? 'checks failed: ci' : state === 'pending' ? 'checks still pending: ci' : state };
   }
-  async merge(pr: number, expectedHead: string): Promise<void> {
+  async merge(pr: number, expectedHead: string, body: string): Promise<void> {
     appendFileSync(join(this.dir, 'merges.log'), `${pr} ${expectedHead}\n`);
     const merged = /#(\d+)$/.exec(readJson<PrFile>(this.prPath(pr)).branch)?.[1];
     const marker = merged ? join(this.dir, 'pr-heads', merged) : '';
@@ -404,7 +409,7 @@ export class FixtureProposals implements Proposals {
       const head = readFileSync(marker, 'utf8').trim();
       if (head !== expectedHead) throw new MergeRefusedError(head, expectedHead);
     }
-    writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), state: 'merged' });
+    writeJson(this.prPath(pr), { ...readJson<PrFile>(this.prPath(pr)), state: 'merged', merge_body: body });
     // The base moves: every other open branch is now behind it.
     writeFileSync(join(this.dir, 'base'), `fixture-base-after-${pr}\n`);
     const wt = join(this.dir, 'worktrees');

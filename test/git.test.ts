@@ -762,6 +762,13 @@ describe('LocalGit with merge.via = "local"', () => {
     assert.equal(git(root, 'rev-list', '--count', `${gated.base}..${landed}`), '1');
   });
 
+  it('lands a message that ends in a trailer block, which git reads back', async () => {
+    const { root, gated, local } = landing('trailers', 'none');
+    const block = 'Werk-Issue: #5\nWerk-Gate: pass abc123\nWerk-Agent-Reviewed-by: code (m-fast)\nApproved-by: Ada';
+    const { commit } = await local.land(gated, `the title\n\nthe body\n\nCloses #5\n\n${block}`);
+    assert.equal(git(root, 'log', '-1', '--format=%(trailers:only,unfold)', commit).trim(), block);
+  });
+
   it('signs the landed commit when commit.gpgsign is true, and only then', async () => {
     const saved = { ...process.env };
     try {

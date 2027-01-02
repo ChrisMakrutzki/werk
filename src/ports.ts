@@ -165,8 +165,8 @@ export interface Proposals {
   commentPr(pr: number, body: string): Promise<void>;
   /** The PR's CI checks: all passed (or none configured), some still running, or one failed (named in detail). */
   checks(pr: number): Promise<{ state: 'passing' | 'pending' | 'failing'; detail: string }>;
-  /** Squash-merges the PR only when its head is `expectedHead`, then deletes its remote branch; throws `MergeRefusedError` when the head differs. */
-  merge(pr: number, expectedHead: string): Promise<void>;
+  /** Squash-merges the PR only when its head is `expectedHead`, with `body` as the squash commit body (GitHub keeps the PR title as the subject), then deletes its remote branch; throws `MergeRefusedError` when the head differs. */
+  merge(pr: number, expectedHead: string, body: string): Promise<void>;
   prState(pr: number): Promise<PrState>;
 }
 

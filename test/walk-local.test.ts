@@ -1,6 +1,7 @@
 // merge.via = "local" through the real CLI on the fixture source: a job reaches done without a PR, a push or a merge call.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +31,11 @@ function toReady(): void {
 }
 
 const lands = () => (existsSync(join(fixture(), 'lands.log')) ? readFileSync(join(fixture(), 'lands.log'), 'utf8').split('\n').filter(Boolean) : []);
+/** What `git interpret-trailers --parse` reads from the message of the last land of issue 7. */
+function trailers(): string {
+  const input = readFileSync(join(fixture(), 'lands', '7.msg'), 'utf8');
+  return spawnSync('git', ['interpret-trailers', '--parse'], { input, encoding: 'utf8' }).stdout;
+}
 const stage = () => ok('status', '--all').find((j: any) => j.issue === 7).stage;
 const log = () => ok('log', '7') as any[];
 
@@ -51,6 +57,10 @@ describe('merge.via = "local"', () => {
     const landed = effects.find((e) => e.effect === 'land');
     assert.deepEqual({ commit: landed.commit, branch: landed.branch }, { commit: 'fixture-land-7', branch: 'main' });
     assert.equal(ok('status', '--all').find((j: any) => j.issue === 7).pr, null);
+    assert.equal(trailers(), 'Werk-Issue: #7\nWerk-Gate: pass fixture-head-7\nWerk-Agent-Reviewed-by: code (m-fast)\n');
+    const message = readFileSync(join(fixture(), 'lands', '7.msg'), 'utf8');
+    assert.equal(message.split('\n')[0], 'Checked');
+    assert.match(message, /Closes #7\n\nWerk-Issue: #7/);
   });
 
   it('a land the remote refuses is journaled once; the job is rebased, gated again and lands', () => {
@@ -105,6 +115,7 @@ describe('merge.via = "local" with merge.auto = "never"', () => {
     const r = ok('approve', '7');
     assert.deepEqual({ stage: r.stage, by: r.by, head: r.head, commit: r.commit }, { stage: 'done', by: 'Ada', head: 'fixture-head-7', commit: 'fixture-land-7' });
     assert.equal(lands().length, 1);
+    assert.ok(trailers().endsWith('Approved-by: Ada\n'));
   });
 
   it('falls back to the login name when git has no user.name', () => {
