@@ -7,13 +7,13 @@ import { appendFileSync, createWriteStream, existsSync, lstatSync, mkdirSync, re
 import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import { agentInJobContainer, buildSandbox, type Config, ConfigError, type Profile, profileFor, usesSandbox } from './config.js';
 import { firstWord, openOverwriteNoFollow, readFileNoFollow, run, which, writeFileNoFollow } from './exec.js';
-import { FixtureForge, FixtureSource, FixtureWorktrees } from './fixture.js';
-import { GitHubForge, GitWorktrees, gitEnv, UnsafeGitConfigError, WtWorktrees } from './git.js';
+import { FixtureGit, FixtureProposals, FixtureSource, FixtureWorktrees } from './fixture.js';
+import { GitHubProposals, GitWorktrees, gitEnv, LocalGit, UnsafeGitConfigError, WtWorktrees } from './git.js';
 import { FilesSource } from './files.js';
 import { GitHubSource } from './github.js';
 import { actionKey, clock, Journal, type JournalEntry, type JournalEvent, runningActions, startedSinceClaim } from './journal.js';
 import { type Effect, type Event, FINDING_WINDOW, isAdvisory, normaliseFiles, TransitionError, transition, unposted } from './machine.js';
-import { MergeRefusedError, type Forge, type Source, type Worktrees } from './ports.js';
+import { MergeRefusedError, type Git, type Proposals, type Source, type Worktrees } from './ports.js';
 import { data, findTemplate, renderTemplate } from './prompts.js';
 import { MutationResult, parseResult, parseRoutineResult, type ReviewFinding, type ReviewResult, resultJsonSchema } from './results.js';
 import { type AttemptRecord, attemptRunning, ContextFailure, dueOrder, earlierIssues, fileProposals, filedBy, type FilingDeps, isDue, lastAttempt, lastOutcome, loadRoutines, planFiling, readAttempt, type Routine, routinePrompt, routineProfile, runningAttempt, runContext, runRoutineCommand, type Skipped, writeAttempt } from './routines.js';
@@ -39,7 +39,8 @@ export interface Ctx {
   journal: Journal;
   source: Source;
   worktrees: Worktrees;
-  forge: Forge;
+  git: Git;
+  proposals: Proposals;
   runner: string;
   /** Every routine, project and built-in, on or off, sorted by name. */
   routines: Routine[];
@@ -51,13 +52,14 @@ export function makeCtx(root: string, config: Config, routines: Routine[] = load
   const journal = new Journal(root);
   if (config.source.kind === 'fixture') {
     const dir = resolve(root, config.source.dir);
-    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), forge: new FixtureForge(dir), runner: 'fixture', routines };
+    return { root, config, store, journal, source: new FixtureSource(dir), worktrees: new FixtureWorktrees(dir), git: new FixtureGit(dir), proposals: new FixtureProposals(dir), runner: 'fixture', routines };
   }
-  const forge = new GitHubForge(root);
+  const git = new LocalGit(root);
+  const proposals = new GitHubProposals(root, git);
   const runner = resolveRunner(config);
-  const defaultBranch = () => forge.defaultBranch();
-  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, defaultBranch) : new GitWorktrees(root, defaultBranch);
-  return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, forge, runner: runner.name, routines };
+  const baseRef = () => git.diffBase();
+  const worktrees = runner.worktrees === 'wt' ? new WtWorktrees(root, baseRef) : new GitWorktrees(root, baseRef);
+  return { root, config, store, journal, source: config.source.kind === 'files' ? new FilesSource(root) : new GitHubSource(root, config.source), worktrees, git, proposals, runner: runner.name, routines };
 }
 
 export interface RunnerChoice {
@@ -128,20 +130,20 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
       return;
     }
     case 'push':
-      return ctx.forge.push(job.worktree!, job.branch!);
+      return ctx.proposals.push(job.worktree!, job.branch!);
     case 'create-pr':
-      job.pr = await ctx.forge.createDraftPr(job.worktree!, job.branch!, job.prText!.pr_title, await prBody(ctx, job));
+      job.pr = await ctx.proposals.createDraftPr(job.worktree!, job.branch!, job.prText!.pr_title, await prBody(ctx, job));
       return;
     case 'update-pr':
-      return ctx.forge.updatePr(job.pr!.number, job.prText!.pr_title, await prBody(ctx, job));
+      return ctx.proposals.updatePr(job.pr!.number, job.prText!.pr_title, await prBody(ctx, job));
     case 'pr-ready':
-      return ctx.forge.markReady(job.pr!.number);
+      return ctx.proposals.markReady(job.pr!.number);
     case 'pr-comment':
-      return ctx.forge.commentPr(job.pr!.number, e.body);
+      return ctx.proposals.commentPr(job.pr!.number, e.body);
     case 'file-issue':
       return ctx.source.fileIssue(e.title, e.body);
     case 'merge':
-      return ctx.forge.merge(job.pr!.number, job.gated!.head);
+      return ctx.proposals.merge(job.pr!.number, job.gated!.head);
     case 'remove-sandbox':
       for (const w of await removeJobSandbox(ctx.root, { issue: n })) console.error(`werk: warning: ${ref(ctx, n)}: ${w}`);
       return;
@@ -149,7 +151,7 @@ async function perform(ctx: Ctx, job: Job, e: Effect): Promise<number | Checkout
       await ctx.worktrees.remove(e.path, e.branch, { dryRun: false, deleteBranch: true });
       return;
     case 'update-checkout': {
-      const r = await ctx.forge.updateCheckout();
+      const r = await ctx.git.updateCheckout();
       if (r.reason) console.error(`werk: warning: ${ref(ctx, n)}: main checkout not updated: ${r.reason}`);
       const command = ctx.config.merge.after_update;
       if (r.reason || !r.moved || !command) return { branch: r.branch, ...(r.reason ? { reason: r.reason } : {}) };
@@ -296,8 +298,8 @@ export async function advance(ctx: Ctx, job: Job, event: Event): Promise<Job> {
     if (next.stage === 'review' && next.review.pending === null) {
       const needs = (f: (r: (typeof ctx.config.reviewers)[number]) => boolean) => ctx.config.reviewers.some(f);
       const labels = needs((r) => r.labels.length > 0) ? (await ctx.source.get(next.issue)).labels : [];
-      const lines = needs((r) => r.min_diff_lines !== undefined) ? await ctx.forge.changedLines(next.worktree!) : 0;
-      next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.forge.changedFiles(next.worktree!), { labels, lines });
+      const lines = needs((r) => r.min_diff_lines !== undefined) ? await ctx.git.changedLines(next.worktree!) : 0;
+      next.review.pending = routeReviewers(ctx.config, next.intake, await ctx.git.changedFiles(next.worktree!), { labels, lines });
     }
     next.updated = new Date().toISOString();
     ctx.store.save(next);
@@ -469,15 +471,15 @@ async function feedbackText(ctx: Ctx, job: Job, f: Exclude<Feedback, { kind: 'an
     return `This is a return: your earlier work failed the check. Fix it. The end of the check's output (full log: ${log}):\n\n${data('gate-log', tail(f.log, 200))}\n\nCommits so far on the branch:\n\n${commits}`;
   }
   if (f.kind === 'conflict') {
-    const base = await ctx.forge.diffBase();
+    const base = await ctx.git.diffBase();
     return `This is a return: the pull request is ready but conflicts with \`${base}\`, which moved on. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve each conflict so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'behind') {
-    const base = await ctx.forge.diffBase();
+    const base = await ctx.git.diffBase();
     return `This is a return: the pull request was approved, but \`${base}\` moved on since the check last ran on this branch, and werk only merges a branch that contains \`${base}\`. Run \`git fetch origin\`, rebase the branch onto \`${base}\`, and resolve any conflicts so both sides' intent survives. Run the check again and commit. The PR text stays unless the change itself changed.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased, the check passes and everything is committed: werk removed your previous result file, so write the result file again as described under Result below, with \`verdict\` \`done\` and the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, then stop.`;
   }
   if (f.kind === 'carried') {
-    const base = await ctx.forge.diffBase();
+    const base = await ctx.git.diffBase();
     const jobs = f.jobs.map((c) => `- ${ref(ctx, c.issue)} (\`${c.branch}\`)`).join('\n');
     const first = f.jobs[0]!;
     return `This is a return: the check passed, but the branch contains commits from other werk jobs' branches, which werk would merge without their own review:\n\n${jobs}\n\nRebase so the branch holds only this job's commits on top of \`${base}\`: run \`git fetch origin\`, then e.g. \`git rebase --onto ${base} ${first.branch}\`, or drop their commits. Run the check again. If this job's work cannot stand without theirs, set \`verdict\` to \`blocked\` and say in \`message\` that the issue should \`Depends on ${ctx.config.source.kind === 'files' ? 'W-N' : '#N'}\` for each of them.\n\nCommits so far on the branch:\n\n${commits}\n\nLast step, once the branch is rebased and the check passes: werk removed your previous result file, so write the result file again as described under Result below, then stop. Use \`verdict\` \`done\` with the same \`pr_title\` and \`pr_body\` as before unless the change itself changed, or \`blocked\` as described above when this job's work cannot stand without the other jobs'.`;
@@ -504,7 +506,7 @@ async function feedbackText(ctx: Ctx, job: Job, f: Exclude<Feedback, { kind: 'an
 async function buildFeedback(ctx: Ctx, job: Job): Promise<string> {
   const f = job.feedback;
   if (!f) return '';
-  const commits = data('commits', (await ctx.forge.log(job.worktree!)) || '(none)');
+  const commits = data('commits', (await ctx.git.log(job.worktree!)) || '(none)');
   if (f.kind !== 'answer') return feedbackText(ctx, job, f, commits);
   const head = `This is a return: you stopped with a question, and a person answered it. Continue from where you stopped.\n\nYour question:\n\n${data('question', f.question)}\n\nThe answer: ${f.answer}`;
   if (!f.prior) return `${head}\n\nCommits so far on the branch:\n\n${commits}`;
@@ -520,7 +522,7 @@ function readSpec(ctx: Ctx, job: Job): string {
 /** The review prompt's section on test files that existed on the base and that the branch modified or deleted; empty when there are none, else ending in a blank line so the placeholder sits directly before the next heading. */
 async function testChangesSection(ctx: Ctx, cwd: string, diffBase: string): Promise<string> {
   const globs = ctx.config.verify.tests;
-  const changed = (await ctx.forge.changedStatus(cwd, diffBase)).filter((c) => c.status !== 'A' && globs.some((g) => matchesGlob(c.file, g)));
+  const changed = (await ctx.git.changedStatus(cwd, diffBase)).filter((c) => c.status !== 'A' && globs.some((g) => matchesGlob(c.file, g)));
   if (!changed.length) return '';
   const list = changed.map((c) => (c.status === 'D' ? `- \`${c.file}\` (deleted)` : `- \`${c.file}\` (modified): \`git -C ${shellQuote(cwd)} diff ${diffBase}...HEAD -- ${shellQuote(c.file)}\``)).join('\n');
   return `## Changes to existing tests\n\nThis branch modifies or deletes test files that existed before it. Read each diff on its own: a removed or weakened assertion, a newly skipped test or a deleted test is a \`must\` finding unless the spec asks for it.\n\n${list}\n\n`;
@@ -578,7 +580,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
   const base = { subject: { issue: n }, worktree: job.worktree ?? null, cwd, runner: ctx.runner };
 
   if (job.stage === 'review') {
-    const diffBase = await ctx.forge.diffBase();
+    const diffBase = await ctx.git.diffBase();
     // A check that already reported (its result file exists) waits for the round's others: no action to run again.
     const todo = (job.review.pending ?? []).filter((name) => !job.review.failed?.includes(name)).filter((name) => only === undefined || name === only).filter((name) => {
       const r = config.reviewers.find((x) => x.name === name);
@@ -645,7 +647,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
     schema: JSON.stringify(resultJsonSchema(stage), null, 2),
   };
   vars.gate = config.gate.command;
-  if (stage !== 'build') vars.base = await ctx.forge.diffBase();
+  if (stage !== 'build') vars.base = await ctx.git.diffBase();
   if (stage === 'intake') {
     vars.flags = intakeFlagsLine(config);
     const open = await ctx.source.open();
@@ -657,7 +659,7 @@ async function agentActions(ctx: Ctx, job: Job, running: Running, only?: string)
   if (stage === 'build') {
     vars.branch = job.branch ?? '';
     vars.conventions = conventionsBlock(config.conventions, 'build');
-    vars.base = await ctx.forge.diffBase();
+    vars.base = await ctx.git.diffBase();
     vars.spec = readSpec(ctx, job);
     vars.feedback = await buildFeedback(ctx, job);
   }
@@ -742,7 +744,7 @@ export interface NextOptions {
 
 /** `at.issue` is the job being worked on, for journaling a refusal to run git. */
 async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: number }, running?: ReadonlySet<string>, opts: NextOptions = {}): Promise<Action[]> {
-  const { store, source, forge, config } = ctx;
+  const { store, source, git, proposals, config } = ctx;
   const mine = (n: number) => only === undefined || n === only;
 
   // One auto-merge per pass: the next job sees the base the merge produced.
@@ -775,14 +777,14 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
         });
       }
     } else if (job.stage === 'ready-to-merge' && job.pr) {
-      const pr = await forge.prState(job.pr.number);
+      const pr = await proposals.prState(job.pr.number);
       let event: Event | null = pr.state === 'merged' ? { type: 'merged' } : pr.state === 'closed' ? { type: 'closed' } : pr.conflicting ? { type: 'conflict' } : null;
-      if (!event && werkMerges(job, config) && !(await forge.containsBase(job.worktree ?? ''))) {
+      if (!event && werkMerges(job, config) && !(await git.containsBase(job.worktree ?? ''))) {
         behind.push(job);
         continue;
       }
       if (!event && werkMerges(job, config)) {
-        const checks = await forge.checks(job.pr.number);
+        const checks = await proposals.checks(job.pr.number);
         const seen = ctx.journal.last({ issue: job.issue }, 'checks');
         if (seen?.pr !== job.pr.number || seen.state !== checks.state || seen.detail !== checks.detail) {
           ctx.journal.append({ issue: job.issue }, { kind: 'checks', pr: job.pr.number, ...checks });
@@ -791,8 +793,8 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
         const waited = Date.now() - Date.parse(job.updated ?? new Date().toISOString());
         if (checks.state === 'passing') {
           // Merge only the commit the gate passed on, at the base tip as it is now.
-          const tip = await forge.baseTip(job.worktree ?? '');
-          const { head } = await forge.revs(job.worktree ?? '');
+          const tip = await git.baseTip(job.worktree ?? '');
+          const { head } = await git.revs(job.worktree ?? '');
           // A job gated before werk recorded holds is gated again, never merged unchecked.
           if (job.gated && job.mergeHolds !== undefined && job.gated.head === head && job.gated.base === tip) {
             if (!merged) event = { type: 'auto-merge' };
@@ -836,7 +838,7 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
       const current = store.get(first.issue)!;
       // werk rebases itself; the builder is only needed when that fails.
       if (current.stage !== 'ready-to-merge' || !current.worktree) return;
-      const rebased = await forge.rebaseOntoBase(current.worktree);
+      const rebased = await git.rebaseOntoBase(current.worktree);
       await advance(ctx, current, rebased ? { type: 'behind', rebased } : { type: 'behind' });
     });
   }
@@ -887,7 +889,7 @@ async function nextActions(ctx: Ctx, only: number | undefined, at: { issue?: num
   const actions: Action[] = [];
   const jobs = store.all().filter((j) => mine(j.issue));
   at.issue = undefined;
-  if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await forge.fetchBase();
+  if (jobs.some((j) => j.stage === 'intake' || j.stage === 'spec')) await git.fetchBase();
   const entries = ctx.journal.read();
   const state: Running = { entries, journal: new Set(runningActions(entries).keys()), ...(running ? { files: running } : {}) };
   for (const job of jobs) {
@@ -1175,7 +1177,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
   if (job.worktree && pending.some((name) => results[name] && !isAdvisory(ctx.config, name))) {
     let ranges: Range[] | null = null;
     try {
-      ranges = await ctx.forge.diffRanges(job.worktree);
+      ranges = await ctx.git.diffRanges(job.worktree);
     } catch (e) {
       if (e instanceof UnsafeGitConfigError) throw e;
       // Without ranges nothing is split: every finding counts as in the diff.
@@ -1198,7 +1200,7 @@ async function reportReview(ctx: Ctx, job: Job, opts: ReportOptions, check: bool
     if (!pending.includes(name) || !r) continue;
     if (isAdvisory(ctx.config, name) || r.verdict === 'approve') for (const f of unposted(job, name, r.findings)) ctx.journal.append({ issue: n }, findingEntry(name, f, 'pr'));
   }
-  const head = job.worktree ? await ctx.forge.head(job.worktree) : undefined;
+  const head = job.worktree ? await ctx.git.head(job.worktree) : undefined;
   const after = await advance(ctx, job, { type: 'review', results, failed, ...(Object.keys(outside).length ? { outside } : {}), ...(head ? { head } : {}) });
   return { issue: n, stage: after.stage };
 }
@@ -1261,8 +1263,8 @@ async function reportJob(ctx: Ctx, n: number, opts: ReportOptions): Promise<Repo
       }
       const returned = returnKind(job.feedback);
       const back = returned === 'conflict' ? 'from a conflict' : returned === 'behind' ? 'because the base moved' : null;
-      if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.forge.containsBase(job.worktree ?? '')) && !(await ctx.forge.rebaseOntoBase(job.worktree ?? ''))) {
-        const base = await ctx.forge.diffBase();
+      if (job.stage === 'build' && back && 'verdict' in r.value && r.value.verdict === 'done' && !(await ctx.git.containsBase(job.worktree ?? '')) && !(await ctx.git.rebaseOntoBase(job.worktree ?? ''))) {
+        const base = await ctx.git.diffBase();
         const error = `branch is behind ${base}: the build came back ${back} but does not contain ${base}. Run git fetch origin, rebase onto ${base}, resolve the conflicts, run the check, commit, then write the result again.`;
         ctx.journal.append({ issue: n }, { ...entry, valid: false, error });
         throw new UsageError(error);
@@ -1372,7 +1374,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
   const { verify } = ctx.config;
   const worktree = job.worktree!;
   const t0 = Date.now();
-  const tests = (await ctx.forge.changedStatus(worktree, gated.base)).filter((c) => verify.tests.some((g) => matchesGlob(c.file, g)));
+  const tests = (await ctx.git.changedStatus(worktree, gated.base)).filter((c) => verify.tests.some((g) => matchesGlob(c.file, g)));
   const files = tests.filter((c) => c.status !== 'D').map((c) => c.file);
   if (!files.length) {
     const reason = `the branch adds or changes no test file (verify.tests: ${verify.tests.join(', ')})`;
@@ -1392,7 +1394,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
       return { reason, log: '' };
     }
   }
-  const path = await ctx.forge.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) }, target ? verifyDir(ctx.root, { issue: n }) : undefined);
+  const path = await ctx.git.baseCheckout(worktree, gated.base, { write: files, remove: tests.filter((c) => c.status === 'D').map((c) => c.file) }, target ? verifyDir(ctx.root, { issue: n }) : undefined);
   let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
   try {
@@ -1400,7 +1402,7 @@ async function reproCheck(ctx: Ctx, job: Job, gated: { head: string; base: strin
     result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...werkVars, WERK_VERIFY: 'repro' }, 'reproduction check', target);
   } finally {
     try {
-      await ctx.forge.removeBaseCheckout(worktree, path);
+      await ctx.git.removeBaseCheckout(worktree, path);
     } catch (e) {
       cleanup = (e as Error).message;
     }
@@ -1432,7 +1434,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   const { verify } = ctx.config;
   const worktree = job.worktree!;
   const t0 = Date.now();
-  const ranges = (await ctx.forge.addedRanges(worktree, gated.base)).filter((r) => !verify.tests.some((g) => matchesGlob(r.file, g)));
+  const ranges = (await ctx.git.addedRanges(worktree, gated.base)).filter((r) => !verify.tests.some((g) => matchesGlob(r.file, g)));
   if (!ranges.length) {
     ctx.journal.append({ issue: n }, { kind: 'mutation', files: [], mutants: 0, survived: [], duration_ms: Date.now() - t0, reason: 'no changed lines outside test files' });
     return undefined;
@@ -1459,7 +1461,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
   }
   const vars: Record<string, string> = { files: files.map(shellQuote).join(' '), ranges: shellQuote(rangesFile), out: shellQuote(outFile) };
   const command = verify.mutation!.replace(/\{(files|ranges|out)\}/g, (_m, key: string) => vars[key]!);
-  const path = await ctx.forge.baseCheckout(worktree, gated.head, { write: [], remove: [] }, target ? exchange : undefined);
+  const path = await ctx.git.baseCheckout(worktree, gated.head, { write: [], remove: [] }, target ? exchange : undefined);
   let result: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean };
   let cleanup: string | undefined;
   try {
@@ -1467,7 +1469,7 @@ async function mutationCheck(ctx: Ctx, job: Job, gated: { head: string; base: st
     result = await runShell(command, path, verify.timeout ?? ctx.config.gate.timeout, logFile, { ...werkVars, WERK_VERIFY: 'mutation' }, 'mutation run', target);
   } finally {
     try {
-      await ctx.forge.removeBaseCheckout(worktree, path);
+      await ctx.git.removeBaseCheckout(worktree, path);
     } catch (e) {
       cleanup = (e as Error).message;
     }
@@ -1525,19 +1527,19 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   // The builder's changed ranges are taken before the rebase, so base commits never count as addressing a finding.
   const answeringBefore = job.review.answering;
   let builtRanges: Range[] | null | undefined;
-  if (!(await ctx.forge.containsBase(job.worktree))) {
+  if (!(await ctx.git.containsBase(job.worktree))) {
     if (answeringBefore?.head) {
       try {
-        builtRanges = await ctx.forge.changedRanges(job.worktree, answeringBefore.head);
+        builtRanges = await ctx.git.changedRanges(job.worktree, answeringBefore.head);
       } catch (e) {
         if (e instanceof UnsafeGitConfigError) throw e;
         builtRanges = null;
       }
     }
-    await ctx.forge.rebaseOntoBase(job.worktree);
+    await ctx.git.rebaseOntoBase(job.worktree);
   }
   // What the gate checks: HEAD as it is before the command runs, and the base it contains.
-  const gated = await ctx.forge.revs(job.worktree);
+  const gated = await ctx.git.revs(job.worktree);
   const t0 = Date.now();
   const { code, timedOut } = await runShell(ctx.config.gate.command, job.worktree, ctx.config.gate.timeout, logFile, werkVars, 'gate', jobContainer(ctx, n));
   const pass = code === 0 && !timedOut;
@@ -1548,12 +1550,12 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
       .all()
       .filter((j) => j.issue !== n && j.branch && j.branch !== job.branch && j.stage !== 'done' && j.stage !== 'rejected')
       .map((j) => ({ issue: j.issue, branch: j.branch! }));
-    const hits = new Set(await ctx.forge.carriedBranches(job.worktree, others.map((o) => o.branch)));
+    const hits = new Set(await ctx.git.carriedBranches(job.worktree, others.map((o) => o.branch)));
     carried = others.filter((o) => hits.has(o.branch));
   }
   // After werk's own rebase, a gate pass that left the patch as it was needs no new review.
   const rebasedFrom = job.feedback?.kind === 'rebased' ? job.feedback.from : undefined;
-  const unchanged = pass && !carried.length && rebasedFrom !== undefined ? await ctx.forge.patchUnchanged(job.worktree, rebasedFrom) : undefined;
+  const unchanged = pass && !carried.length && rebasedFrom !== undefined ? await ctx.git.patchUnchanged(job.worktree, rebasedFrom) : undefined;
   ctx.journal.append({ issue: n }, {
     kind: 'gate',
     pass,
@@ -1583,7 +1585,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
   let mergeHolds: string[] | undefined;
   if (pass) {
     const globs = holdGlobs(ctx.config);
-    mergeHolds = globs.length ? [...new Set((await ctx.forge.changedStatus(job.worktree, gated.base)).map((c) => c.file).filter((f) => globs.some((g) => matchesGlob(f, g))))].sort() : [];
+    mergeHolds = globs.length ? [...new Set((await ctx.git.changedStatus(job.worktree, gated.base)).map((c) => c.file).filter((f) => globs.some((g) => matchesGlob(f, g))))].sort() : [];
   }
   const after = await ctx.store.withLock({ issue: n }, async () => {
     const current = jobOrFail(ctx, n);
@@ -1603,7 +1605,7 @@ async function gateJob(ctx: Ctx, n: number): Promise<{ issue: number; pass: bool
       if (builtRanges !== undefined) ranges = builtRanges;
       else if (answering.head) {
         try {
-          ranges = await ctx.forge.changedRanges(job.worktree!, answering.head);
+          ranges = await ctx.git.changedRanges(job.worktree!, answering.head);
         } catch (e) {
           if (e instanceof UnsafeGitConfigError) throw e;
           ranges = null;
@@ -1663,7 +1665,7 @@ async function checkJob(ctx: Ctx, n: number, reviewerName: string | undefined): 
     pr_number: job.pr ? String(job.pr.number) : '',
     worktree,
     branch: job.branch ?? '',
-    base: await ctx.forge.diffBase(),
+    base: await ctx.git.diffBase(),
     issue: String(n),
   };
   const command = fill(r.check, vars);
@@ -1964,7 +1966,7 @@ async function endCheckout(ctx: Ctx, name: string): Promise<void> {
   const rec = readAttempt(file);
   if (!rec?.checkout) return;
   try {
-    await ctx.forge.removeBaseCheckout(ctx.root, rec.checkout);
+    await ctx.git.removeBaseCheckout(ctx.root, rec.checkout);
   } catch (e) {
     if (existsSync(rec.checkout)) {
       console.error(`werk: warning: routine ${name}: could not remove its checkout ${rec.checkout}: ${(e as Error).message}`);
@@ -2039,9 +2041,9 @@ async function earlierOf(ctx: Ctx, name: string): Promise<string> {
 
 /** A fresh detached checkout of the base for a routine's attempt, recorded in its attempt record. Never a job's worktree. */
 async function routineCheckout(ctx: Ctx, name: string): Promise<{ checkout: string; base: string }> {
-  await ctx.forge.fetchBase();
-  const base = await ctx.forge.diffBase();
-  const checkout = await ctx.forge.baseCheckout(ctx.root, base, { write: [], remove: [] });
+  await ctx.git.fetchBase();
+  const base = await ctx.git.diffBase();
+  const checkout = await ctx.git.baseCheckout(ctx.root, base, { write: [], remove: [] });
   const file = attemptPath(ctx, name);
   writeAttempt(file, { ...readAttempt(file)!, checkout });
   await excludeExchangeDir(checkout);
@@ -2306,8 +2308,8 @@ export async function routineCommand(ctx: Ctx, name: string): Promise<{ code: 0 
 export async function routineDryRun(ctx: Ctx, name: string): Promise<{ prompt?: string; file?: { title: string; fp: string }[]; skipped?: Skipped[]; error?: string }> {
   const r = routineOf(ctx, name);
   if (r.off) throw new UsageError(`routine ${name} is off (${r.off})`);
-  await ctx.forge.fetchBase();
-  const base = await ctx.forge.diffBase();
+  await ctx.git.fetchBase();
+  const base = await ctx.git.diffBase();
   if (r.agent !== undefined) {
     try {
       const context = await runContext(r.context, ctx.root, r.timeoutMs);
@@ -2317,14 +2319,14 @@ export async function routineDryRun(ctx: Ctx, name: string): Promise<{ prompt?: 
       throw e;
     }
   }
-  const checkout = await ctx.forge.baseCheckout(ctx.root, base, { write: [], remove: [] });
+  const checkout = await ctx.git.baseCheckout(ctx.root, base, { write: [], remove: [] });
   try {
     const outcome = await runRoutineCommand(r, checkout, undefined);
     if (!outcome.ok) return { error: outcome.error };
     const plan = await planFiling(filingDeps(ctx), r, outcome.proposals);
     return { file: plan.file.map((p) => ({ title: p.title, fp: p.fp })), skipped: plan.skipped };
   } finally {
-    await ctx.forge.removeBaseCheckout(ctx.root, checkout).catch(() => undefined);
+    await ctx.git.removeBaseCheckout(ctx.root, checkout).catch(() => undefined);
   }
 }
 
