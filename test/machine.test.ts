@@ -851,6 +851,14 @@ const rows: Row[] = [
     check: (j) => (assert.equal(j.left, 'build'), assert.match(j.reason!, /PR #4 was closed without merging/), assert.equal(j.worktree, '/w')),
   },
   {
+    name: 'needs-human (left ready-to-merge, PR) closed unmerged → needs-human, left kept',
+    from: job('needs-human', { worktree: '/w', pr: { number: 4, url: 'u' }, left: 'ready-to-merge', reason: 'PR #4 cannot auto-merge: checks failed: ci' }),
+    event: { type: 'closed' },
+    to: 'needs-human',
+    effects: [],
+    check: (j) => (assert.equal(j.left, 'ready-to-merge'), assert.match(j.reason!, /PR #4 was closed without merging/), assert.equal(j.worktree, '/w')),
+  },
+  {
     name: 'ready-to-merge auto-merge → merge, remove worktree, done',
     from: job('ready-to-merge', { worktree: '/w', pr: { number: 4, url: 'u' } }),
     event: { type: 'auto-merge' },
@@ -1676,6 +1684,7 @@ describe('transition', () => {
     assert.throws(() => transition(job('build'), { type: 'behind' }, cfg), TransitionError);
     assert.throws(() => transition(job('done'), { type: 'claim' }, cfg), TransitionError);
     assert.throws(() => transition(job('build', { worktree: '/w' }), { type: 'release' }, cfg), TransitionError, 'a build that is not held');
+    assert.throws(() => transition(job('needs-human', { left: 'ready-to-merge', worktree: '/w', pr: { number: 4, url: 'u' } }), { type: 'auto-merge' }, cfg), TransitionError, 'auto-merge from needs-human');
     for (const stage of ['spec', 'spec-review', 'gate', 'review', 'ready-to-merge'] as const) assert.throws(() => transition(job(stage, { held: true }), { type: 'release' }, cfg), TransitionError, stage);
   });
 
